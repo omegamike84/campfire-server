@@ -1,0 +1,1102 @@
+"""TavernCrypto v1 — Post-Quantum Hybrid Cryptographic Primitives.
+
+Implements the cross-language TavernCrypto v1 wire specification
+(``pqc_suite_version = "mlkem768-mldsa65-aes256gcm-v1"``) using:
+
+- OpenSSL 3.5+ / 4.x ``libcrypto`` (via ``ctypes``) for NIST FIPS 203
+  ``ML-KEM-768`` and NIST FIPS 204 ``ML-DSA-65``
+- ``cryptography`` (OpenSSL-backed) for ``X25519``, ``Ed25519``,
+  ``AES-256-GCM``, ``HKDF-SHA384``, and ``SHA-384``
+- ``argon2-cffi`` for ``Argon2id`` password/recovery KDF and server-side
+  ``auth_secret`` hashing
+
+No custom cryptographic primitives are implemented here.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import ctypes.util
+import hashlib
+import os
+import threading
+from dataclasses import dataclass
+from typing import Final
+
+import argon2
+from argon2.low_level import Type as Argon2Type
+from argon2.low_level import hash_secret_raw
+from cryptography.exceptions import InvalidSignature, InvalidTag
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+    Ed25519PrivateKey,
+    Ed25519PublicKey,
+)
+from cryptography.hazmat.primitives.asymmetric.x25519 import (
+    X25519PrivateKey,
+    X25519PublicKey,
+)
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
+# ---------------------------------------------------------------------------
+# Protocol & Wire-Format Constants (MUST match tavern-client byte-for-byte)
+# ---------------------------------------------------------------------------
+
+PQC_SUITE_VERSION: Final[str] = "mlkem768-mldsa65-aes256gcm-v1"
+
+# Hybrid KEM: X25519 (RFC 7748) + ML-KEM-768 (NIST FIPS 203)
+X25519_PUB_LEN: Final[int] = 32
+X25519_PRIV_LEN: Final[int] = 32
+X25519_SS_LEN: Final[int] = 32
+
+MLKEM768_PUB_LEN: Final[int] = 1184
+MLKEM768_PRIV_LEN: Final[int] = 2400
+MLKEM768_CT_LEN: Final[int] = 1088
+MLKEM768_SS_LEN: Final[int] = 32
+
+HYBRID_KEM_PUB_LEN: Final[int] = X25519_PUB_LEN + MLKEM768_PUB_LEN  # 1216 B
+HYBRID_KEM_PRIV_LEN: Final[int] = X25519_PRIV_LEN + MLKEM768_PRIV_LEN  # 2432 B
+HYBRID_KEM_CT_LEN: Final[int] = X25519_PUB_LEN + MLKEM768_CT_LEN  # 1120 B
+HYBRID_KEM_SS_LEN: Final[int] = 32
+
+# Hybrid Signatures: Ed25519 (RFC 8032) + ML-DSA-65 (NIST FIPS 204)
+ED25519_PUB_LEN: Final[int] = 32
+ED25519_PRIV_LEN: Final[int] = 32
+ED25519_SIG_LEN: Final[int] = 64
+
+MLDSA65_PUB_LEN: Final[int] = 1952
+MLDSA65_PRIV_LEN: Final[int] = 4032
+MLDSA65_SIG_LEN: Final[int] = 3309
+
+HYBRID_SIG_PUB_LEN: Final[int] = ED25519_PUB_LEN + MLDSA65_PUB_LEN  # 1984 B
+HYBRID_SIG_PRIV_LEN: Final[int] = ED25519_PRIV_LEN + MLDSA65_PRIV_LEN  # 4064 B
+HYBRID_SIG_LEN: Final[int] = ED25519_SIG_LEN + MLDSA65_SIG_LEN  # 3373 B
+
+# Symmetric AEAD & Digests
+AES256GCM_KEY_LEN: Final[int] = 32
+AES256GCM_NONCE_LEN: Final[int] = 12
+AES256GCM_TAG_LEN: Final[int] = 16
+FINGERPRINT_SHA384_LEN: Final[int] = 48
+
+# Argon2id Client Password/Recovery KDF Parameters & Bounds
+ARGON2_MEMORY_KIB: Final[int] = 65536
+ARGON2_TIME_COST: Final[int] = 3
+ARGON2_PARALLELISM: Final[int] = 4
+ARGON2_MIN_MEMORY_KIB: Final[int] = 65536
+ARGON2_MAX_MEMORY_KIB: Final[int] = 1_048_576
+ARGON2_MIN_TIME_COST: Final[int] = 3
+ARGON2_MAX_TIME_COST: Final[int] = 20
+ARGON2_MIN_PARALLELISM: Final[int] = 1
+ARGON2_MAX_PARALLELISM: Final[int] = 16
+ARGON2_HASH_LEN: Final[int] = 32
+ARGON2_SALT_LEN: Final[int] = 16
+
+_ZERO_X25519_BYTES: Final[bytes] = b"\x00" * X25519_SS_LEN
+
+# Domain Separation Labels
+KEM_HKDF_SALT: Final[bytes] = b"tavern-hybrid-kem-v1"
+OBJ_KEY_INFO_PREFIX: Final[bytes] = b"tavern-obj-key-v1:"
+MSG_AAD_PREFIX: Final[bytes] = b"tavern-msg-aad-v1|"
+MSG_SIG_DOMAIN: Final[bytes] = b"tavern-msg-sig-v1|"
+MEK_INFO_PREFIX: Final[bytes] = b"tavern-livekit-e2ee-v1|"
+AUTH_SECRET_INFO: Final[bytes] = b"tavern-auth-v1"
+VAULT_KEY_INFO: Final[bytes] = b"tavern-vault-v1"
+CEK_ENVELOPE_AAD_PREFIX: Final[bytes] = b"tavern-cek-env-aad-v1|"
+CEK_ENVELOPE_SIG_DOMAIN: Final[bytes] = b"tavern-cek-env-sig-v1|"
+SERVER_SECRET_INFO_PREFIX: Final[bytes] = b"tavern-server-secret-v1|"
+
+
+class PqcError(Exception):
+    """Base error for TavernCrypto operations."""
+
+
+class PqcBackendError(PqcError):
+    """Raised when the native OpenSSL 3.5+ PQC backend is unavailable or fails."""
+
+
+class PqcDecryptionError(PqcError):
+    """Raised when authenticated decryption fails (tampered ciphertext, tag, or AAD)."""
+
+
+@dataclass(frozen=True, slots=True)
+class HybridKemKeypair:
+    """Raw Hybrid X25519 + ML-KEM-768 keypair."""
+
+    public_key: bytes  # 1216 B: x25519_pub (32 B) || mlkem768_pub (1184 B)
+    private_key: bytes  # 2432 B: x25519_priv (32 B) || mlkem768_priv (2400 B)
+
+
+@dataclass(frozen=True, slots=True)
+class HybridSigKeypair:
+    """Raw Hybrid Ed25519 + ML-DSA-65 keypair."""
+
+    public_key: bytes  # 1984 B: ed25519_pub (32 B) || mldsa65_pub (1952 B)
+    private_key: bytes  # 4064 B: ed25519_priv (32 B) || mldsa65_priv (4032 B)
+
+
+@dataclass(frozen=True, slots=True)
+class PasswordDerivedKeys:
+    """Client-side Argon2id + HKDF-SHA384 separated auth and vault keys."""
+
+    master: bytes  # 32 B
+    auth_secret: bytes  # 32 B (sent over PQ TLS to server, re-hashed with Argon2id)
+    vault_key: bytes  # 32 B (never leaves client)
+
+
+@dataclass(frozen=True, slots=True)
+class EncryptedMessage:
+    """AES-256-GCM encrypted message payload bound to canonical AAD."""
+
+    nonce: bytes  # 12 B
+    ciphertext: bytes  # plaintext_len + 16 B GCM tag
+    aad: bytes
+
+
+# ---------------------------------------------------------------------------
+# Native OpenSSL 3.5+ / 4.x libcrypto Backend (FIPS 203 ML-KEM-768 & FIPS 204 ML-DSA-65)
+# ---------------------------------------------------------------------------
+
+
+class _OpenSslPqcBackend:
+    """Thin ctypes binding to OpenSSL 3.5+ / 4.x EVP ML-KEM-768 and ML-DSA-65."""
+
+    def __init__(self) -> None:
+        self._lib = self._load_libcrypto()
+        self._bind_symbols()
+        self.version: str = self._lib.OpenSSL_version(0).decode("utf-8", errors="replace")
+        self._verify_pqc_support()
+
+    @staticmethod
+    def _load_libcrypto() -> ctypes.CDLL:
+        candidates: list[str] = []
+        env_path = os.environ.get("TAVERN_LIBCRYPTO_PATH")
+        if env_path:
+            candidates.append(env_path)
+        found = ctypes.util.find_library("crypto")
+        if found:
+            candidates.append(found)
+        candidates.extend(
+            [
+                "libcrypto.so.4",
+                "libcrypto.so.3",
+                "libcrypto.so",
+                "libcrypto.3.dylib",
+                "libcrypto.dylib",
+                "libcrypto-3-x64.dll",
+            ]
+        )
+        errors: list[str] = []
+        for name in candidates:
+            try:
+                return ctypes.CDLL(name)
+            except OSError as exc:
+                errors.append(f"{name}: {exc}")
+        raise PqcBackendError(
+            "Unable to load OpenSSL 3.5+ libcrypto for ML-KEM-768/ML-DSA-65: "
+            + "; ".join(errors)
+        )
+
+    def _bind_symbols(self) -> None:
+        lib = self._lib
+        c_void_p = ctypes.c_void_p
+        c_char_p = ctypes.c_char_p
+        c_size_t = ctypes.c_size_t
+        c_int = ctypes.c_int
+        c_ulong = ctypes.c_ulong
+        size_p = ctypes.POINTER(c_size_t)
+
+        lib.OpenSSL_version.argtypes = [c_int]
+        lib.OpenSSL_version.restype = c_char_p
+
+        lib.ERR_get_error.argtypes = []
+        lib.ERR_get_error.restype = c_ulong
+        lib.ERR_error_string_n.argtypes = [c_ulong, c_char_p, c_size_t]
+        lib.ERR_error_string_n.restype = None
+
+        lib.EVP_PKEY_Q_keygen.argtypes = [c_void_p, c_char_p, c_char_p]
+        lib.EVP_PKEY_Q_keygen.restype = c_void_p
+        lib.EVP_PKEY_free.argtypes = [c_void_p]
+        lib.EVP_PKEY_free.restype = None
+
+        lib.EVP_PKEY_get_octet_string_param.argtypes = [
+            c_void_p,
+            c_char_p,
+            c_void_p,
+            c_size_t,
+            size_p,
+        ]
+        lib.EVP_PKEY_get_octet_string_param.restype = c_int
+
+        lib.EVP_PKEY_new_raw_public_key_ex.argtypes = [
+            c_void_p,
+            c_char_p,
+            c_char_p,
+            c_void_p,
+            c_size_t,
+        ]
+        lib.EVP_PKEY_new_raw_public_key_ex.restype = c_void_p
+
+        lib.EVP_PKEY_new_raw_private_key_ex.argtypes = [
+            c_void_p,
+            c_char_p,
+            c_char_p,
+            c_void_p,
+            c_size_t,
+        ]
+        lib.EVP_PKEY_new_raw_private_key_ex.restype = c_void_p
+
+        lib.EVP_PKEY_CTX_new_from_pkey.argtypes = [c_void_p, c_void_p, c_char_p]
+        lib.EVP_PKEY_CTX_new_from_pkey.restype = c_void_p
+        lib.EVP_PKEY_CTX_free.argtypes = [c_void_p]
+        lib.EVP_PKEY_CTX_free.restype = None
+
+        lib.EVP_PKEY_encapsulate_init.argtypes = [c_void_p, c_void_p]
+        lib.EVP_PKEY_encapsulate_init.restype = c_int
+        lib.EVP_PKEY_encapsulate.argtypes = [c_void_p, c_void_p, size_p, c_void_p, size_p]
+        lib.EVP_PKEY_encapsulate.restype = c_int
+
+        lib.EVP_PKEY_decapsulate_init.argtypes = [c_void_p, c_void_p]
+        lib.EVP_PKEY_decapsulate_init.restype = c_int
+        lib.EVP_PKEY_decapsulate.argtypes = [c_void_p, c_void_p, size_p, c_void_p, c_size_t]
+        lib.EVP_PKEY_decapsulate.restype = c_int
+
+        lib.EVP_MD_CTX_new.argtypes = []
+        lib.EVP_MD_CTX_new.restype = c_void_p
+        lib.EVP_MD_CTX_free.argtypes = [c_void_p]
+        lib.EVP_MD_CTX_free.restype = None
+
+        lib.EVP_DigestSignInit_ex.argtypes = [
+            c_void_p,
+            c_void_p,
+            c_char_p,
+            c_void_p,
+            c_char_p,
+            c_void_p,
+            c_void_p,
+        ]
+        lib.EVP_DigestSignInit_ex.restype = c_int
+        lib.EVP_DigestSign.argtypes = [c_void_p, c_void_p, size_p, c_void_p, c_size_t]
+        lib.EVP_DigestSign.restype = c_int
+
+        lib.EVP_DigestVerifyInit_ex.argtypes = [
+            c_void_p,
+            c_void_p,
+            c_char_p,
+            c_void_p,
+            c_char_p,
+            c_void_p,
+            c_void_p,
+        ]
+        lib.EVP_DigestVerifyInit_ex.restype = c_int
+        lib.EVP_DigestVerify.argtypes = [c_void_p, c_void_p, c_size_t, c_void_p, c_size_t]
+        lib.EVP_DigestVerify.restype = c_int
+
+    def _drain_errors(self) -> str:
+        messages: list[str] = []
+        buf = ctypes.create_string_buffer(256)
+        while True:
+            code = self._lib.ERR_get_error()
+            if code == 0:
+                break
+            self._lib.ERR_error_string_n(code, buf, len(buf))
+            messages.append(buf.value.decode("utf-8", errors="replace"))
+        return "; ".join(messages) if messages else "unknown OpenSSL error"
+
+    def _verify_pqc_support(self) -> None:
+        for alg in (b"ML-KEM-768", b"ML-DSA-65"):
+            pkey = self._lib.EVP_PKEY_Q_keygen(None, None, alg)
+            if not pkey:
+                raise PqcBackendError(
+                    f"Loaded OpenSSL ({self.version}) does not support {alg.decode()}: "
+                    f"{self._drain_errors()}. OpenSSL 3.5+ is required."
+                )
+            self._lib.EVP_PKEY_free(pkey)
+
+    def _get_param_bytes(self, pkey: int, param: bytes, expected_len: int) -> bytes:
+        out_len = ctypes.c_size_t(0)
+        rc = self._lib.EVP_PKEY_get_octet_string_param(
+            pkey, param, None, 0, ctypes.byref(out_len)
+        )
+        if rc != 1 or out_len.value != expected_len:
+            raise PqcBackendError(
+                f"Failed to query {param.decode()} length (rc={rc}, got={out_len.value}, "
+                f"expected={expected_len}): {self._drain_errors()}"
+            )
+        buf = ctypes.create_string_buffer(out_len.value)
+        rc = self._lib.EVP_PKEY_get_octet_string_param(
+            pkey, param, buf, out_len.value, ctypes.byref(out_len)
+        )
+        if rc != 1 or out_len.value != expected_len:
+            raise PqcBackendError(
+                f"Failed to extract {param.decode()} bytes: {self._drain_errors()}"
+            )
+        return buf.raw
+
+    # --- ML-KEM-768 (FIPS 203) ---
+
+    def mlkem768_keygen(self) -> tuple[bytes, bytes]:
+        pkey = self._lib.EVP_PKEY_Q_keygen(None, None, b"ML-KEM-768")
+        if not pkey:
+            raise PqcBackendError(f"ML-KEM-768 keygen failed: {self._drain_errors()}")
+        try:
+            pub = self._get_param_bytes(pkey, b"pub", MLKEM768_PUB_LEN)
+            priv = self._get_param_bytes(pkey, b"priv", MLKEM768_PRIV_LEN)
+            return pub, priv
+        finally:
+            self._lib.EVP_PKEY_free(pkey)
+
+    def mlkem768_public_from_private(self, priv_bytes: bytes) -> bytes:
+        if len(priv_bytes) != MLKEM768_PRIV_LEN:
+            raise ValueError(
+                f"ML-KEM-768 private key must be {MLKEM768_PRIV_LEN} bytes, got {len(priv_bytes)}"
+            )
+        pkey = self._lib.EVP_PKEY_new_raw_private_key_ex(
+            None, b"ML-KEM-768", None, priv_bytes, len(priv_bytes)
+        )
+        if not pkey:
+            raise PqcBackendError(
+                f"Failed to load ML-KEM-768 private key: {self._drain_errors()}"
+            )
+        try:
+            return self._get_param_bytes(pkey, b"pub", MLKEM768_PUB_LEN)
+        finally:
+            self._lib.EVP_PKEY_free(pkey)
+
+    def mlkem768_encapsulate(self, pub_bytes: bytes) -> tuple[bytes, bytes]:
+        if len(pub_bytes) != MLKEM768_PUB_LEN:
+            raise ValueError(
+                f"ML-KEM-768 public key must be {MLKEM768_PUB_LEN} bytes, got {len(pub_bytes)}"
+            )
+        pkey = self._lib.EVP_PKEY_new_raw_public_key_ex(
+            None, b"ML-KEM-768", None, pub_bytes, len(pub_bytes)
+        )
+        if not pkey:
+            raise PqcBackendError(
+                f"Invalid ML-KEM-768 public key: {self._drain_errors()}"
+            )
+        ctx = None
+        try:
+            ctx = self._lib.EVP_PKEY_CTX_new_from_pkey(None, pkey, None)
+            if not ctx:
+                raise PqcBackendError(
+                    f"EVP_PKEY_CTX_new_from_pkey failed: {self._drain_errors()}"
+                )
+            if self._lib.EVP_PKEY_encapsulate_init(ctx, None) != 1:
+                raise PqcBackendError(
+                    f"ML-KEM-768 encapsulate_init failed: {self._drain_errors()}"
+                )
+            ct_len = ctypes.c_size_t(0)
+            ss_len = ctypes.c_size_t(0)
+            if (
+                self._lib.EVP_PKEY_encapsulate(
+                    ctx, None, ctypes.byref(ct_len), None, ctypes.byref(ss_len)
+                )
+                != 1
+            ):
+                raise PqcBackendError(
+                    f"ML-KEM-768 encapsulate size query failed: {self._drain_errors()}"
+                )
+            if ct_len.value != MLKEM768_CT_LEN or ss_len.value != MLKEM768_SS_LEN:
+                raise PqcBackendError(
+                    f"Unexpected ML-KEM-768 sizes: ct={ct_len.value}, ss={ss_len.value}"
+                )
+            ct_buf = ctypes.create_string_buffer(ct_len.value)
+            ss_buf = ctypes.create_string_buffer(ss_len.value)
+            if (
+                self._lib.EVP_PKEY_encapsulate(
+                    ctx, ct_buf, ctypes.byref(ct_len), ss_buf, ctypes.byref(ss_len)
+                )
+                != 1
+            ):
+                raise PqcBackendError(
+                    f"ML-KEM-768 encapsulate failed: {self._drain_errors()}"
+                )
+            return ct_buf.raw[: ct_len.value], ss_buf.raw[: ss_len.value]
+        finally:
+            if ctx:
+                self._lib.EVP_PKEY_CTX_free(ctx)
+            self._lib.EVP_PKEY_free(pkey)
+
+    def mlkem768_decapsulate(self, priv_bytes: bytes, ct_bytes: bytes) -> bytes:
+        if len(priv_bytes) != MLKEM768_PRIV_LEN:
+            raise ValueError(
+                f"ML-KEM-768 private key must be {MLKEM768_PRIV_LEN} bytes, got {len(priv_bytes)}"
+            )
+        if len(ct_bytes) != MLKEM768_CT_LEN:
+            raise ValueError(
+                f"ML-KEM-768 ciphertext must be {MLKEM768_CT_LEN} bytes, got {len(ct_bytes)}"
+            )
+        pkey = self._lib.EVP_PKEY_new_raw_private_key_ex(
+            None, b"ML-KEM-768", None, priv_bytes, len(priv_bytes)
+        )
+        if not pkey:
+            raise PqcBackendError(
+                f"Invalid ML-KEM-768 private key: {self._drain_errors()}"
+            )
+        ctx = None
+        try:
+            ctx = self._lib.EVP_PKEY_CTX_new_from_pkey(None, pkey, None)
+            if not ctx:
+                raise PqcBackendError(
+                    f"EVP_PKEY_CTX_new_from_pkey failed: {self._drain_errors()}"
+                )
+            if self._lib.EVP_PKEY_decapsulate_init(ctx, None) != 1:
+                raise PqcBackendError(
+                    f"ML-KEM-768 decapsulate_init failed: {self._drain_errors()}"
+                )
+            ss_len = ctypes.c_size_t(0)
+            if (
+                self._lib.EVP_PKEY_decapsulate(
+                    ctx, None, ctypes.byref(ss_len), ct_bytes, len(ct_bytes)
+                )
+                != 1
+            ):
+                raise PqcBackendError(
+                    f"ML-KEM-768 decapsulate size query failed: {self._drain_errors()}"
+                )
+            if ss_len.value != MLKEM768_SS_LEN:
+                raise PqcBackendError(f"Unexpected ML-KEM-768 ss size: {ss_len.value}")
+            ss_buf = ctypes.create_string_buffer(ss_len.value)
+            if (
+                self._lib.EVP_PKEY_decapsulate(
+                    ctx, ss_buf, ctypes.byref(ss_len), ct_bytes, len(ct_bytes)
+                )
+                != 1
+            ):
+                raise PqcBackendError(
+                    f"ML-KEM-768 decapsulate failed: {self._drain_errors()}"
+                )
+            return ss_buf.raw[: ss_len.value]
+        finally:
+            if ctx:
+                self._lib.EVP_PKEY_CTX_free(ctx)
+            self._lib.EVP_PKEY_free(pkey)
+
+    # --- ML-DSA-65 (FIPS 204, pure mode with empty context string) ---
+
+    def mldsa65_keygen(self) -> tuple[bytes, bytes]:
+        pkey = self._lib.EVP_PKEY_Q_keygen(None, None, b"ML-DSA-65")
+        if not pkey:
+            raise PqcBackendError(f"ML-DSA-65 keygen failed: {self._drain_errors()}")
+        try:
+            pub = self._get_param_bytes(pkey, b"pub", MLDSA65_PUB_LEN)
+            priv = self._get_param_bytes(pkey, b"priv", MLDSA65_PRIV_LEN)
+            return pub, priv
+        finally:
+            self._lib.EVP_PKEY_free(pkey)
+
+    def mldsa65_public_from_private(self, priv_bytes: bytes) -> bytes:
+        if len(priv_bytes) != MLDSA65_PRIV_LEN:
+            raise ValueError(
+                f"ML-DSA-65 private key must be {MLDSA65_PRIV_LEN} bytes, got {len(priv_bytes)}"
+            )
+        pkey = self._lib.EVP_PKEY_new_raw_private_key_ex(
+            None, b"ML-DSA-65", None, priv_bytes, len(priv_bytes)
+        )
+        if not pkey:
+            raise PqcBackendError(
+                f"Failed to load ML-DSA-65 private key: {self._drain_errors()}"
+            )
+        try:
+            return self._get_param_bytes(pkey, b"pub", MLDSA65_PUB_LEN)
+        finally:
+            self._lib.EVP_PKEY_free(pkey)
+
+    def mldsa65_sign(self, priv_bytes: bytes, message: bytes) -> bytes:
+        if len(priv_bytes) != MLDSA65_PRIV_LEN:
+            raise ValueError(
+                f"ML-DSA-65 private key must be {MLDSA65_PRIV_LEN} bytes, got {len(priv_bytes)}"
+            )
+        pkey = self._lib.EVP_PKEY_new_raw_private_key_ex(
+            None, b"ML-DSA-65", None, priv_bytes, len(priv_bytes)
+        )
+        if not pkey:
+            raise PqcBackendError(
+                f"Invalid ML-DSA-65 private key: {self._drain_errors()}"
+            )
+        mctx = None
+        try:
+            mctx = self._lib.EVP_MD_CTX_new()
+            if not mctx:
+                raise PqcBackendError(f"EVP_MD_CTX_new failed: {self._drain_errors()}")
+            if (
+                self._lib.EVP_DigestSignInit_ex(mctx, None, None, None, None, pkey, None)
+                != 1
+            ):
+                raise PqcBackendError(
+                    f"ML-DSA-65 DigestSignInit_ex failed: {self._drain_errors()}"
+                )
+            sig_len = ctypes.c_size_t(0)
+            if (
+                self._lib.EVP_DigestSign(
+                    mctx, None, ctypes.byref(sig_len), message, len(message)
+                )
+                != 1
+            ):
+                raise PqcBackendError(
+                    f"ML-DSA-65 DigestSign size query failed: {self._drain_errors()}"
+                )
+            if sig_len.value != MLDSA65_SIG_LEN:
+                raise PqcBackendError(
+                    f"Unexpected ML-DSA-65 signature size: {sig_len.value}"
+                )
+            sig_buf = ctypes.create_string_buffer(sig_len.value)
+            if (
+                self._lib.EVP_DigestSign(
+                    mctx, sig_buf, ctypes.byref(sig_len), message, len(message)
+                )
+                != 1
+            ):
+                raise PqcBackendError(
+                    f"ML-DSA-65 DigestSign failed: {self._drain_errors()}"
+                )
+            return sig_buf.raw[: sig_len.value]
+        finally:
+            if mctx:
+                self._lib.EVP_MD_CTX_free(mctx)
+            self._lib.EVP_PKEY_free(pkey)
+
+    def mldsa65_verify(self, pub_bytes: bytes, message: bytes, sig_bytes: bytes) -> bool:
+        if len(pub_bytes) != MLDSA65_PUB_LEN or len(sig_bytes) != MLDSA65_SIG_LEN:
+            return False
+        pkey = self._lib.EVP_PKEY_new_raw_public_key_ex(
+            None, b"ML-DSA-65", None, pub_bytes, len(pub_bytes)
+        )
+        if not pkey:
+            self._drain_errors()
+            return False
+        mctx = None
+        try:
+            mctx = self._lib.EVP_MD_CTX_new()
+            if not mctx:
+                self._drain_errors()
+                return False
+            if (
+                self._lib.EVP_DigestVerifyInit_ex(mctx, None, None, None, None, pkey, None)
+                != 1
+            ):
+                self._drain_errors()
+                return False
+            rc = self._lib.EVP_DigestVerify(
+                mctx, sig_bytes, len(sig_bytes), message, len(message)
+            )
+            if rc != 1:
+                self._drain_errors()
+                return False
+            return True
+        finally:
+            if mctx:
+                self._lib.EVP_MD_CTX_free(mctx)
+            self._lib.EVP_PKEY_free(pkey)
+
+
+_BACKEND: _OpenSslPqcBackend | None = None
+_BACKEND_LOCK = threading.Lock()
+
+
+def get_pqc_backend() -> _OpenSslPqcBackend:
+    """Return the process-wide initialized OpenSSL 3.5+ PQC backend."""
+    global _BACKEND
+    if _BACKEND is None:
+        with _BACKEND_LOCK:
+            if _BACKEND is None:
+                _BACKEND = _OpenSslPqcBackend()
+    return _BACKEND
+
+
+# ---------------------------------------------------------------------------
+# HKDF-SHA384 Helper
+# ---------------------------------------------------------------------------
+
+
+def hkdf_sha384(ikm: bytes, *, salt: bytes, info: bytes, length: int = 32) -> bytes:
+    """Derive ``length`` bytes using RFC 5869 HKDF-SHA384."""
+    if not ikm:
+        raise ValueError("HKDF IKM must be non-empty")
+    if length <= 0 or length > 255 * 48:
+        raise ValueError(f"Invalid HKDF-SHA384 output length: {length}")
+    hkdf = HKDF(
+        algorithm=hashes.SHA384(),
+        length=length,
+        salt=salt if salt else None,
+        info=info,
+    )
+    return hkdf.derive(ikm)
+
+
+# ---------------------------------------------------------------------------
+# 1. Hybrid KEM: X25519 + ML-KEM-768
+# ---------------------------------------------------------------------------
+
+
+def kem_keygen() -> HybridKemKeypair:
+    """Generate a Hybrid X25519 + ML-KEM-768 keypair."""
+    backend = get_pqc_backend()
+    x_priv_obj = X25519PrivateKey.generate()
+    x_priv = x_priv_obj.private_bytes_raw()
+    x_pub = x_priv_obj.public_key().public_bytes_raw()
+    ml_pub, ml_priv = backend.mlkem768_keygen()
+    return HybridKemKeypair(
+        public_key=x_pub + ml_pub,
+        private_key=x_priv + ml_priv,
+    )
+
+
+def kem_public_from_private(dk_kem_priv: bytes) -> bytes:
+    """Derive the 1216-byte Hybrid KEM public key from a 2432-byte private key."""
+    if len(dk_kem_priv) != HYBRID_KEM_PRIV_LEN:
+        raise ValueError(
+            f"dk_kem_priv must be {HYBRID_KEM_PRIV_LEN} bytes, got {len(dk_kem_priv)}"
+        )
+    backend = get_pqc_backend()
+    x_pub = X25519PrivateKey.from_private_bytes(
+        dk_kem_priv[:X25519_PRIV_LEN]
+    ).public_key().public_bytes_raw()
+    ml_pub = backend.mlkem768_public_from_private(dk_kem_priv[X25519_PRIV_LEN:])
+    return x_pub + ml_pub
+
+
+def kem_encapsulate(dk_kem_pub: bytes) -> tuple[bytes, bytes]:
+    """Encapsulate a 32-byte shared secret to a recipient's 1216-byte Hybrid KEM public key.
+
+    Returns ``(kem_ciphertext [1120 B], shared_secret [32 B])``.
+    """
+    if len(dk_kem_pub) != HYBRID_KEM_PUB_LEN:
+        raise ValueError(
+            f"dk_kem_pub must be {HYBRID_KEM_PUB_LEN} bytes, got {len(dk_kem_pub)}"
+        )
+    backend = get_pqc_backend()
+    x_peer_pub = X25519PublicKey.from_public_bytes(dk_kem_pub[:X25519_PUB_LEN])
+    ml_peer_pub = dk_kem_pub[X25519_PUB_LEN:]
+
+    x_ephem_priv = X25519PrivateKey.generate()
+    x_ephem_pub = x_ephem_priv.public_key().public_bytes_raw()
+    x_ss = x_ephem_priv.exchange(x_peer_pub)
+    if x_ss == _ZERO_X25519_BYTES:
+        raise ValueError("Rejected all-zero X25519 shared secret (RFC 7748 Section 6.1)")
+
+    ml_ct, ml_ss = backend.mlkem768_encapsulate(ml_peer_pub)
+
+    kem_ciphertext = x_ephem_pub + ml_ct
+    shared_secret = hkdf_sha384(
+        ikm=x_ss + ml_ss,
+        salt=KEM_HKDF_SALT,
+        info=kem_ciphertext + dk_kem_pub,
+        length=HYBRID_KEM_SS_LEN,
+    )
+    return kem_ciphertext, shared_secret
+
+
+def kem_decapsulate(
+    dk_kem_priv: bytes,
+    kem_ciphertext: bytes,
+    dk_kem_pub: bytes | None = None,
+) -> bytes:
+    """Decapsulate a 1120-byte Hybrid KEM ciphertext using the 2432-byte private key.
+
+    Returns the 32-byte combined shared secret. If ``dk_kem_pub`` is omitted, it is
+    deterministically derived from ``dk_kem_priv``.
+    """
+    if len(dk_kem_priv) != HYBRID_KEM_PRIV_LEN:
+        raise ValueError(
+            f"dk_kem_priv must be {HYBRID_KEM_PRIV_LEN} bytes, got {len(dk_kem_priv)}"
+        )
+    if len(kem_ciphertext) != HYBRID_KEM_CT_LEN:
+        raise ValueError(
+            f"kem_ciphertext must be {HYBRID_KEM_CT_LEN} bytes, got {len(kem_ciphertext)}"
+        )
+    if dk_kem_pub is None:
+        dk_kem_pub = kem_public_from_private(dk_kem_priv)
+    elif len(dk_kem_pub) != HYBRID_KEM_PUB_LEN:
+        raise ValueError(
+            f"dk_kem_pub must be {HYBRID_KEM_PUB_LEN} bytes, got {len(dk_kem_pub)}"
+        )
+
+    backend = get_pqc_backend()
+    x_priv_obj = X25519PrivateKey.from_private_bytes(dk_kem_priv[:X25519_PRIV_LEN])
+    ml_priv = dk_kem_priv[X25519_PRIV_LEN:]
+
+    x_ephem_pub = X25519PublicKey.from_public_bytes(kem_ciphertext[:X25519_PUB_LEN])
+    ml_ct = kem_ciphertext[X25519_PUB_LEN:]
+
+    x_ss = x_priv_obj.exchange(x_ephem_pub)
+    if x_ss == _ZERO_X25519_BYTES:
+        raise ValueError("Rejected all-zero X25519 shared secret (RFC 7748 Section 6.1)")
+    ml_ss = backend.mlkem768_decapsulate(ml_priv, ml_ct)
+
+    return hkdf_sha384(
+        ikm=x_ss + ml_ss,
+        salt=KEM_HKDF_SALT,
+        info=kem_ciphertext + dk_kem_pub,
+        length=HYBRID_KEM_SS_LEN,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 2. Hybrid Signatures: Ed25519 + ML-DSA-65
+# ---------------------------------------------------------------------------
+
+
+def sig_keygen() -> HybridSigKeypair:
+    """Generate a Hybrid Ed25519 + ML-DSA-65 signing keypair."""
+    backend = get_pqc_backend()
+    ed_priv_obj = Ed25519PrivateKey.generate()
+    ed_priv = ed_priv_obj.private_bytes_raw()
+    ed_pub = ed_priv_obj.public_key().public_bytes_raw()
+    ml_pub, ml_priv = backend.mldsa65_keygen()
+    return HybridSigKeypair(
+        public_key=ed_pub + ml_pub,
+        private_key=ed_priv + ml_priv,
+    )
+
+
+def sig_public_from_private(ik_sig_priv: bytes) -> bytes:
+    """Derive the 1984-byte Hybrid Signature public key from a 4064-byte private key."""
+    if len(ik_sig_priv) != HYBRID_SIG_PRIV_LEN:
+        raise ValueError(
+            f"ik_sig_priv must be {HYBRID_SIG_PRIV_LEN} bytes, got {len(ik_sig_priv)}"
+        )
+    backend = get_pqc_backend()
+    ed_pub = Ed25519PrivateKey.from_private_bytes(
+        ik_sig_priv[:ED25519_PRIV_LEN]
+    ).public_key().public_bytes_raw()
+    ml_pub = backend.mldsa65_public_from_private(ik_sig_priv[ED25519_PRIV_LEN:])
+    return ed_pub + ml_pub
+
+
+def sig_sign(
+    ik_sig_priv: bytes,
+    message: bytes,
+    domain_prefix: bytes = MSG_SIG_DOMAIN,
+) -> bytes:
+    """Sign ``domain_prefix || message`` with BOTH Ed25519 and ML-DSA-65 (3373 B)."""
+    if len(ik_sig_priv) != HYBRID_SIG_PRIV_LEN:
+        raise ValueError(
+            f"ik_sig_priv must be {HYBRID_SIG_PRIV_LEN} bytes, got {len(ik_sig_priv)}"
+        )
+    backend = get_pqc_backend()
+    signing_input = domain_prefix + message
+
+    ed_priv_obj = Ed25519PrivateKey.from_private_bytes(ik_sig_priv[:ED25519_PRIV_LEN])
+    ed_sig = ed_priv_obj.sign(signing_input)
+    ml_sig = backend.mldsa65_sign(ik_sig_priv[ED25519_PRIV_LEN:], signing_input)
+    return ed_sig + ml_sig
+
+
+def sig_verify(
+    ik_sig_pub: bytes,
+    message: bytes,
+    signature: bytes,
+    domain_prefix: bytes = MSG_SIG_DOMAIN,
+) -> bool:
+    """Verify BOTH Ed25519 and ML-DSA-65 signatures over ``domain_prefix || message``.
+
+    Rejects (returns ``False``) if either algorithm fails or lengths are invalid.
+    """
+    if len(ik_sig_pub) != HYBRID_SIG_PUB_LEN or len(signature) != HYBRID_SIG_LEN:
+        return False
+
+    backend = get_pqc_backend()
+    signing_input = domain_prefix + message
+
+    ed_pub_bytes = ik_sig_pub[:ED25519_PUB_LEN]
+    ml_pub_bytes = ik_sig_pub[ED25519_PUB_LEN:]
+    ed_sig = signature[:ED25519_SIG_LEN]
+    ml_sig = signature[ED25519_SIG_LEN:]
+
+    ed_ok = False
+    try:
+        Ed25519PublicKey.from_public_bytes(ed_pub_bytes).verify(ed_sig, signing_input)
+        ed_ok = True
+    except (InvalidSignature, ValueError):
+        ed_ok = False
+
+    ml_ok = backend.mldsa65_verify(ml_pub_bytes, signing_input, ml_sig)
+    return ed_ok and ml_ok
+
+
+def sig_fingerprint_sha384(ik_sig_pub: bytes) -> bytes:
+    """Compute the 48-byte SHA-384 fingerprint of a 1984-byte Hybrid identity public key."""
+    if len(ik_sig_pub) != HYBRID_SIG_PUB_LEN:
+        raise ValueError(
+            f"ik_sig_pub must be {HYBRID_SIG_PUB_LEN} bytes, got {len(ik_sig_pub)}"
+        )
+    return hashlib.sha384(ik_sig_pub).digest()
+
+
+# ---------------------------------------------------------------------------
+# 3. Symmetric AEAD (AES-256-GCM), Per-Object Key & Canonical Message AAD
+# ---------------------------------------------------------------------------
+
+
+def _to_utf8_no_pipe(value: str | bytes, field_name: str) -> bytes:
+    raw = value.encode("utf-8") if isinstance(value, str) else value
+    if b"|" in raw:
+        raise ValueError(f"AAD field {field_name!r} must not contain '|'")
+    return raw
+
+
+def derive_object_key(cek: bytes, nonce: bytes, obj_uuid: str | bytes) -> bytes:
+    """Derive per-object 256-bit key:
+    ``K_obj = HKDF-SHA384(ikm=cek, salt=nonce, info=b"tavern-obj-key-v1:" + obj_uuid_utf8, 32)``.
+    """
+    if len(cek) != AES256GCM_KEY_LEN:
+        raise ValueError(f"CEK must be {AES256GCM_KEY_LEN} bytes, got {len(cek)}")
+    if len(nonce) != AES256GCM_NONCE_LEN:
+        raise ValueError(f"Nonce must be {AES256GCM_NONCE_LEN} bytes, got {len(nonce)}")
+    obj_uuid_bytes = obj_uuid.encode("utf-8") if isinstance(obj_uuid, str) else obj_uuid
+    if not obj_uuid_bytes:
+        raise ValueError("obj_uuid must be non-empty")
+    return hkdf_sha384(
+        ikm=cek,
+        salt=nonce,
+        info=OBJ_KEY_INFO_PREFIX + obj_uuid_bytes,
+        length=AES256GCM_KEY_LEN,
+    )
+
+
+def build_message_aad(
+    channel_id: str | bytes,
+    obj_uuid: str | bytes,
+    author_id: str | bytes,
+    epoch: int,
+    reply_to_id: str | bytes | None = None,
+) -> bytes:
+    """Build canonical AES-256-GCM AAD for a channel message."""
+    if epoch < 1:
+        raise ValueError(f"epoch must be >= 1, got {epoch}")
+    ch = _to_utf8_no_pipe(channel_id, "channel_id")
+    obj = _to_utf8_no_pipe(obj_uuid, "obj_uuid")
+    auth = _to_utf8_no_pipe(author_id, "author_id")
+    if not ch or not obj or not auth:
+        raise ValueError("channel_id, obj_uuid, and author_id must be non-empty")
+    rep = b"" if reply_to_id is None else _to_utf8_no_pipe(reply_to_id, "reply_to_id")
+    return (
+        MSG_AAD_PREFIX
+        + ch
+        + b"|"
+        + obj
+        + b"|"
+        + auth
+        + b"|"
+        + str(epoch).encode("ascii")
+        + b"|"
+        + rep
+    )
+
+
+def aead_encrypt(
+    key: bytes,
+    nonce: bytes,
+    plaintext: bytes,
+    aad: bytes = b"",
+) -> bytes:
+    """Encrypt with AES-256-GCM (returns ``ciphertext || tag_16b``)."""
+    if len(key) != AES256GCM_KEY_LEN:
+        raise ValueError(f"AES-256-GCM key must be {AES256GCM_KEY_LEN} bytes, got {len(key)}")
+    if len(nonce) != AES256GCM_NONCE_LEN:
+        raise ValueError(
+            f"AES-256-GCM nonce must be {AES256GCM_NONCE_LEN} bytes, got {len(nonce)}"
+        )
+    return AESGCM(key).encrypt(nonce, plaintext, aad if aad else None)
+
+
+def aead_decrypt(
+    key: bytes,
+    nonce: bytes,
+    ciphertext: bytes,
+    aad: bytes = b"",
+) -> bytes:
+    """Decrypt AES-256-GCM (``ciphertext || tag_16b``); raises ``PqcDecryptionError`` on failure."""
+    if len(key) != AES256GCM_KEY_LEN:
+        raise ValueError(f"AES-256-GCM key must be {AES256GCM_KEY_LEN} bytes, got {len(key)}")
+    if len(nonce) != AES256GCM_NONCE_LEN:
+        raise ValueError(
+            f"AES-256-GCM nonce must be {AES256GCM_NONCE_LEN} bytes, got {len(nonce)}"
+        )
+    if len(ciphertext) < AES256GCM_TAG_LEN:
+        raise PqcDecryptionError("Ciphertext shorter than 16-byte GCM tag")
+    try:
+        return AESGCM(key).decrypt(nonce, ciphertext, aad if aad else None)
+    except InvalidTag as exc:
+        raise PqcDecryptionError("AES-256-GCM authentication failed") from exc
+
+
+def encrypt_message(
+    *,
+    cek: bytes,
+    channel_id: str | bytes,
+    obj_uuid: str | bytes,
+    author_id: str | bytes,
+    epoch: int,
+    plaintext: bytes,
+    reply_to_id: str | bytes | None = None,
+    nonce: bytes | None = None,
+) -> EncryptedMessage:
+    """Encrypt a message payload using per-object HKDF key and canonical message AAD."""
+    actual_nonce = os.urandom(AES256GCM_NONCE_LEN) if nonce is None else nonce
+    k_obj = derive_object_key(cek, actual_nonce, obj_uuid)
+    aad = build_message_aad(channel_id, obj_uuid, author_id, epoch, reply_to_id)
+    ct = aead_encrypt(k_obj, actual_nonce, plaintext, aad)
+    return EncryptedMessage(nonce=actual_nonce, ciphertext=ct, aad=aad)
+
+
+def decrypt_message(
+    *,
+    cek: bytes,
+    channel_id: str | bytes,
+    obj_uuid: str | bytes,
+    author_id: str | bytes,
+    epoch: int,
+    nonce: bytes,
+    ciphertext: bytes,
+    reply_to_id: str | bytes | None = None,
+) -> bytes:
+    """Decrypt a message payload using per-object HKDF key and canonical message AAD."""
+    k_obj = derive_object_key(cek, nonce, obj_uuid)
+    aad = build_message_aad(channel_id, obj_uuid, author_id, epoch, reply_to_id)
+    return aead_decrypt(k_obj, nonce, ciphertext, aad)
+
+
+# ---------------------------------------------------------------------------
+# 4. Media Epoch Key (MEK) Derivation for LiveKit SFrame E2EE
+# ---------------------------------------------------------------------------
+
+
+def derive_mek(cek: bytes, channel_id: str | bytes, epoch: int) -> bytes:
+    """Derive 32-byte LiveKit SFrame Media Epoch Key (MEK).
+
+    ``MEK = HKDF-SHA384(ikm=cek, salt=b"",
+    info=b"tavern-livekit-e2ee-v1|" + channel_id + b"|" + str(epoch), length=32)``.
+    """
+    if len(cek) != AES256GCM_KEY_LEN:
+        raise ValueError(f"CEK must be {AES256GCM_KEY_LEN} bytes, got {len(cek)}")
+    if epoch < 1:
+        raise ValueError(f"epoch must be >= 1, got {epoch}")
+    ch = _to_utf8_no_pipe(channel_id, "channel_id")
+    if not ch:
+        raise ValueError("channel_id must be non-empty")
+    info = MEK_INFO_PREFIX + ch + b"|" + str(epoch).encode("ascii")
+    return hkdf_sha384(ikm=cek, salt=b"", info=info, length=AES256GCM_KEY_LEN)
+
+
+# ---------------------------------------------------------------------------
+# 5. Password & Recovery KDF (Argon2id + HKDF-SHA384)
+# ---------------------------------------------------------------------------
+
+
+def derive_password_keys(
+    password_bytes: bytes,
+    salt: bytes,
+    *,
+    memory_kib: int = ARGON2_MEMORY_KIB,
+    time_cost: int = ARGON2_TIME_COST,
+    parallelism: int = ARGON2_PARALLELISM,
+) -> PasswordDerivedKeys:
+    """Derive separated ``auth_secret`` and ``vault_key`` from a password or recovery key."""
+    if len(salt) != ARGON2_SALT_LEN:
+        raise ValueError(f"Argon2id salt must be {ARGON2_SALT_LEN} bytes, got {len(salt)}")
+    if not (ARGON2_MIN_MEMORY_KIB <= memory_kib <= ARGON2_MAX_MEMORY_KIB):
+        raise ValueError(
+            f"Argon2id memory_kib must be in [{ARGON2_MIN_MEMORY_KIB}, {ARGON2_MAX_MEMORY_KIB}], "
+            f"got {memory_kib}"
+        )
+    if not (ARGON2_MIN_TIME_COST <= time_cost <= ARGON2_MAX_TIME_COST):
+        raise ValueError(
+            f"Argon2id time_cost must be in [{ARGON2_MIN_TIME_COST}, {ARGON2_MAX_TIME_COST}], "
+            f"got {time_cost}"
+        )
+    if not (ARGON2_MIN_PARALLELISM <= parallelism <= ARGON2_MAX_PARALLELISM):
+        raise ValueError(
+            f"Argon2id parallelism must be in "
+            f"[{ARGON2_MIN_PARALLELISM}, {ARGON2_MAX_PARALLELISM}], got {parallelism}"
+        )
+    master = hash_secret_raw(
+        secret=password_bytes,
+        salt=salt,
+        time_cost=time_cost,
+        memory_cost=memory_kib,
+        parallelism=parallelism,
+        hash_len=ARGON2_HASH_LEN,
+        type=Argon2Type.ID,
+    )
+    auth_secret = hkdf_sha384(
+        ikm=master, salt=b"", info=AUTH_SECRET_INFO, length=ARGON2_HASH_LEN
+    )
+    vault_key = hkdf_sha384(
+        ikm=master, salt=b"", info=VAULT_KEY_INFO, length=ARGON2_HASH_LEN
+    )
+    return PasswordDerivedKeys(master=master, auth_secret=auth_secret, vault_key=vault_key)
+
+
+_SERVER_AUTH_HASHER = argon2.PasswordHasher(
+    time_cost=ARGON2_TIME_COST,
+    memory_cost=ARGON2_MEMORY_KIB,
+    parallelism=ARGON2_PARALLELISM,
+    hash_len=ARGON2_HASH_LEN,
+    salt_len=ARGON2_SALT_LEN,
+    type=Argon2Type.ID,
+)
+
+
+def hash_auth_secret(auth_secret: bytes) -> str:
+    """Server-side Argon2id hash of the client-derived 32-byte ``auth_secret``."""
+    if len(auth_secret) != ARGON2_HASH_LEN:
+        raise ValueError(
+            f"auth_secret must be {ARGON2_HASH_LEN} bytes, got {len(auth_secret)}"
+        )
+    return _SERVER_AUTH_HASHER.hash(auth_secret)
+
+
+def verify_auth_secret(stored_hash: str, auth_secret: bytes) -> bool:
+    """Verify a client-derived 32-byte ``auth_secret`` against a stored Argon2id PHC hash."""
+    if len(auth_secret) != ARGON2_HASH_LEN:
+        return False
+    try:
+        return _SERVER_AUTH_HASHER.verify(stored_hash, auth_secret)
+    except (
+        argon2.exceptions.VerifyMismatchError,
+        argon2.exceptions.InvalidHashError,
+        argon2.exceptions.VerificationError,
+    ):
+        return False
+
+
+# ---------------------------------------------------------------------------
+# Server-Side Secret Encryption At Rest (HKDF-SHA384(TAVERN_SECRET_KEY) + AES-256-GCM)
+# ---------------------------------------------------------------------------
+
+
+def derive_server_subkey(server_secret_key: bytes, purpose: str) -> bytes:
+    """Derive a domain-separated 256-bit subkey from ``TAVERN_SECRET_KEY``."""
+    if len(server_secret_key) < 32:
+        raise ValueError("server_secret_key must be at least 32 bytes")
+    purpose_bytes = _to_utf8_no_pipe(purpose, "purpose")
+    if not purpose_bytes:
+        raise ValueError("purpose must be non-empty")
+    return hkdf_sha384(
+        ikm=server_secret_key,
+        salt=b"",
+        info=SERVER_SECRET_INFO_PREFIX + purpose_bytes,
+        length=AES256GCM_KEY_LEN,
+    )
+
+
+def encrypt_server_secret(server_secret_key: bytes, purpose: str, plaintext: bytes) -> bytes:
+    """Encrypt server-held secrets at rest (returns ``nonce_12b || ciphertext || tag_16b``)."""
+    subkey = derive_server_subkey(server_secret_key, purpose)
+    nonce = os.urandom(AES256GCM_NONCE_LEN)
+    aad = SERVER_SECRET_INFO_PREFIX + purpose.encode("utf-8")
+    return nonce + aead_encrypt(subkey, nonce, plaintext, aad)
+
+
+def decrypt_server_secret(server_secret_key: bytes, purpose: str, blob: bytes) -> bytes:
+    """Decrypt a blob produced by ``encrypt_server_secret``."""
+    if len(blob) < AES256GCM_NONCE_LEN + AES256GCM_TAG_LEN:
+        raise PqcDecryptionError("Encrypted server secret blob too short")
+    subkey = derive_server_subkey(server_secret_key, purpose)
+    nonce = blob[:AES256GCM_NONCE_LEN]
+    ciphertext = blob[AES256GCM_NONCE_LEN:]
+    aad = SERVER_SECRET_INFO_PREFIX + purpose.encode("utf-8")
+    return aead_decrypt(subkey, nonce, ciphertext, aad)
