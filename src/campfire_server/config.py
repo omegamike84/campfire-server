@@ -13,7 +13,7 @@ from campfire_server import __version__
 
 API_VERSION: Final[str] = "v1"
 MIN_CLIENT_VERSION: Final[str] = "0.1.0"
-DEFAULT_SCENE_IDS: Final[list[str]] = ["green_dragon_v1"]
+DEFAULT_SCENE_IDS: Final[list[str]] = ["forest_camp_v1"]
 DEFAULT_CAPABILITIES: Final[list[str]] = [
     "e2ee_pqc_v1",
     "livekit_sframe_e2ee",

@@ -42,7 +42,7 @@ Returns server version, supported cryptographic suite, and the server's Hybrid P
     "campfire_3d"
   ],
   "scene_ids": [
-    "green_dragon_v1"
+    "forest_camp_v1"
   ]
 }
 ```

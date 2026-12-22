@@ -61,7 +61,7 @@ def test_get_api_v1_info_contract_and_pq_key() -> None:
         assert body["pqc_suite_version"] == PQC_SUITE_VERSION
         assert body["community_name"] == "The Green Dragon Test"
         assert body["require_invite"] is True
-        assert "green_dragon_v1" in body["scene_ids"]
+        assert "forest_camp_v1" in body["scene_ids"]
         assert "e2ee_pqc_v1" in body["capabilities"]
 
         raw_pub = base64.b64decode(body["server_sig_public_key"])
