@@ -1,4 +1,4 @@
-"""Phase 0 API & security posture tests for tavern-server."""
+"""Phase 0 API & security posture tests for campfire-server."""
 
 from __future__ import annotations
 
@@ -16,33 +16,33 @@ import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
-from tavern_server.config import Settings
-from tavern_server.logging_config import (
+from campfire_server.config import Settings
+from campfire_server.logging_config import (
     REDACTED,
     JsonLogFormatter,
     configure_logging,
     redact_mapping,
 )
-from tavern_server.main import create_app
-from tavern_server.pqc import (
+from campfire_server.main import create_app
+from campfire_server.pqc import (
     HYBRID_SIG_PUB_LEN,
     PQC_SUITE_VERSION,
     sig_fingerprint_sha384,
 )
 
-TEST_LK_KEY = "tavern-pytest-lk-key"
-TEST_LK_SECRET = "tavern-pytest-livekit-secret-not-placeholder-32ch"
+TEST_LK_KEY = "campfire-pytest-lk-key"
+TEST_LK_SECRET = "campfire-pytest-livekit-secret-not-placeholder-32ch"
 
 
 def _make_settings(**overrides: object) -> Settings:
     defaults: dict[str, object] = {
-        "community_name": "The Rusty Anchor Test",
+        "community_name": "The Green Dragon Test",
         "require_invite": True,
         "secret_key": secrets.token_hex(32),
         "server_key_path": None,
         "dev_mode": False,
         "livekit_internal_url": None,
-        "livekit_public_url": "wss://tavern.local/livekit",
+        "livekit_public_url": "wss://campfire.local/livekit",
         "livekit_api_key": TEST_LK_KEY,
         "livekit_api_secret": TEST_LK_SECRET,
     }
@@ -59,9 +59,9 @@ def test_get_api_v1_info_contract_and_pq_key() -> None:
 
         assert body["api_version"] == "v1"
         assert body["pqc_suite_version"] == PQC_SUITE_VERSION
-        assert body["community_name"] == "The Rusty Anchor Test"
+        assert body["community_name"] == "The Green Dragon Test"
         assert body["require_invite"] is True
-        assert "rusty_anchor_v1" in body["scene_ids"]
+        assert "green_dragon_v1" in body["scene_ids"]
         assert "e2ee_pqc_v1" in body["capabilities"]
 
         raw_pub = base64.b64decode(body["server_sig_public_key"])
@@ -162,7 +162,7 @@ def test_dev_livekit_token_enabled_mints_10m_restricted_jwt() -> None:
                 "channel_id": ch_id,
                 "user_id": user_id,
                 "device_id": device_id,
-                "display_name": "TavernKeeper",
+                "display_name": "CampfireHost",
                 "ik_fingerprint": ik_fp,
                 "role": "moderator",
                 "current_key_epoch": 3,
@@ -170,7 +170,7 @@ def test_dev_livekit_token_enabled_mints_10m_restricted_jwt() -> None:
         )
         assert resp.status_code == 200
         body = resp.json()
-        assert body["livekit_url"] == "wss://tavern.local/livekit"
+        assert body["livekit_url"] == "wss://campfire.local/livekit"
         assert body["room_name"] == f"channel:{ch_id}"
         assert body["expires_in_seconds"] == 600
         assert body["current_key_epoch"] == 3
@@ -179,7 +179,7 @@ def test_dev_livekit_token_enabled_mints_10m_restricted_jwt() -> None:
         claims = jwt.decode(body["token"], TEST_LK_SECRET, algorithms=["HS256"])
         assert claims["iss"] == TEST_LK_KEY
         assert claims["sub"] == user_id
-        assert claims["name"] == "TavernKeeper"
+        assert claims["name"] == "CampfireHost"
         issued_at = claims.get("iat", claims["nbf"])
         assert claims["exp"] - issued_at == 600
 
@@ -193,7 +193,7 @@ def test_dev_livekit_token_enabled_mints_10m_restricted_jwt() -> None:
             "user_id": user_id,
             "device_id": device_id,
             "ik_fingerprint": ik_fp,
-            "display_name": "TavernKeeper",
+            "display_name": "CampfireHost",
             "role": "moderator",
             "seat_id": "",
             "toast_active": "false",
@@ -239,26 +239,26 @@ def test_production_settings_reject_placeholder_secrets_and_ephemeral_key_path(
 ) -> None:
     placeholder_secret_key = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
 
-    with pytest.raises(ValidationError, match="TAVERN_SECRET_KEY"):
+    with pytest.raises(ValidationError, match="CAMPFIRE_SECRET_KEY"):
         _make_settings(dev_mode=False, secret_key=placeholder_secret_key)
 
-    with pytest.raises(ValidationError, match="TAVERN_SECRET_KEY"):
+    with pytest.raises(ValidationError, match="CAMPFIRE_SECRET_KEY"):
         _make_settings(dev_mode=False, secret_key="0" * 64)
 
-    with pytest.raises(ValidationError, match="TAVERN_LIVEKIT_API_KEY"):
+    with pytest.raises(ValidationError, match="CAMPFIRE_LIVEKIT_API_KEY"):
         _make_settings(dev_mode=False, livekit_api_key="devkey")
 
-    with pytest.raises(ValidationError, match="TAVERN_LIVEKIT_API_SECRET"):
+    with pytest.raises(ValidationError, match="CAMPFIRE_LIVEKIT_API_SECRET"):
         _make_settings(
             dev_mode=False,
-            livekit_api_secret="devsecret-tavern-phase0-change-me-32chars",
+            livekit_api_secret="devsecret-campfire-phase0-change-me-32chars",
         )
 
-    with pytest.raises(ValidationError, match="TAVERN_LIVEKIT_API_SECRET"):
+    with pytest.raises(ValidationError, match="CAMPFIRE_LIVEKIT_API_SECRET"):
         _make_settings(dev_mode=False, livekit_api_secret="some-secret-change-me")
 
     # Ephemeral default secret_key MUST be rejected when persisting server identity key to disk.
-    with pytest.raises(ValidationError, match="TAVERN_SERVER_KEY_PATH"):
+    with pytest.raises(ValidationError, match="CAMPFIRE_SERVER_KEY_PATH"):
         Settings(
             dev_mode=False,
             server_key_path=tmp_path / "server_identity.key.enc",
@@ -272,7 +272,7 @@ def test_production_settings_reject_placeholder_secrets_and_ephemeral_key_path(
         secret_key=placeholder_secret_key,
         server_key_path=tmp_path / "dev_identity.key.enc",
         livekit_api_key="devkey",
-        livekit_api_secret="devsecret-tavern-phase0-change-me-32chars",
+        livekit_api_secret="devsecret-campfire-phase0-change-me-32chars",
     )
     assert dev_cfg.dev_mode is True
 
@@ -293,7 +293,7 @@ def test_json_log_redaction() -> None:
         "bearer_header": "Bearer abc",
         "items": [
             {"api_key": "nested-api", "safe": "visible"},
-            (f"Bearer {fake_jwt}", f"wss://tavern.local/livekit?token={fake_jwt}"),
+            (f"Bearer {fake_jwt}", f"wss://campfire.local/livekit?token={fake_jwt}"),
         ],
     }
     redacted = redact_mapping(raw)
@@ -318,7 +318,7 @@ def test_json_log_redaction() -> None:
 
     formatter = JsonLogFormatter()
     record = logging.LogRecord(
-        name="tavern_server",
+        name="campfire_server",
         level=logging.INFO,
         pathname=__file__,
         lineno=1,
@@ -347,7 +347,7 @@ def test_json_log_redaction() -> None:
         exc_info = sys.exc_info()
 
     exc_record = logging.LogRecord(
-        name="tavern_server",
+        name="campfire_server",
         level=logging.ERROR,
         pathname=__file__,
         lineno=2,

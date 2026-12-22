@@ -1,10 +1,10 @@
-"""Phase 0 Minimal FastAPI Spike for tavern-server.
+"""Phase 0 Minimal FastAPI Spike for campfire-server.
 
 Exposes:
 - ``GET /api/v1/info`` — pre-auth server discovery & Hybrid Ed25519+ML-DSA-65 identity key
 - ``GET /healthz`` — service & LiveKit reachability probe (zero secret leakage)
 - ``POST /api/v1/dev/livekit-token`` — Phase 0 dev-only 10-minute LiveKit JWT minter
-  (registered ONLY when ``TAVERN_DEV_MODE=true``)
+  (registered ONLY when ``CAMPFIRE_DEV_MODE=true``)
 """
 
 from __future__ import annotations
@@ -24,9 +24,9 @@ from fastapi import FastAPI, HTTPException, Response, status
 from livekit import api as livekit_api
 from pydantic import BaseModel, Field
 
-from tavern_server.config import Settings
-from tavern_server.logging_config import configure_logging
-from tavern_server.pqc import (
+from campfire_server.config import Settings
+from campfire_server.logging_config import configure_logging
+from campfire_server.pqc import (
     HYBRID_SIG_PRIV_LEN,
     PQC_SUITE_VERSION,
     HybridSigKeypair,
@@ -38,7 +38,7 @@ from tavern_server.pqc import (
     sig_public_from_private,
 )
 
-logger = logging.getLogger("tavern_server")
+logger = logging.getLogger("campfire_server")
 
 _SERVER_IDENTITY_PURPOSE = "server_sig_private_key"
 _LIVEKIT_TOKEN_TTL_SECONDS = 600
@@ -158,7 +158,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         async with httpx.AsyncClient() as http_client:
             app.state.http_client = http_client
             logger.info(
-                "tavern-server Phase 0 started",
+                "campfire-server Phase 0 started",
                 extra={
                     "server_version": cfg.server_version,
                     "pqc_suite_version": PQC_SUITE_VERSION,
@@ -170,7 +170,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             yield
 
     app = FastAPI(
-        title="Tavern Server",
+        title="Campfire Server",
         version=cfg.server_version,
         docs_url="/api/docs" if cfg.dev_mode else None,
         redoc_url=None,

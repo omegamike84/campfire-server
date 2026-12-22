@@ -3,9 +3,9 @@ requires = ["hatchling>=1.25.0"]
 build-backend = "hatchling.build"
 
 [project]
-name = "tavern-server"
+name = "campfire-server"
 version = "0.1.0"
-description = "Zero-knowledge post-quantum self-hosted backend for Tavern"
+description = "Zero-knowledge post-quantum self-hosted backend for Campfire"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.12"
@@ -34,7 +34,7 @@ dev = [
 ]
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/tavern_server"]
+packages = ["src/campfire_server"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

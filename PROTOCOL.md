@@ -1,10 +1,10 @@
-# Tavern Protocol Specification — v0.1 (Phase 0)
+# Campfire Protocol Specification — v0.1 (Phase 0)
 
 > **Status:** Draft v0.1 (Phase 0 De-Risk & Cross-Language Crypto Spike)  
 > **Suite Version:** `mlkem768-mldsa65-aes256gcm-v1`  
 > **Transport Baseline:** TLS 1.3 with Post-Quantum Hybrid Key Exchange (`X25519MLKEM768`)
 
-This document defines the public wire contract between `tavern-server` and native clients (`tavern-client` or compatible third-party clients/bots) for Phase 0. All byte layouts, domain-separation labels, and HTTP schemas in this spec are normative and verified by cross-language test vectors in `tests/vectors/pqc_v1_vectors.json`.
+This document defines the public wire contract between `campfire-server` and native clients (`campfire-client` or compatible third-party clients/bots) for Phase 0. All byte layouts, domain-separation labels, and HTTP schemas in this spec are normative and verified by cross-language test vectors in `tests/vectors/pqc_v1_vectors.json`.
 
 ---
 
@@ -14,7 +14,7 @@ This document defines the public wire contract between `tavern-server` and nativ
 * Deployments MUST NOT restrict TLS key-exchange groups to classical-only curves.
 * Local/LAN deployments using `tls internal` MUST pin the server certificate's SHA-384 fingerprint via Trust-On-First-Use (TOFU) in the client rather than disabling TLS verification in production.
 * LiveKit WebRTC media and transient data channels use **single-port UDP mux (`7882/udp`)** with **TCP fallback (`7881/tcp`)** and application-layer SFrame E2EE keyed by the channel Media Epoch Key (`MEK`).
-  * **SFrame Cipher-Suite Disclosure:** While all persistent data, user vaults, and key envelopes use 256-bit `AES-256-GCM` with Hybrid Post-Quantum cryptography (`X25519+ML-KEM-768` / `Ed25519+ML-DSA-65`) and Tavern derives a full 256-bit `MEK`, upstream LiveKit `libwebrtc` SFrame `ENCRYPTION_GCM` currently negotiates **`AES-128-GCM`** on ephemeral live RTP media and data frames (see `docs/adr/ADR-005-pqc-cryptography.md` §3).
+  * **SFrame Cipher-Suite Disclosure:** While all persistent data, user vaults, and key envelopes use 256-bit `AES-256-GCM` with Hybrid Post-Quantum cryptography (`X25519+ML-KEM-768` / `Ed25519+ML-DSA-65`) and Campfire derives a full 256-bit `MEK`, upstream LiveKit `libwebrtc` SFrame `ENCRYPTION_GCM` currently negotiates **`AES-128-GCM`** on ephemeral live RTP media and data frames (see `docs/adr/ADR-005-pqc-cryptography.md` §3).
 
 ---
 
@@ -34,15 +34,15 @@ Returns server version, supported cryptographic suite, and the server's Hybrid P
   "pqc_suite_version": "mlkem768-mldsa65-aes256gcm-v1",
   "server_sig_public_key": "<base64 of 1984-byte Ed25519||ML-DSA-65 public key>",
   "server_sig_fingerprint_sha384": "<96-char lowercase hex SHA-384(server_sig_public_key)>",
-  "community_name": "Tavern Dev Community",
+  "community_name": "Campfire Dev Community",
   "require_invite": true,
   "capabilities": [
     "e2ee_pqc_v1",
     "livekit_sframe_e2ee",
-    "tavern_3d"
+    "campfire_3d"
   ],
   "scene_ids": [
-    "rusty_anchor_v1"
+    "green_dragon_v1"
   ]
 }
 ```
@@ -84,7 +84,7 @@ Reports application and LiveKit SFU reachability without exposing API keys, inte
 
 ### 2.3 `POST /api/v1/dev/livekit-token` (Phase 0 Development-Only)
 
-> **Security Gate:** This route is ONLY registered when `TAVERN_DEV_MODE=true`. When `TAVERN_DEV_MODE=false` (the default and required production setting), requests return `404 Not Found`. Replaced in Phase 1 by authenticated `POST /api/v1/channels/{id}/join`.
+> **Security Gate:** This route is ONLY registered when `CAMPFIRE_DEV_MODE=true`. When `CAMPFIRE_DEV_MODE=false` (the default and required production setting), requests return `404 Not Found`. Replaced in Phase 1 by authenticated `POST /api/v1/channels/{id}/join`.
 
 Mints a **10-minute (`600s`)** LiveKit JWT scoped to room `channel:<channel_id>` with `canUpdateOwnMetadata = false` and compact Participant Attributes (no multi-KB PQ keys inside JWTs).
 
@@ -126,7 +126,7 @@ Mints a **10-minute (`600s`)** LiveKit JWT scoped to room `channel:<channel_id>`
 
 ---
 
-## 3. `TavernCrypto` v1 Wire Format (`mlkem768-mldsa65-aes256gcm-v1`)
+## 3. `CampfireCrypto` v1 Wire Format (`mlkem768-mldsa65-aes256gcm-v1`)
 
 All multi-component artifacts use fixed-length raw big-endian/standard byte concatenation (`||`) with zero ASN.1/DER/PEM wrapper overhead on the wire.
 
@@ -145,7 +145,7 @@ Uses raw RFC 7748 `X25519` keys and raw NIST FIPS 203 `ML-KEM-768` encapsulation
 
 ```text
 ikm  = x25519_ss (32 B) || mlkem768_ss (32 B)
-salt = b"tavern-hybrid-kem-v1"
+salt = b"campfire-hybrid-kem-v1"
 info = kem_ciphertext (1120 B) || dk_kem_pub (1216 B)
 ss   = HKDF-SHA384(ikm, salt, info, length=32)
 ```
@@ -164,7 +164,7 @@ Uses raw RFC 8032 `Ed25519` and raw NIST FIPS 204 pure `ML-DSA-65` (empty contex
 | `signature` | `3373` | `ed25519_sig (64 B) \|\| mldsa65_sig (3309 B)` |
 | `fingerprint_sha384` | `48` | `SHA-384(ik_sig_pub)` |
 
-* **Signing input:** `signing_input = domain_prefix || message` (e.g., `domain_prefix = b"tavern-msg-sig-v1|"`).
+* **Signing input:** `signing_input = domain_prefix || message` (e.g., `domain_prefix = b"campfire-msg-sig-v1|"`).
 * **Verification rule:** Verifiers MUST check **both** `Ed25519` and `ML-DSA-65` over the identical `signing_input`, and MUST reject if either fails or if key/signature byte lengths do not match the table above.
 
 ### 3.3 Symmetric AEAD (`AES-256-GCM`) & Canonical Message AAD
@@ -175,13 +175,13 @@ Uses raw RFC 8032 `Ed25519` and raw NIST FIPS 204 pure `ML-DSA-65` (empty contex
   K_obj = HKDF-SHA384(
       ikm    = cek (32 B),
       salt   = nonce (12 B),
-      info   = b"tavern-obj-key-v1:" || obj_uuid_utf8,
+      info   = b"campfire-obj-key-v1:" || obj_uuid_utf8,
       length = 32
   )
   ```
 * **Canonical Message AAD:**
   ```text
-  AAD = b"tavern-msg-aad-v1|"
+  AAD = b"campfire-msg-aad-v1|"
         || channel_id_utf8 || b"|"
         || obj_uuid_utf8   || b"|"
         || author_id_utf8  || b"|"
@@ -203,11 +203,11 @@ master      = Argon2id(
                   parallelism = 4,
                   hash_len    = 32
               )
-auth_secret = HKDF-SHA384(ikm=master, salt=b"", info=b"tavern-auth-v1",  length=32)
-vault_key   = HKDF-SHA384(ikm=master, salt=b"", info=b"tavern-vault-v1", length=32)
+auth_secret = HKDF-SHA384(ikm=master, salt=b"", info=b"campfire-auth-v1",  length=32)
+vault_key   = HKDF-SHA384(ikm=master, salt=b"", info=b"campfire-vault-v1", length=32)
 ```
 
-* Only `auth_secret` is transmitted over PQ TLS 1.3 to `tavern-server`, which re-hashes it with `Argon2id` before storage.
+* Only `auth_secret` is transmitted over PQ TLS 1.3 to `campfire-server`, which re-hashes it with `Argon2id` before storage.
 * `master` and `vault_key` never leave the client.
 * Note on RFC 5869 `salt = b""`: per RFC 5869 Section 2.2, an empty/absent salt is equivalent to `HashLen` (`48`) zero bytes (`0x00 * 48`).
 
@@ -221,20 +221,20 @@ Each channel's real-time LiveKit session (`channel:<channel_id>`) derives its 25
 MEK = HKDF-SHA384(
           ikm    = cek (32 B),
           salt   = b"",
-          info   = b"tavern-livekit-e2ee-v1|" || channel_id_utf8 || b"|" || ascii_decimal(epoch),
+          info   = b"campfire-livekit-e2ee-v1|" || channel_id_utf8 || b"|" || ascii_decimal(epoch),
           length = 32
       )
 ```
 
-* Clients supply `MEK` locally to their LiveKit SFrame `FrameCryptor` / `KeyProvider` (key index derived from `epoch`) and NEVER transmit `CEK` or `MEK` to `tavern-server` or LiveKit Server.
+* Clients supply `MEK` locally to their LiveKit SFrame `FrameCryptor` / `KeyProvider` (key index derived from `epoch`) and NEVER transmit `CEK` or `MEK` to `campfire-server` or LiveKit Server.
 * When a channel rotates to `epoch + 1`, remaining authorized members derive the new `MEK` and ratchet/update the LiveKit key provider immediately.
-* **Cipher-Suite Disclosure (Upstream `libwebrtc` SFrame):** All persistent data, vaults, and key envelopes use 256-bit `AES-256-GCM` + Hybrid PQ (`X25519+ML-KEM-768` / `Ed25519+ML-DSA-65`), and Tavern always derives and supplies a full 256-bit `MEK` to LiveKit's `KeyProvider`. However, upstream LiveKit `libwebrtc` SFrame `ENCRYPTION_GCM` currently negotiates **`AES-128-GCM`** on ephemeral live RTP media and data frames (matching `docs/adr/ADR-005-pqc-cryptography.md` §3). Clients and UI indicators MUST state this accurately and MUST NOT claim `AES-256-GCM` for live SFrame frames while upstream `libwebrtc` negotiates `AES-128-GCM`.
+* **Cipher-Suite Disclosure (Upstream `libwebrtc` SFrame):** All persistent data, vaults, and key envelopes use 256-bit `AES-256-GCM` + Hybrid PQ (`X25519+ML-KEM-768` / `Ed25519+ML-DSA-65`), and Campfire always derives and supplies a full 256-bit `MEK` to LiveKit's `KeyProvider`. However, upstream LiveKit `libwebrtc` SFrame `ENCRYPTION_GCM` currently negotiates **`AES-128-GCM`** on ephemeral live RTP media and data frames (matching `docs/adr/ADR-005-pqc-cryptography.md` §3). Clients and UI indicators MUST state this accurately and MUST NOT claim `AES-256-GCM` for live SFrame frames while upstream `libwebrtc` negotiates `AES-128-GCM`.
 
 ---
 
 ## 5. Transient LiveKit Data Packet Framing
 
-High-frequency spatial movement and transient room cues travel over **SFrame-encrypted LiveKit Data Channels** using compact, little-endian binary frames—never Godot `bytes_to_var` / Variant deserialization and never multi-KB PQ signatures per tick. Wire layouts MUST match `tavern-client/scripts/network/transient_packet_codec.gd` byte-for-byte.
+High-frequency spatial movement and transient room cues travel over **SFrame-encrypted LiveKit Data Channels** using compact, little-endian binary frames—never Godot `bytes_to_var` / Variant deserialization and never multi-KB PQ signatures per tick. Wire layouts MUST match `campfire-client/scripts/network/transient_packet_codec.gd` byte-for-byte.
 
 Every packet starts with a 2-byte header: `[version: uint8 = 0x01, msg_type: uint8]` (little-endian throughout). Receivers MUST drop packets with unknown versions, unknown message types, wrong lengths, `NaN`/`Inf` floats, out-of-range fields, unknown flags/emote IDs, or rates exceeding the per-peer limits below.
 
@@ -287,7 +287,7 @@ Fixed size: **`3 bytes`** (`<BBB>`):
 
 ## 6. Cross-Language Test Vectors
 
-Normative hex-encoded vectors are stored in `tests/vectors/pqc_v1_vectors.json` (generated by `scripts/generate_pqc_vectors.py` and verified in CI by `tests/test_pqc.py`). Any implementation of `TavernCrypto` v1 MUST:
+Normative hex-encoded vectors are stored in `tests/vectors/pqc_v1_vectors.json` (generated by `scripts/generate_pqc_vectors.py` and verified in CI by `tests/test_pqc.py`). Any implementation of `CampfireCrypto` v1 MUST:
 1. Decapsulate `hybrid_kem.kem_ciphertext_hex` with `hybrid_kem.dk_kem_priv_hex` and match `hybrid_kem.shared_secret_hex`.
 2. Verify `hybrid_sig.signature_hex` against `hybrid_sig.ik_sig_pub_hex` and `hybrid_sig.message_hex`, and match `hybrid_sig.fingerprint_sha384_hex`.
 3. Reproduce `k_obj_hex`, `aad_hex`, and `ciphertext_with_tag_hex` for both `aead_message.root_message` and `aead_message.reply_message`, and decrypt back to `plaintext_hex`.

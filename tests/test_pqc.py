@@ -1,4 +1,4 @@
-"""Unit & cross-language vector tests for TavernCrypto v1 (src/tavern_server/pqc.py)."""
+"""Unit & cross-language vector tests for CampfireCrypto v1 (src/campfire_server/pqc.py)."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from tavern_server.pqc import (
+from campfire_server.pqc import (
     AES256GCM_KEY_LEN,
     AES256GCM_NONCE_LEN,
     AES256GCM_TAG_LEN,
@@ -123,7 +123,7 @@ class TestHybridSignatures:
         assert len(kp.private_key) == HYBRID_SIG_PRIV_LEN == 4064
         assert sig_public_from_private(kp.private_key) == kp.public_key
 
-        msg = b"hello post-quantum tavern"
+        msg = b"hello post-quantum campfire"
         sig = sig_sign(kp.private_key, msg)
         assert len(sig) == HYBRID_SIG_LEN == 3373
         assert sig_verify(kp.public_key, msg, sig) is True
@@ -162,7 +162,7 @@ class TestAeadMessagesAndMek:
         obj = "01950000-0000-7000-8000-000000000002"
         author = "01950000-0000-7000-8000-000000000003"
         reply = "01950000-0000-7000-8000-000000000004"
-        pt = b"Zero-knowledge tavern chat payload"
+        pt = b"Zero-knowledge campfire chat payload"
 
         enc = encrypt_message(
             cek=cek,

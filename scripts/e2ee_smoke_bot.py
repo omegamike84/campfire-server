@@ -27,7 +27,7 @@ from dataclasses import dataclass
 import httpx
 import jwt
 
-from tavern_server.pqc import (
+from campfire_server.pqc import (
     HYBRID_SIG_PUB_LEN,
     PQC_SUITE_VERSION,
     derive_mek,
@@ -36,7 +36,7 @@ from tavern_server.pqc import (
 )
 
 # Canonical v1 transient data packet framing
-# Matches PROTOCOL.md Section 5 and tavern-client/scripts/network/transient_packet_codec.gd
+# Matches PROTOCOL.md Section 5 and campfire-client/scripts/network/transient_packet_codec.gd
 DATA_PACKET_VERSION = 0x01
 MSG_TYPE_TRANSFORM = 0x01  # Lossy (<=25 Hz): <BBIffffB> (23 bytes)
 MSG_TYPE_EMOTE = 0x02  # Reliable (<=5 Hz): <BBIB> (7 bytes)
@@ -334,12 +334,12 @@ async def run_smoke(args: argparse.Namespace) -> int:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Tavern Phase 0/1 E2EE LiveKit SFrame smoke bot"
+        description="Campfire Phase 0/1 E2EE LiveKit SFrame smoke bot"
     )
     parser.add_argument(
         "--server-url",
         default="https://localhost",
-        help="Base URL of tavern-server (default: https://localhost)",
+        help="Base URL of campfire-server (default: https://localhost)",
     )
     parser.add_argument(
         "--livekit-url",

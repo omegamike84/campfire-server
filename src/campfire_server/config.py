@@ -9,18 +9,18 @@ from typing import Final
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from tavern_server import __version__
+from campfire_server import __version__
 
 API_VERSION: Final[str] = "v1"
 MIN_CLIENT_VERSION: Final[str] = "0.1.0"
-DEFAULT_SCENE_IDS: Final[list[str]] = ["rusty_anchor_v1"]
+DEFAULT_SCENE_IDS: Final[list[str]] = ["green_dragon_v1"]
 DEFAULT_CAPABILITIES: Final[list[str]] = [
     "e2ee_pqc_v1",
     "livekit_sframe_e2ee",
-    "tavern_3d",
+    "campfire_3d",
 ]
 
-# Known .env.example / development placeholders rejected when TAVERN_DEV_MODE=false
+# Known .env.example / development placeholders rejected when CAMPFIRE_DEV_MODE=false
 _PLACEHOLDER_SECRET_KEYS: Final[frozenset[str]] = frozenset(
     {
         "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
@@ -33,10 +33,10 @@ _PLACEHOLDER_LIVEKIT_SECRET_PREFIX: Final[str] = "devsecret-"  # noqa: S105
 
 
 class Settings(BaseSettings):
-    """Runtime settings for tavern-server."""
+    """Runtime settings for campfire-server."""
 
     model_config = SettingsConfigDict(
-        env_prefix="TAVERN_",
+        env_prefix="CAMPFIRE_",
         env_file=".env",
         env_file_encoding="utf-8",
         extra="ignore",
@@ -46,7 +46,7 @@ class Settings(BaseSettings):
     api_version: str = Field(default=API_VERSION)
     min_client_version: str = Field(default=MIN_CLIENT_VERSION)
 
-    community_name: str = Field(default="Tavern Community", min_length=1, max_length=120)
+    community_name: str = Field(default="Campfire Community", min_length=1, max_length=120)
     require_invite: bool = Field(default=True)
     scene_ids: list[str] = Field(default_factory=lambda: list(DEFAULT_SCENE_IDS))
     capabilities: list[str] = Field(default_factory=lambda: list(DEFAULT_CAPABILITIES))
@@ -77,16 +77,17 @@ class Settings(BaseSettings):
         try:
             decoded = bytes.fromhex(raw)
         except ValueError as exc:
-            raise ValueError("TAVERN_SECRET_KEY must be valid hex (>= 32 bytes)") from exc
+            raise ValueError("CAMPFIRE_SECRET_KEY must be valid hex (>= 32 bytes)") from exc
         if len(decoded) < 32:
-            raise ValueError("TAVERN_SECRET_KEY must decode to at least 32 bytes (64 hex chars)")
+            raise ValueError("CAMPFIRE_SECRET_KEY must decode to at least 32 bytes (64 hex chars)")
         return SecretStr(raw)
 
     @model_validator(mode="after")
     def _validate_production_guardrails(self) -> Settings:
         if self.server_key_path is not None and "secret_key" not in self.model_fields_set:
             raise ValueError(
-                "TAVERN_SECRET_KEY must be explicitly set when TAVERN_SERVER_KEY_PATH is configured"
+                "CAMPFIRE_SECRET_KEY must be explicitly set when "
+                "CAMPFIRE_SERVER_KEY_PATH is configured"
             )
 
         if not self.dev_mode:
@@ -96,15 +97,15 @@ class Settings(BaseSettings):
                 or secret_hex.startswith(_PLACEHOLDER_SECRET_PREFIX)
             ):
                 raise ValueError(
-                    "Refusing to start with placeholder TAVERN_SECRET_KEY when "
-                    "TAVERN_DEV_MODE=false"
+                    "Refusing to start with placeholder CAMPFIRE_SECRET_KEY when "
+                    "CAMPFIRE_DEV_MODE=false"
                 )
 
             lk_key = self.livekit_api_key.strip().lower()
             if lk_key in _PLACEHOLDER_LIVEKIT_API_KEYS:
                 raise ValueError(
-                    "Refusing to start with placeholder TAVERN_LIVEKIT_API_KEY when "
-                    "TAVERN_DEV_MODE=false"
+                    "Refusing to start with placeholder CAMPFIRE_LIVEKIT_API_KEY when "
+                    "CAMPFIRE_DEV_MODE=false"
                 )
 
             lk_secret = self.livekit_api_secret.get_secret_value().strip().lower()
@@ -113,8 +114,8 @@ class Settings(BaseSettings):
                 or "change-me" in lk_secret
             ):
                 raise ValueError(
-                    "Refusing to start with placeholder TAVERN_LIVEKIT_API_SECRET when "
-                    "TAVERN_DEV_MODE=false"
+                    "Refusing to start with placeholder CAMPFIRE_LIVEKIT_API_SECRET when "
+                    "CAMPFIRE_DEV_MODE=false"
                 )
 
         return self

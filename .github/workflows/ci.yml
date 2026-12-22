@@ -31,5 +31,5 @@ jobs:
       - name: Lint (ruff check)
         run: uv run ruff check src tests scripts
 
-      - name: Run pytest suite (including TavernCrypto v1 cross-language vectors)
+      - name: Run pytest suite (including CampfireCrypto v1 cross-language vectors)
         run: uv run pytest -v

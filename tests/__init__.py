@@ -1,1 +1,1 @@
-"""Test suite for tavern-server."""
+"""Test suite for campfire-server."""

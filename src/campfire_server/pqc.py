@@ -1,6 +1,6 @@
-"""TavernCrypto v1 — Post-Quantum Hybrid Cryptographic Primitives.
+"""CampfireCrypto v1 — Post-Quantum Hybrid Cryptographic Primitives.
 
-Implements the cross-language TavernCrypto v1 wire specification
+Implements the cross-language CampfireCrypto v1 wire specification
 (``pqc_suite_version = "mlkem768-mldsa65-aes256gcm-v1"``) using:
 
 - OpenSSL 3.5+ / 4.x ``libcrypto`` (via ``ctypes``) for NIST FIPS 203
@@ -40,7 +40,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 # ---------------------------------------------------------------------------
-# Protocol & Wire-Format Constants (MUST match tavern-client byte-for-byte)
+# Protocol & Wire-Format Constants (MUST match campfire-client byte-for-byte)
 # ---------------------------------------------------------------------------
 
 PQC_SUITE_VERSION: Final[str] = "mlkem768-mldsa65-aes256gcm-v1"
@@ -95,20 +95,20 @@ ARGON2_SALT_LEN: Final[int] = 16
 _ZERO_X25519_BYTES: Final[bytes] = b"\x00" * X25519_SS_LEN
 
 # Domain Separation Labels
-KEM_HKDF_SALT: Final[bytes] = b"tavern-hybrid-kem-v1"
-OBJ_KEY_INFO_PREFIX: Final[bytes] = b"tavern-obj-key-v1:"
-MSG_AAD_PREFIX: Final[bytes] = b"tavern-msg-aad-v1|"
-MSG_SIG_DOMAIN: Final[bytes] = b"tavern-msg-sig-v1|"
-MEK_INFO_PREFIX: Final[bytes] = b"tavern-livekit-e2ee-v1|"
-AUTH_SECRET_INFO: Final[bytes] = b"tavern-auth-v1"
-VAULT_KEY_INFO: Final[bytes] = b"tavern-vault-v1"
-CEK_ENVELOPE_AAD_PREFIX: Final[bytes] = b"tavern-cek-env-aad-v1|"
-CEK_ENVELOPE_SIG_DOMAIN: Final[bytes] = b"tavern-cek-env-sig-v1|"
-SERVER_SECRET_INFO_PREFIX: Final[bytes] = b"tavern-server-secret-v1|"
+KEM_HKDF_SALT: Final[bytes] = b"campfire-hybrid-kem-v1"
+OBJ_KEY_INFO_PREFIX: Final[bytes] = b"campfire-obj-key-v1:"
+MSG_AAD_PREFIX: Final[bytes] = b"campfire-msg-aad-v1|"
+MSG_SIG_DOMAIN: Final[bytes] = b"campfire-msg-sig-v1|"
+MEK_INFO_PREFIX: Final[bytes] = b"campfire-livekit-e2ee-v1|"
+AUTH_SECRET_INFO: Final[bytes] = b"campfire-auth-v1"
+VAULT_KEY_INFO: Final[bytes] = b"campfire-vault-v1"
+CEK_ENVELOPE_AAD_PREFIX: Final[bytes] = b"campfire-cek-env-aad-v1|"
+CEK_ENVELOPE_SIG_DOMAIN: Final[bytes] = b"campfire-cek-env-sig-v1|"
+SERVER_SECRET_INFO_PREFIX: Final[bytes] = b"campfire-server-secret-v1|"
 
 
 class PqcError(Exception):
-    """Base error for TavernCrypto operations."""
+    """Base error for CampfireCrypto operations."""
 
 
 class PqcBackendError(PqcError):
@@ -170,7 +170,7 @@ class _OpenSslPqcBackend:
     @staticmethod
     def _load_libcrypto() -> ctypes.CDLL:
         candidates: list[str] = []
-        env_path = os.environ.get("TAVERN_LIBCRYPTO_PATH")
+        env_path = os.environ.get("CAMPFIRE_LIBCRYPTO_PATH")
         if env_path:
             candidates.append(env_path)
         found = ctypes.util.find_library("crypto")
@@ -839,7 +839,7 @@ def _to_utf8_no_pipe(value: str | bytes, field_name: str) -> bytes:
 
 def derive_object_key(cek: bytes, nonce: bytes, obj_uuid: str | bytes) -> bytes:
     """Derive per-object 256-bit key:
-    ``K_obj = HKDF-SHA384(ikm=cek, salt=nonce, info=b"tavern-obj-key-v1:" + obj_uuid_utf8, 32)``.
+    ``K_obj = HKDF-SHA384(ikm=cek, salt=nonce, info=b"campfire-obj-key-v1:" + obj_uuid_utf8, 32)``.
     """
     if len(cek) != AES256GCM_KEY_LEN:
         raise ValueError(f"CEK must be {AES256GCM_KEY_LEN} bytes, got {len(cek)}")
@@ -968,7 +968,7 @@ def derive_mek(cek: bytes, channel_id: str | bytes, epoch: int) -> bytes:
     """Derive 32-byte LiveKit SFrame Media Epoch Key (MEK).
 
     ``MEK = HKDF-SHA384(ikm=cek, salt=b"",
-    info=b"tavern-livekit-e2ee-v1|" + channel_id + b"|" + str(epoch), length=32)``.
+    info=b"campfire-livekit-e2ee-v1|" + channel_id + b"|" + str(epoch), length=32)``.
     """
     if len(cek) != AES256GCM_KEY_LEN:
         raise ValueError(f"CEK must be {AES256GCM_KEY_LEN} bytes, got {len(cek)}")
@@ -1064,12 +1064,12 @@ def verify_auth_secret(stored_hash: str, auth_secret: bytes) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Server-Side Secret Encryption At Rest (HKDF-SHA384(TAVERN_SECRET_KEY) + AES-256-GCM)
+# Server-Side Secret Encryption At Rest (HKDF-SHA384(CAMPFIRE_SECRET_KEY) + AES-256-GCM)
 # ---------------------------------------------------------------------------
 
 
 def derive_server_subkey(server_secret_key: bytes, purpose: str) -> bytes:
-    """Derive a domain-separated 256-bit subkey from ``TAVERN_SECRET_KEY``."""
+    """Derive a domain-separated 256-bit subkey from ``CAMPFIRE_SECRET_KEY``."""
     if len(server_secret_key) < 32:
         raise ValueError("server_secret_key must be at least 32 bytes")
     purpose_bytes = _to_utf8_no_pipe(purpose, "purpose")

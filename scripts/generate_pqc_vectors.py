@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Generate verified cross-language TavernCrypto v1 test vectors.
+"""Generate verified cross-language CampfireCrypto v1 test vectors.
 
 Writes ``tests/vectors/pqc_v1_vectors.json`` with hex-encoded artifacts so
-``tavern-client`` (Godot/C++ GDExtension) GUT/gdUnit4 tests can directly
+``campfire-client`` (Godot/C++ GDExtension) GUT/gdUnit4 tests can directly
 decapsulate, verify signatures, decrypt AES-256-GCM messages, and check
 HKDF-SHA384 / Argon2id derivations against Python-generated PQ outputs.
 """
@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from tavern_server.pqc import (
+from campfire_server.pqc import (
     ARGON2_HASH_LEN,
     ARGON2_MEMORY_KIB,
     ARGON2_PARALLELISM,
@@ -63,7 +63,7 @@ def generate_vectors() -> dict[str, object]:
 
     # 2. Hybrid Signature (Ed25519 + ML-DSA-65)
     sig_kp = sig_keygen()
-    sig_message = b"Tavern Phase 0 cross-language post-quantum signature test payload"
+    sig_message = b"Campfire Phase 0 cross-language post-quantum signature test payload"
     signature = sig_sign(sig_kp.private_key, sig_message, domain_prefix=MSG_SIG_DOMAIN)
     if not sig_verify(sig_kp.public_key, sig_message, signature, domain_prefix=MSG_SIG_DOMAIN):
         raise RuntimeError("Hybrid signature verify failed while generating vectors")
@@ -77,7 +77,7 @@ def generate_vectors() -> dict[str, object]:
     reply_to_id = "01950000-0000-7000-8000-000000000099"
     epoch = 1
     nonce = bytes.fromhex("a1b2c3d4e5f60718293a4b5c")
-    plaintext = b"Meet at The Rusty Anchor fireplace table! \xf0\x9f\x8d\xba"
+    plaintext = b"Meet at The Green Dragon campfire table! \xf0\x9f\x94\xa5"
 
     enc_root = encrypt_message(
         cek=cek,
@@ -123,7 +123,7 @@ def generate_vectors() -> dict[str, object]:
     mek_epoch_2 = derive_mek(cek, channel_id, 2)
 
     # 5. Password & Recovery KDF (Argon2id + HKDF-SHA384)
-    password_utf8 = "correct-horse-quantum-tavern-2026!"
+    password_utf8 = "correct-horse-quantum-campfire-2026!"
     salt = bytes.fromhex("00112233445566778899aabbccddeeff")
     pw_keys = derive_password_keys(password_utf8.encode("utf-8"), salt)
 
@@ -220,7 +220,7 @@ def main() -> None:
     vectors = generate_vectors()
     DEFAULT_OUTPUT.parent.mkdir(parents=True, exist_ok=True)
     DEFAULT_OUTPUT.write_text(json.dumps(vectors, indent=2) + "\n", encoding="utf-8")
-    print(f"Wrote verified TavernCrypto v1 vectors to {DEFAULT_OUTPUT}")
+    print(f"Wrote verified CampfireCrypto v1 vectors to {DEFAULT_OUTPUT}")
 
 
 if __name__ == "__main__":

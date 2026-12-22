@@ -1,6 +1,6 @@
-# tavern-server
+# campfire-server
 
-Open-source (`Apache-2.0`), zero-knowledge, post-quantum self-hosted backend for **Tavern**.
+Open-source (`Apache-2.0`), zero-knowledge, post-quantum self-hosted backend for **Campfire**.
 
 > **Current Milestone:** Phase 0 — Technical & Post-Quantum Crypto De-Risk Spike  
 > **PQC Suite:** `mlkem768-mldsa65-aes256gcm-v1` (NIST FIPS 203 `ML-KEM-768` + `X25519`, NIST FIPS 204 `ML-DSA-65` + `Ed25519`, `AES-256-GCM`, `HKDF-SHA384`, `Argon2id`, over Caddy 2.10+ PQ-Hybrid TLS 1.3 `X25519MLKEM768`)
@@ -18,7 +18,7 @@ uv run ruff check src tests scripts
 uv run pytest -v
 ```
 
-Regenerate cross-language `TavernCrypto` v1 test vectors (`tests/vectors/pqc_v1_vectors.json`):
+Regenerate cross-language `CampfireCrypto` v1 test vectors (`tests/vectors/pqc_v1_vectors.json`):
 
 ```bash
 uv run python scripts/generate_pqc_vectors.py
@@ -28,7 +28,7 @@ uv run python scripts/generate_pqc_vectors.py
 
 ```bash
 cp .env.example .env
-# Optional: set TAVERN_HTTPS_PORT=8443 in .env if host port 443 is already in use.
+# Optional: set CAMPFIRE_HTTPS_PORT=8443 in .env if host port 443 is already in use.
 docker compose -f docker-compose.dev.yml up -d --build
 ```
 
@@ -49,5 +49,5 @@ docker compose -f docker-compose.dev.yml down -v
 
 ## Documentation
 
-* [`PROTOCOL.md`](./PROTOCOL.md) — Phase 0 v0.1 REST, `TavernCrypto` v1 wire format, `MEK` derivation, and transient data packet framing.
+* [`PROTOCOL.md`](./PROTOCOL.md) — Phase 0 v0.1 REST, `CampfireCrypto` v1 wire format, `MEK` derivation, and transient data packet framing.
 * [`docs/adr/ADR-005-pqc-cryptography.md`](./docs/adr/ADR-005-pqc-cryptography.md) — Post-quantum cryptographic architecture, OpenSSL 3.5+ vs `liboqs` evaluation, and LiveKit SFrame cipher-suite analysis.

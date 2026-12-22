@@ -1,4 +1,4 @@
-# Tavern Phase 0 Development LiveKit SFU Configuration
+# Campfire Phase 0 Development LiveKit SFU Configuration
 # Single-port UDP mux (7882/udp) + TCP fallback (7881/tcp) per BLUEPRINT.md.
 # LiveKit operates strictly as a zero-knowledge SFU forwarding SFrame E2EE media & data.
 
@@ -13,10 +13,10 @@ rtc:
 
 # Development credentials matching .env.example — MUST be replaced in production.
 keys:
-  devkey: devsecret-tavern-phase0-change-me-32chars
+  devkey: devsecret-campfire-phase0-change-me-32chars
 
 room:
-  # Hard V1 Tavern occupancy cap (2..16 occupants); per-room limits also enforced via API.
+  # Hard V1 Campfire occupancy cap (2..16 occupants); per-room limits also enforced via API.
   max_participants: 16
   empty_timeout: 300
 
