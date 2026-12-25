@@ -208,25 +208,36 @@ async def join_channel(
     avatar_recipe_str = _compact_avatar_recipe_json(
         payload.avatar_recipe if payload is not None else None
     )
+    ch_id = channel.id
+    max_occupants = channel.max_occupants
+    scene_id = channel.scene_id
+    current_key_epoch = channel.current_key_epoch
+    ik_fingerprint = device_key.fingerprint_sha384
+    user_id = auth.user.id
+    device_id = auth.device_id
+    display_name = auth.user.display_name
+    user_role = auth.user.role
+    # Release DB connection before in-memory lock / LiveKit RPCs.
+    await db.close()
 
     cfg: Settings = request.app.state.settings
     lk_service: LiveKitServiceProtocol = request.app.state.livekit_service
 
     reserved = await room_state.reserve_slot(
-        channel.id,
-        auth.user.id,
-        channel.max_occupants,
+        ch_id,
+        user_id,
+        max_occupants,
         ttl_s=DEFAULT_RESERVATION_TTL_S,
     )
     if not reserved:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail=f"Campfire Full ({channel.max_occupants}/{channel.max_occupants})",
+            detail=f"Campfire Full ({max_occupants}/{max_occupants})",
         )
 
-    room_name = build_room_name(channel.id)
+    room_name = build_room_name(ch_id)
     try:
-        await lk_service.ensure_room_max_participants(room_name, channel.max_occupants)
+        await lk_service.ensure_room_max_participants(room_name, max_occupants)
     except Exception as exc:
         logger.warning(
             "failed ensuring LiveKit room max_participants",
@@ -235,28 +246,28 @@ async def join_channel(
 
     try:
         token = lk_service.mint_join_token(
-            channel_id=channel.id,
-            user_id=auth.user.id,
-            device_id=auth.device_id,
-            display_name=auth.user.display_name,
-            ik_fingerprint=device_key.fingerprint_sha384,
-            role=auth.user.role,
+            channel_id=ch_id,
+            user_id=user_id,
+            device_id=device_id,
+            display_name=display_name,
+            ik_fingerprint=ik_fingerprint,
+            role=user_role,
             avatar_recipe=avatar_recipe_str,
             seat_id="",
             toast_active=False,
             ttl_seconds=LIVEKIT_TOKEN_TTL_SECONDS,
         )
     except LiveKitNotConfiguredError as exc:
-        await room_state.release_reservation(channel.id, auth.user.id)
+        await room_state.release_reservation(ch_id, user_id)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="LiveKit credentials are not configured",
         ) from exc
 
     snapshot = await room_state.snapshot(
-        channel.id,
-        channel.max_occupants,
-        scene_id=channel.scene_id,
+        ch_id,
+        max_occupants,
+        scene_id=scene_id,
     )
     return JoinChannelResponse(
         livekit_url=cfg.livekit_public_url,
@@ -264,7 +275,7 @@ async def join_channel(
         room_name=room_name,
         expires_in_seconds=LIVEKIT_TOKEN_TTL_SECONDS,
         reservation_expires_in_seconds=int(DEFAULT_RESERVATION_TTL_S),
-        current_key_epoch=channel.current_key_epoch,
+        current_key_epoch=current_key_epoch,
         room_snapshot=snapshot,
     )
 
@@ -281,40 +292,45 @@ async def leave_channel(
     room_state: RoomStateManager = request.app.state.room_state
     ws_hub: AppWsHub = request.app.state.ws_hub
     member_ids = await get_channel_member_ids(db, channel)
+    ch_id = channel.id
+    max_occupants = channel.max_occupants
+    user_id = auth.user.id
+    # Release DB connection before WS fan-out.
+    await db.close()
 
-    result = await room_state.mark_left(channel.id, auth.user.id)
+    result = await room_state.mark_left(ch_id, user_id)
     if result.released_seat_id is not None:
         await ws_hub.broadcast_channel(
-            channel.id,
+            ch_id,
             member_ids,
             "seat_updated",
             {
-                "channel_id": str(channel.id),
+                "channel_id": str(ch_id),
                 "seat_id": result.released_seat_id,
                 "user_id": None,
             },
         )
     if result.released_toast:
         await ws_hub.broadcast_channel(
-            channel.id,
+            ch_id,
             member_ids,
             "toast_updated",
             {
-                "channel_id": str(channel.id),
+                "channel_id": str(ch_id),
                 "active": False,
-                "actor_id": str(auth.user.id),
+                "actor_id": str(user_id),
                 "expires_at": None,
             },
         )
     if result.removed:
         await ws_hub.broadcast_channel(
-            channel.id,
+            ch_id,
             member_ids,
             "occupancy_update",
             {
-                "channel_id": str(channel.id),
+                "channel_id": str(ch_id),
                 "occupant_count": result.occupant_count,
-                "max_occupants": channel.max_occupants,
+                "max_occupants": max_occupants,
             },
         )
 
@@ -336,12 +352,18 @@ async def claim_seat(
 ) -> ClaimSeatResponse:
     """Atomically claim a manifest-validated seat inside a channel."""
     channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    member_ids = await get_channel_member_ids(db, channel)
+    ch_id = channel.id
+    scene_id = channel.scene_id or "forest_camp_v1"
+    user_id = auth.user.id
+    # Release DB connection before LiveKit RPC / WS fan-out.
+    await db.close()
+
     manifests: RoomManifestRegistry = request.app.state.room_manifests
     room_state: RoomStateManager = request.app.state.room_state
     lk_service: LiveKitServiceProtocol = request.app.state.livekit_service
     ws_hub: AppWsHub = request.app.state.ws_hub
 
-    scene_id = channel.scene_id or "forest_camp_v1"
     valid_seats = manifests.valid_seat_ids(scene_id)
     if not valid_seats:
         raise HTTPException(
@@ -351,8 +373,8 @@ async def claim_seat(
 
     try:
         result = await room_state.claim_seat(
-            channel.id,
-            auth.user.id,
+            ch_id,
+            user_id,
             payload.seat_id,
             valid_seats,
         )
@@ -367,11 +389,11 @@ async def claim_seat(
             detail=str(exc),
         ) from exc
 
-    room_name = build_room_name(channel.id)
+    room_name = build_room_name(ch_id)
     try:
         await lk_service.update_participant_attributes(
             room_name,
-            str(auth.user.id).lower(),
+            str(user_id).lower(),
             {"seat_id": result.seat_id},
         )
     except Exception as exc:
@@ -380,33 +402,32 @@ async def claim_seat(
             extra={"room_name": room_name, "error": type(exc).__name__},
         )
 
-    member_ids = await get_channel_member_ids(db, channel)
     if result.previous_seat_id is not None:
         await ws_hub.broadcast_channel(
-            channel.id,
+            ch_id,
             member_ids,
             "seat_updated",
             {
-                "channel_id": str(channel.id),
+                "channel_id": str(ch_id),
                 "seat_id": result.previous_seat_id,
                 "user_id": None,
             },
         )
     await ws_hub.broadcast_channel(
-        channel.id,
+        ch_id,
         member_ids,
         "seat_updated",
         {
-            "channel_id": str(channel.id),
+            "channel_id": str(ch_id),
             "seat_id": result.seat_id,
-            "user_id": str(auth.user.id),
+            "user_id": str(user_id),
         },
     )
 
     return ClaimSeatResponse(
-        channel_id=channel.id,
+        channel_id=ch_id,
         seat_id=result.seat_id,
-        user_id=auth.user.id,
+        user_id=user_id,
         previous_seat_id=result.previous_seat_id,
     )
 
@@ -421,21 +442,27 @@ async def release_seat(
 ) -> ReleaseSeatResponse:
     """Release the caller's currently held seat in a channel."""
     channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    member_ids = await get_channel_member_ids(db, channel)
+    ch_id = channel.id
+    user_id = auth.user.id
+    # Release DB connection before LiveKit RPC / WS fan-out.
+    await db.close()
+
     room_state: RoomStateManager = request.app.state.room_state
     lk_service: LiveKitServiceProtocol = request.app.state.livekit_service
     ws_hub: AppWsHub = request.app.state.ws_hub
 
     released = await room_state.release_seat(
-        channel.id,
-        auth.user.id,
+        ch_id,
+        user_id,
         payload.seat_id if payload is not None else None,
     )
     if released is not None:
-        room_name = build_room_name(channel.id)
+        room_name = build_room_name(ch_id)
         try:
             await lk_service.update_participant_attributes(
                 room_name,
-                str(auth.user.id).lower(),
+                str(user_id).lower(),
                 {"seat_id": ""},
             )
         except Exception as exc:
@@ -443,20 +470,19 @@ async def release_seat(
                 "failed clearing LiveKit seat_id attribute",
                 extra={"room_name": room_name, "error": type(exc).__name__},
             )
-        member_ids = await get_channel_member_ids(db, channel)
         await ws_hub.broadcast_channel(
-            channel.id,
+            ch_id,
             member_ids,
             "seat_updated",
             {
-                "channel_id": str(channel.id),
+                "channel_id": str(ch_id),
                 "seat_id": released,
                 "user_id": None,
             },
         )
 
     return ReleaseSeatResponse(
-        channel_id=channel.id,
+        channel_id=ch_id,
         seat_id=released,
         released=released is not None,
     )
@@ -472,6 +498,12 @@ async def set_toast(
 ) -> ToastResponse:
     """Set or clear the authoritative room-wide Toast/Announce state."""
     channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    member_ids = await get_channel_member_ids(db, channel)
+    ch_id = channel.id
+    user_id = auth.user.id
+    # Release DB connection before LiveKit RPC / WS fan-out.
+    await db.close()
+
     room_state: RoomStateManager = request.app.state.room_state
     lk_service: LiveKitServiceProtocol = request.app.state.livekit_service
     ws_hub: AppWsHub = request.app.state.ws_hub
@@ -481,16 +513,16 @@ async def set_toast(
         expires_at = datetime.now(UTC) + timedelta(seconds=payload.duration_seconds)
 
     result = await room_state.set_toast(
-        channel.id,
-        auth.user.id,
+        ch_id,
+        user_id,
         payload.active,
         expires_at=expires_at,
     )
 
-    room_name = build_room_name(channel.id)
+    room_name = build_room_name(ch_id)
     if (
         result.previous_toast_user_id is not None
-        and result.previous_toast_user_id != str(auth.user.id).lower()
+        and result.previous_toast_user_id != str(user_id).lower()
     ):
         try:
             await lk_service.update_participant_attributes(
@@ -506,7 +538,7 @@ async def set_toast(
     try:
         await lk_service.update_participant_attributes(
             room_name,
-            str(auth.user.id).lower(),
+            str(user_id).lower(),
             {"toast_active": "true" if payload.active else "false"},
         )
     except Exception as exc:
@@ -516,23 +548,22 @@ async def set_toast(
         )
 
     expires_iso = expires_at.isoformat() if expires_at is not None else None
-    member_ids = await get_channel_member_ids(db, channel)
     await ws_hub.broadcast_channel(
-        channel.id,
+        ch_id,
         member_ids,
         "toast_updated",
         {
-            "channel_id": str(channel.id),
+            "channel_id": str(ch_id),
             "active": payload.active,
-            "actor_id": str(auth.user.id),
+            "actor_id": str(user_id),
             "expires_at": expires_iso,
         },
     )
 
     return ToastResponse(
-        channel_id=channel.id,
+        channel_id=ch_id,
         active=payload.active,
-        actor_id=auth.user.id,
+        actor_id=user_id,
         expires_at=expires_iso,
     )
 
@@ -572,39 +603,34 @@ async def kick_member(
     lk_service: LiveKitServiceProtocol = request.app.state.livekit_service
     room_state: RoomStateManager = request.app.state.room_state
     ws_hub: AppWsHub = request.app.state.ws_hub
-    room_name = build_room_name(channel.id)
+    ch_id = channel.id
+    ch_is_private = channel.is_private
+    ch_current_epoch = channel.current_key_epoch
+    ch_max_occupants = channel.max_occupants
+    target_id = target.id
+    room_name = build_room_name(ch_id)
 
-    # 1. Remove participant from LiveKit SFU (best-effort if unconfigured/unreachable).
-    try:
-        await lk_service.remove_participant(room_name, str(target.id).lower())
-    except Exception as exc:
-        logger.warning(
-            "failed removing participant from LiveKit",
-            extra={
-                "room_name": room_name,
-                "target_user_id": str(target.id),
-                "error": type(exc).__name__,
-            },
-        )
-
-    # 2. Revoke active sessions (and identity keys + ban flag on ban).
+    # 1. Revoke active sessions (and identity keys + ban flag on ban) & persist audit log first
+    #    so DB connections are never held idle across LiveKit RPCs or WS fan-out.
     now = datetime.now(UTC)
     sess_res = await db.execute(
         update(Session)
-        .where(Session.user_id == target.id, Session.revoked_at.is_(None))
+        .where(Session.user_id == target_id, Session.revoked_at.is_(None))
         .values(revoked_at=now)
     )
     sessions_revoked = int(sess_res.rowcount or 0)
 
     keys_revoked = 0
-    rotation_channels: list[Channel] = [channel]
+    rotation_channels: list[tuple[UUID, bool, int]] = [
+        (ch_id, ch_is_private, ch_current_epoch)
+    ]
     if payload.ban:
         target.is_banned = True
         target.status = "banned"
         key_res = await db.execute(
             update(UserIdentityKey)
             .where(
-                UserIdentityKey.user_id == target.id,
+                UserIdentityKey.user_id == target_id,
                 UserIdentityKey.revoked_at.is_(None),
             )
             .values(revoked_at=now)
@@ -613,134 +639,162 @@ async def kick_member(
 
         # Gather all channels accessible to target (public + private memberships) before removal.
         member_ch_ids_subq = select(ChannelMember.channel_id).where(
-            ChannelMember.user_id == target.id
+            ChannelMember.user_id == target_id
         )
         all_accessible = (
             await db.execute(
-                select(Channel).where(
+                select(Channel.id, Channel.is_private, Channel.current_key_epoch).where(
                     (Channel.is_private.is_(False)) | (Channel.id.in_(member_ch_ids_subq))
                 )
             )
-        ).scalars().all()
-        seen_ids = {channel.id}
-        for ch in all_accessible:
-            if ch.id not in seen_ids:
-                rotation_channels.append(ch)
-                seen_ids.add(ch.id)
+        ).all()
+        seen_ids = {ch_id}
+        for r_id, r_private, r_epoch in all_accessible:
+            if r_id not in seen_ids:
+                rotation_channels.append((r_id, r_private, r_epoch))
+                seen_ids.add(r_id)
 
-        await db.execute(delete(ChannelMember).where(ChannelMember.user_id == target.id))
-    elif channel.is_private:
+        await db.execute(delete(ChannelMember).where(ChannelMember.user_id == target_id))
+    elif ch_is_private:
         # Remove kicked user from private channel allowlist so they don't keep access on re-login.
         await db.execute(
             delete(ChannelMember).where(
-                ChannelMember.channel_id == channel.id,
-                ChannelMember.user_id == target.id,
+                ChannelMember.channel_id == ch_id,
+                ChannelMember.user_id == target_id,
             )
         )
-    else:
-        # Record timed exclusion for non-ban kicks from public channels (default 900s).
-        await room_state.record_kick_exclusion(channel.id, target.id)
 
-    # 5. Append moderation audit log before commit so DB state is atomic.
+    # Flush membership deletions before loading post-removal member sets in one bulk query.
+    await db.flush()
+    private_rot_ids = [r_id for r_id, r_private, _ in rotation_channels if r_private]
+    rot_member_map: dict[UUID, set[str]] = {cid: set() for cid in private_rot_ids}
+    if private_rot_ids:
+        m_rows = (
+            await db.execute(
+                select(ChannelMember.channel_id, ChannelMember.user_id).where(
+                    ChannelMember.channel_id.in_(private_rot_ids)
+                )
+            )
+        ).all()
+        for cid, uid in m_rows:
+            rot_member_map[cid].add(str(uid).lower())
+
     action = "ban" if payload.ban else "kick"
     db.add(
         ModerationLog(
             id=uuid4(),
             action=action,
             actor_id=auth.user.id,
-            target_user_id=target.id,
-            channel_id=channel.id,
+            target_user_id=target_id,
+            channel_id=ch_id,
             notes_encrypted=reason_bytes,
         )
     )
     await db.commit()
+    # Release DB connection before external LiveKit RPCs and WS broadcasts.
+    await db.close()
+
+    if not payload.ban and not ch_is_private:
+        # Record timed exclusion for non-ban kicks from public channels (default 900s).
+        await room_state.record_kick_exclusion(ch_id, target_id)
+
+    # 2. Remove participant from LiveKit SFU (best-effort if unconfigured/unreachable).
+    try:
+        await lk_service.remove_participant(room_name, str(target_id).lower())
+    except Exception as exc:
+        logger.warning(
+            "failed removing participant from LiveKit",
+            extra={
+                "room_name": room_name,
+                "target_user_id": str(target_id),
+                "error": type(exc).__name__,
+            },
+        )
 
     # Release any authoritative room state held by the target.
-    leave_result = await room_state.mark_left(channel.id, target.id)
-    member_ids = await get_channel_member_ids(db, channel)
-    next_epoch = channel.current_key_epoch + 1
+    leave_result = await room_state.mark_left(ch_id, target_id)
+    member_ids = rot_member_map[ch_id] if ch_is_private else None
+    next_epoch = ch_current_epoch + 1
 
     # 3. Broadcast member_kicked + cek_rotation_required over App WS.
     await ws_hub.broadcast_channel(
-        channel.id,
+        ch_id,
         member_ids,
         "member_kicked",
         {
-            "channel_id": str(channel.id),
-            "target_user_id": str(target.id),
+            "channel_id": str(ch_id),
+            "target_user_id": str(target_id),
             "banned": payload.ban,
         },
     )
-    for rot_ch in rotation_channels:
-        rot_member_ids = (
-            member_ids if rot_ch.id == channel.id else await get_channel_member_ids(db, rot_ch)
-        )
+    for r_id, r_private, r_epoch in rotation_channels:
+        rot_member_ids = rot_member_map[r_id] if r_private else None
         await ws_hub.broadcast_channel(
-            rot_ch.id,
+            r_id,
             rot_member_ids,
             "cek_rotation_required",
             {
-                "channel_id": str(rot_ch.id),
-                "current_epoch": rot_ch.current_key_epoch,
-                "next_epoch": rot_ch.current_key_epoch + 1,
+                "channel_id": str(r_id),
+                "current_epoch": r_epoch,
+                "next_epoch": r_epoch + 1,
                 "reason": action,
-                "excluded_user_id": str(target.id),
+                "excluded_user_id": str(target_id),
                 "excluded_device_id": None,
             },
-            exclude_user_id=target.id,
+            exclude_user_id=target_id,
         )
     if leave_result.released_seat_id is not None:
         await ws_hub.broadcast_channel(
-            channel.id,
+            ch_id,
             member_ids,
             "seat_updated",
             {
-                "channel_id": str(channel.id),
+                "channel_id": str(ch_id),
                 "seat_id": leave_result.released_seat_id,
                 "user_id": None,
             },
-            exclude_user_id=target.id,
+            exclude_user_id=target_id,
         )
     if leave_result.released_toast:
         await ws_hub.broadcast_channel(
-            channel.id,
+            ch_id,
             member_ids,
             "toast_updated",
             {
-                "channel_id": str(channel.id),
+                "channel_id": str(ch_id),
                 "active": False,
-                "actor_id": str(target.id),
+                "actor_id": str(target_id),
                 "expires_at": None,
             },
-            exclude_user_id=target.id,
+            exclude_user_id=target_id,
         )
     if leave_result.removed:
         await ws_hub.broadcast_channel(
-            channel.id,
+            ch_id,
             member_ids,
             "occupancy_update",
             {
-                "channel_id": str(channel.id),
+                "channel_id": str(ch_id),
                 "occupant_count": leave_result.occupant_count,
-                "max_occupants": channel.max_occupants,
+                "max_occupants": ch_max_occupants,
             },
-            exclude_user_id=target.id,
+            exclude_user_id=target_id,
         )
 
     # 4. Close target's active App WebSocket connections.
     await ws_hub.disconnect_user(
-        target.id,
+        target_id,
         code=4403,
         reason="banned" if payload.ban else "kicked",
     )
 
     return KickResponse(
-        channel_id=channel.id,
-        target_user_id=target.id,
+        channel_id=ch_id,
+        target_user_id=target_id,
         banned=payload.ban,
         sessions_revoked=sessions_revoked,
         keys_revoked=keys_revoked,
-        current_key_epoch=channel.current_key_epoch,
+        current_key_epoch=ch_current_epoch,
         next_key_epoch=next_epoch,
     )
 
@@ -767,13 +821,29 @@ async def mute_member(
     lk_service: LiveKitServiceProtocol = request.app.state.livekit_service
     room_state: RoomStateManager = request.app.state.room_state
     ws_hub: AppWsHub = request.app.state.ws_hub
+    ch_id = channel.id
+    target_id = target.id
+    member_ids = await get_channel_member_ids(db, channel)
 
-    room_name = build_room_name(channel.id)
+    db.add(
+        ModerationLog(
+            id=uuid4(),
+            action="mute" if payload.muted else "unmute",
+            actor_id=auth.user.id,
+            target_user_id=target_id,
+            channel_id=ch_id,
+        )
+    )
+    await db.commit()
+    # Release DB connection before LiveKit RPC / WS fan-out.
+    await db.close()
+
+    room_name = build_room_name(ch_id)
     muted_track_sids: list[str] = []
     try:
         muted_track_sids = await lk_service.mute_published_track(
             room_name,
-            str(target.id).lower(),
+            str(target_id).lower(),
             payload.track_sid,
             payload.muted,
         )
@@ -782,39 +852,27 @@ async def mute_member(
             "failed muting LiveKit track",
             extra={
                 "room_name": room_name,
-                "target_user_id": str(target.id),
+                "target_user_id": str(target_id),
                 "error": type(exc).__name__,
             },
         )
 
-    await room_state.set_muted(channel.id, target.id, payload.muted)
+    await room_state.set_muted(ch_id, target_id, payload.muted)
 
-    db.add(
-        ModerationLog(
-            id=uuid4(),
-            action="mute" if payload.muted else "unmute",
-            actor_id=auth.user.id,
-            target_user_id=target.id,
-            channel_id=channel.id,
-        )
-    )
-    await db.commit()
-
-    member_ids = await get_channel_member_ids(db, channel)
     await ws_hub.broadcast_channel(
-        channel.id,
+        ch_id,
         member_ids,
         "member_muted",
         {
-            "channel_id": str(channel.id),
-            "target_user_id": str(target.id),
+            "channel_id": str(ch_id),
+            "target_user_id": str(target_id),
             "muted": payload.muted,
         },
     )
 
     return MuteResponse(
-        channel_id=channel.id,
-        target_user_id=target.id,
+        channel_id=ch_id,
+        target_user_id=target_id,
         muted=payload.muted,
         muted_track_sids=muted_track_sids,
     )

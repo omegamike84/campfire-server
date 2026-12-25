@@ -13,6 +13,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from campfire_server.db.models import ChannelKeyEpoch, Message
@@ -184,6 +185,7 @@ async def post_message(
             detail="Message ID already exists",
         )
 
+    member_ids = await get_channel_member_ids(db, channel)
     msg = Message(
         id=payload.id,
         channel_id=channel.id,
@@ -197,15 +199,23 @@ async def post_message(
         sender_sig=sender_sig,
     )
     db.add(msg)
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Message ID already exists",
+        ) from exc
     await db.refresh(msg)
     public_msg = _message_to_public(msg)
+    # Release DB connection back to pool before WS fan-out.
+    await db.close()
 
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
     if ws_hub is not None:
-        member_ids = await get_channel_member_ids(db, channel)
         await ws_hub.broadcast_channel(
-            channel.id,
+            public_msg.channel_id,
             member_ids,
             "message_created",
             {

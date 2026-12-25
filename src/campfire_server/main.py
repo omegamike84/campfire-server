@@ -224,6 +224,10 @@ def create_app(
             )
             yield
 
+        lk_aclose = getattr(app.state.livekit_service, "aclose", None)
+        if callable(lk_aclose):
+            await lk_aclose()
+
         if db_engine is not None:
             await db_engine.dispose()
 

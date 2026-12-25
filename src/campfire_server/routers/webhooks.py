@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any
 from uuid import UUID
@@ -21,6 +22,8 @@ from campfire_server.ws_hub import AppWsHub
 router = APIRouter(prefix="/api/v1/webhooks", tags=["webhooks"])
 
 logger = logging.getLogger("campfire_server.routers.webhooks")
+
+MAX_WEBHOOK_BODY_BYTES = 256 * 1024  # 256 KiB cap on incoming LiveKit webhook bodies
 
 
 def _parse_channel_id(room_name: str) -> UUID | None:
@@ -71,11 +74,31 @@ def _participant_info_dict(participant: Any) -> dict[str, Any]:
 async def receive_livekit_webhook(request: Request) -> dict[str, str]:
     """Verify LiveKit webhook JWT signature + SHA-256 body hash and update room state."""
     lk_service: LiveKitServiceProtocol = request.app.state.livekit_service
-    raw_body = await request.body()
+    content_length = request.headers.get("content-length")
+    if content_length is not None:
+        try:
+            declared_len = int(content_length)
+        except ValueError:
+            declared_len = -1
+        if declared_len > MAX_WEBHOOK_BODY_BYTES:
+            raise HTTPException(
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                detail="Webhook body exceeds maximum allowed size (256 KiB)",
+            )
+
+    body_chunks = bytearray()
+    async for chunk in request.stream():
+        if len(body_chunks) + len(chunk) > MAX_WEBHOOK_BODY_BYTES:
+            raise HTTPException(
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                detail="Webhook body exceeds maximum allowed size (256 KiB)",
+            )
+        body_chunks.extend(chunk)
+    raw_body = bytes(body_chunks)
     auth_header = request.headers.get("authorization", "")
 
     try:
-        event = lk_service.verify_webhook(raw_body, auth_header)
+        event = await asyncio.to_thread(lk_service.verify_webhook, raw_body, auth_header)
     except LiveKitNotConfiguredError as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,

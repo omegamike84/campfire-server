@@ -8,6 +8,7 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import func, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from campfire_server.db.models import (
@@ -143,7 +144,14 @@ async def register_device(
         fingerprint_sha384=sig_fingerprint_sha384(ik_sig_pub).hex(),
     )
     db.add(row)
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="device_id is already registered",
+        ) from exc
     await db.refresh(row)
     return _key_to_public(row)
 
@@ -206,12 +214,6 @@ async def revoke_my_device(
 
         ws_hub = getattr(request.app.state, "ws_hub", None)
         if ws_hub is not None:
-            await ws_hub.disconnect_device(
-                auth.user.id,
-                device_id,
-                code=4401,
-                reason="device_revoked",
-            )
             member_channel_ids = select(ChannelMember.channel_id).where(
                 ChannelMember.user_id == auth.user.id
             )
@@ -222,17 +224,31 @@ async def revoke_my_device(
                     )
                 )
             ).scalars().all()
-            for ch in channels:
-                member_ids: set[str] | None = None
-                if ch.is_private:
-                    m_rows = (
-                        await db.execute(
-                            select(ChannelMember.user_id).where(
-                                ChannelMember.channel_id == ch.id
-                            )
+            private_ids = [ch.id for ch in channels if ch.is_private]
+            private_member_map: dict[UUID, set[str]] = {cid: set() for cid in private_ids}
+            if private_ids:
+                m_rows = (
+                    await db.execute(
+                        select(ChannelMember.channel_id, ChannelMember.user_id).where(
+                            ChannelMember.channel_id.in_(private_ids)
                         )
-                    ).scalars().all()
-                    member_ids = {str(uid).lower() for uid in m_rows}
+                    )
+                ).all()
+                for cid, uid in m_rows:
+                    private_member_map[cid].add(str(uid).lower())
+            # Release DB connection back to pool before WS disconnects/broadcasts.
+            await db.close()
+
+            await ws_hub.disconnect_device(
+                auth.user.id,
+                device_id,
+                code=4401,
+                reason="device_revoked",
+            )
+            for ch in channels:
+                member_ids: set[str] | None = (
+                    private_member_map[ch.id] if ch.is_private else None
+                )
                 await ws_hub.broadcast_channel(
                     ch.id,
                     member_ids,

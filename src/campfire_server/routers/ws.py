@@ -82,36 +82,52 @@ async def _authenticate_ws(
 
     now = datetime.now(UTC)
     async with session_factory() as db:
-        user = await db.get(User, user_id)
-        if user is None or user.is_banned or user.status != "active":
-            return None
-
-        session_row = (
+        row = (
             await db.execute(
-                select(Session.revoked_at, Session.expires_at).where(
-                    Session.id == session_id,
-                    Session.user_id == user.id,
-                    Session.device_id == device_id,
+                select(
+                    User.is_banned,
+                    User.status,
+                    Session.id,
+                    Session.revoked_at,
+                    Session.expires_at,
+                    UserIdentityKey.id,
+                    UserIdentityKey.revoked_at,
                 )
+                .outerjoin(
+                    Session,
+                    (Session.id == session_id)
+                    & (Session.user_id == User.id)
+                    & (Session.device_id == device_id),
+                )
+                .outerjoin(
+                    UserIdentityKey,
+                    (UserIdentityKey.user_id == User.id)
+                    & (UserIdentityKey.device_id == device_id),
+                )
+                .where(User.id == user_id)
             )
         ).first()
+        if row is None:
+            return None
+        (
+            is_banned,
+            user_status,
+            sess_id,
+            sess_revoked_at,
+            sess_expires_at,
+            key_id,
+            key_revoked_at,
+        ) = row
         if (
-            session_row is None
-            or session_row[0] is not None
-            or ensure_utc(session_row[1]) <= now
+            is_banned
+            or user_status != "active"
+            or sess_id is None
+            or sess_revoked_at is not None
+            or sess_expires_at is None
+            or ensure_utc(sess_expires_at) <= now
+            or key_id is None
+            or key_revoked_at is not None
         ):
-            return None
-
-        # Fail closed: require active, registered device key.
-        key_row = (
-            await db.execute(
-                select(UserIdentityKey.revoked_at).where(
-                    UserIdentityKey.user_id == user.id,
-                    UserIdentityKey.device_id == device_id,
-                )
-            )
-        ).first()
-        if key_row is None or key_row[0] is not None:
             return None
 
     return user_id, device_id, jti, exp_ts

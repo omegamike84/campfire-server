@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime
 from typing import Annotated
 from uuid import UUID
@@ -9,6 +10,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from campfire_server.db.models import (
@@ -16,6 +18,7 @@ from campfire_server.db.models import (
     ChannelKeyEnvelope,
     ChannelKeyEpoch,
     ChannelMember,
+    User,
     UserIdentityKey,
 )
 from campfire_server.pqc import (
@@ -38,6 +41,7 @@ _MIN_WRAPPED_CEK_BYTES = AES256GCM_NONCE_LEN + AES256GCM_TAG_LEN  # 28 B minimum
 _MAX_WRAPPED_CEK_BYTES = 256
 _MAX_ENVELOPE_BATCH = 256
 _MAX_NAME_CIPHERTEXT_BYTES = 4096
+_ENVELOPE_SIG_VERIFY_CONCURRENCY = 4
 
 
 class ChannelPublic(BaseModel):
@@ -233,6 +237,23 @@ async def create_channel(
     if payload.creator_device_id is not None:
         await require_active_device(db, auth.user.id, payload.creator_device_id)
 
+    member_set = set(payload.member_ids)
+    if member_set:
+        valid_member_rows = (
+            await db.execute(
+                select(User.id).where(
+                    User.id.in_(member_set),
+                    User.is_banned.is_(False),
+                    User.status == "active",
+                )
+            )
+        ).scalars().all()
+        if set(valid_member_rows) != member_set:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="One or more member_ids are unknown, inactive, or banned",
+            )
+
     scene_id = payload.scene_id
     if payload.type == "campfire" and scene_id is None:
         scene_id = "forest_camp_v1"
@@ -252,7 +273,6 @@ async def create_channel(
     db.add(channel)
     await db.flush()
 
-    member_set = set(payload.member_ids)
     if payload.is_private:
         member_set.add(auth.user.id)
     for member_id in member_set:
@@ -447,7 +467,7 @@ async def upload_cek_envelopes(
         )
 
     seen_recipients: set[UUID] = set()
-    to_insert: list[ChannelKeyEnvelope] = []
+    decoded_items: list[tuple[UUID, bytes, bytes, bytes, bytes]] = []
 
     for item in payload.envelopes:
         if item.recipient_device_id in seen_recipients:
@@ -473,8 +493,6 @@ async def upload_cek_envelopes(
             field_name="sender_sig",
             exact_len=HYBRID_SIG_LEN,
         )
-
-        # Verify Hybrid Ed25519+ML-DSA-65 signature over canonical CEK envelope payload.
         aad = build_cek_envelope_aad(
             str(channel.id),
             payload.epoch,
@@ -482,65 +500,114 @@ async def upload_cek_envelopes(
             str(item.recipient_device_id),
         )
         sig_payload = aad + b"|" + kem_ct + wrapped_cek
-        if not await sig_verify_async(
-            sender_key.ik_sig_pub,
-            sig_payload,
-            sender_sig,
-            domain_prefix=CEK_ENVELOPE_SIG_DOMAIN,
-        ):
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Invalid sender_sig for recipient device {item.recipient_device_id}",
-            )
+        decoded_items.append(
+            (item.recipient_device_id, kem_ct, wrapped_cek, sender_sig, sig_payload)
+        )
 
-        # Confirm recipient device exists and is active.
-        recipient_key = (
-            await db.execute(
-                select(UserIdentityKey).where(
-                    UserIdentityKey.device_id == item.recipient_device_id,
-                    UserIdentityKey.revoked_at.is_(None),
-                )
+    recipient_device_ids = [rec_id for rec_id, *_ in decoded_items]
+
+    # Bulk query 1: load all active recipient identity keys.
+    recipient_key_rows = (
+        await db.execute(
+            select(UserIdentityKey).where(
+                UserIdentityKey.device_id.in_(recipient_device_ids),
+                UserIdentityKey.revoked_at.is_(None),
             )
-        ).scalar_one_or_none()
-        if recipient_key is None:
+        )
+    ).scalars().all()
+    recipient_keys_by_device = {row.device_id: row for row in recipient_key_rows}
+    for rec_id in recipient_device_ids:
+        if rec_id not in recipient_keys_by_device:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Active recipient device not found: {item.recipient_device_id}",
+                detail=f"Active recipient device not found: {rec_id}",
             )
-        if channel.is_private:
-            rec_member = await db.get(ChannelMember, (channel.id, recipient_key.user_id))
-            if rec_member is None:
+
+    # Bulk query 2 (private channels only): verify all recipients belong to channel members.
+    if channel.is_private:
+        recipient_user_ids = {row.user_id for row in recipient_keys_by_device.values()}
+        member_rows = (
+            await db.execute(
+                select(ChannelMember.user_id).where(
+                    ChannelMember.channel_id == channel.id,
+                    ChannelMember.user_id.in_(recipient_user_ids),
+                )
+            )
+        ).scalars().all()
+        allowed_user_ids = set(member_rows)
+        for rec_id in recipient_device_ids:
+            if recipient_keys_by_device[rec_id].user_id not in allowed_user_ids:
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail="Recipient device does not belong to a member of this private channel",
                 )
 
-        existing_env = await db.get(
-            ChannelKeyEnvelope, (channel.id, payload.epoch, item.recipient_device_id)
+    # Bulk query 3: reject duplicates already stored for (channel_id, epoch).
+    existing_rec_rows = (
+        await db.execute(
+            select(ChannelKeyEnvelope.recipient_device_id).where(
+                ChannelKeyEnvelope.channel_id == channel.id,
+                ChannelKeyEnvelope.epoch == payload.epoch,
+                ChannelKeyEnvelope.recipient_device_id.in_(recipient_device_ids),
+            )
         )
-        if existing_env is not None:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=(
-                    f"Envelope already exists for epoch {payload.epoch} "
-                    f"and device {item.recipient_device_id}"
-                ),
+    ).scalars().all()
+    if existing_rec_rows:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"Envelope already exists for epoch {payload.epoch} "
+                f"and device {existing_rec_rows[0]}"
+            ),
+        )
+
+    # Verify Hybrid Ed25519+ML-DSA-65 signatures concurrently with bounded parallelism.
+    sem = asyncio.Semaphore(_ENVELOPE_SIG_VERIFY_CONCURRENCY)
+
+    async def _verify_one(sig_payload: bytes, sender_sig: bytes) -> bool:
+        async with sem:
+            return await sig_verify_async(
+                sender_key.ik_sig_pub,
+                sig_payload,
+                sender_sig,
+                domain_prefix=CEK_ENVELOPE_SIG_DOMAIN,
             )
 
-        to_insert.append(
-            ChannelKeyEnvelope(
-                channel_id=channel.id,
-                epoch=payload.epoch,
-                recipient_device_id=item.recipient_device_id,
-                sender_device_id=payload.sender_device_id,
-                kem_ciphertext=kem_ct,
-                wrapped_cek=wrapped_cek,
-                sender_sig=sender_sig,
-            )
+    verify_results = await asyncio.gather(
+        *(
+            _verify_one(sig_payload, sender_sig)
+            for _, _, _, sender_sig, sig_payload in decoded_items
         )
+    )
+    for (rec_id, _, _, _, _), is_valid in zip(decoded_items, verify_results, strict=True):
+        if not is_valid:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Invalid sender_sig for recipient device {rec_id}",
+            )
+
+    to_insert = [
+        ChannelKeyEnvelope(
+            channel_id=channel.id,
+            epoch=payload.epoch,
+            recipient_device_id=rec_id,
+            sender_device_id=payload.sender_device_id,
+            kem_ciphertext=kem_ct,
+            wrapped_cek=wrapped_cek,
+            sender_sig=sender_sig,
+        )
+        for rec_id, kem_ct, wrapped_cek, sender_sig, _ in decoded_items
+    ]
 
     db.add_all(to_insert)
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="One or more envelopes already exist for this epoch",
+        ) from exc
     return UploadEnvelopesResponse(
         channel_id=channel.id,
         epoch=payload.epoch,

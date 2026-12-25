@@ -211,6 +211,7 @@ class Session(Base):
     """Active/rotated refresh-token sessions with family-level reuse detection."""
 
     __tablename__ = "sessions"
+    __table_args__ = (Index("ix_sessions_expires_at", "expires_at"),)
 
     id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
     user_id: Mapped[UUID] = mapped_column(
@@ -370,6 +371,7 @@ class ChannelMember(Base):
     """Allowlist membership for ``is_private = true`` channels."""
 
     __tablename__ = "channel_members"
+    __table_args__ = (Index("ix_channel_members_user_id", "user_id"),)
 
     channel_id: Mapped[UUID] = mapped_column(
         _UUID, ForeignKey("channels.id", ondelete="CASCADE"), primary_key=True
@@ -432,6 +434,14 @@ class Message(Base):
         CheckConstraint("epoch >= 1", name="epoch_positive"),
         CheckConstraint("message_type IN ('default','poll','system')", name="message_type_valid"),
         Index("ix_messages_channel_created_desc", "channel_id", text("created_at DESC")),
+        Index(
+            "ix_messages_channel_active_created_id_desc",
+            "channel_id",
+            text("created_at DESC"),
+            text("id DESC"),
+            postgresql_where=text("deleted_at IS NULL"),
+            sqlite_where=text("deleted_at IS NULL"),
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)

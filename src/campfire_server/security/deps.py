@@ -73,8 +73,39 @@ async def get_current_auth(
             headers={"WWW-Authenticate": "Bearer"},
         ) from exc
 
-    user = await db.get(User, user_id)
-    if user is None or user.is_banned or user.status != "active":
+    now = datetime.now(UTC)
+    row = (
+        await db.execute(
+            select(
+                User,
+                Session.id,
+                Session.revoked_at,
+                Session.expires_at,
+                UserIdentityKey.id,
+                UserIdentityKey.revoked_at,
+            )
+            .outerjoin(
+                Session,
+                (Session.id == session_id)
+                & (Session.user_id == User.id)
+                & (Session.device_id == device_id),
+            )
+            .outerjoin(
+                UserIdentityKey,
+                (UserIdentityKey.user_id == User.id)
+                & (UserIdentityKey.device_id == device_id),
+            )
+            .where(User.id == user_id)
+        )
+    ).first()
+    if row is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Account is inactive or banned",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    user, sess_id, sess_revoked_at, sess_expires_at, key_id, key_revoked_at = row
+    if user.is_banned or user.status != "active":
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Account is inactive or banned",
@@ -82,20 +113,11 @@ async def get_current_auth(
         )
 
     # Confirm the bound session is still active (not revoked or expired).
-    now = datetime.now(UTC)
-    session_row = (
-        await db.execute(
-            select(Session.revoked_at, Session.expires_at).where(
-                Session.id == session_id,
-                Session.user_id == user.id,
-                Session.device_id == device_id,
-            )
-        )
-    ).first()
     if (
-        session_row is None
-        or session_row[0] is not None
-        or ensure_utc(session_row[1]) <= now
+        sess_id is None
+        or sess_revoked_at is not None
+        or sess_expires_at is None
+        or ensure_utc(sess_expires_at) <= now
     ):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -104,12 +126,7 @@ async def get_current_auth(
         )
 
     # Fail closed: reject access tokens for unregistered or revoked devices.
-    key_stmt = select(UserIdentityKey.revoked_at).where(
-        UserIdentityKey.user_id == user.id,
-        UserIdentityKey.device_id == device_id,
-    )
-    key_row = (await db.execute(key_stmt)).first()
-    if key_row is None or key_row[0] is not None:
+    if key_id is None or key_revoked_at is not None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Device is unregistered or has been revoked",

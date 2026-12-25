@@ -372,6 +372,11 @@ class RoomStateManager:
             room.toast_user_id = None
             room.toast_expires_at = None
 
+            self._prune_expired_exclusions(room, self._clock())
+            if not room.kick_exclusions:
+                self._rooms.pop(ckey, None)
+                self._locks.pop(ckey, None)
+
             return RoomFinishedResult(
                 released_seat_ids=released_seats,
                 released_toast=prev_toast is not None,

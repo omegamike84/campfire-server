@@ -11,6 +11,7 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import func, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from campfire_server.db.models import AvatarPreset
@@ -160,7 +161,14 @@ async def create_avatar_preset(
     db.add(preset)
     if payload.is_default:
         auth.user.default_avatar_preset_id = preset.id
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Avatar preset conflict; please retry",
+        ) from exc
     await db.refresh(preset)
     return _preset_to_public(preset)
 
@@ -218,6 +226,13 @@ async def upsert_avatar_preset(
     if payload.is_default:
         auth.user.default_avatar_preset_id = preset.id
 
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Avatar preset conflict; please retry",
+        ) from exc
     await db.refresh(preset)
     return _preset_to_public(preset)

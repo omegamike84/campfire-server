@@ -11,7 +11,8 @@ from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import func, select, update
+from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from campfire_server.config import Settings
@@ -423,7 +424,7 @@ async def register(
 
     # Check username uniqueness and global device_id uniqueness before consuming invite use count.
     existing = (
-        await db.execute(select(User.id).where(func.lower(User.username) == username))
+        await db.execute(select(User.id).where(User.username == username))
     ).scalar_one_or_none()
     if existing is not None:
         raise HTTPException(
@@ -497,16 +498,22 @@ async def register(
     db.add(user)
     db.add(device_key)
     db.add(key_backup)
-    await db.flush()
-
-    logger.info("user registered", extra={"user_id": str(user.id), "role": user.role})
-    return await _issue_session_bundle(
-        db=db,
-        settings=settings,
-        user=user,
-        device_id=payload.device_id,
-        backup=key_backup,
-    )
+    try:
+        await db.flush()
+        logger.info("user registered", extra={"user_id": str(user.id), "role": user.role})
+        return await _issue_session_bundle(
+            db=db,
+            settings=settings,
+            user=user,
+            device_id=payload.device_id,
+            backup=key_backup,
+        )
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Username or device_id is already registered",
+        ) from exc
 
 
 @router.post("/login-challenge", response_model=LoginChallengeResponse)
@@ -520,7 +527,7 @@ async def login_challenge(
     username_lower = payload.username.strip().lower()
 
     user = (
-        await db.execute(select(User).where(func.lower(User.username) == username_lower))
+        await db.execute(select(User).where(User.username == username_lower))
     ).scalar_one_or_none()
     if user is not None and user.status == "active":
         backup = await db.get(UserKeyBackup, user.id)
@@ -555,7 +562,7 @@ async def login(
     )
 
     user = (
-        await db.execute(select(User).where(func.lower(User.username) == username_lower))
+        await db.execute(select(User).where(User.username == username_lower))
     ).scalar_one_or_none()
 
     stored_hash = (
@@ -655,7 +662,14 @@ async def login(
                 fingerprint_sha384=fp_hex,
             )
         )
-        await db.flush()
+        try:
+            await db.flush()
+        except IntegrityError as exc:
+            await db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="device_id is already registered",
+            ) from exc
 
     backup = await db.get(UserKeyBackup, user.id)
     if backup is None:
@@ -664,13 +678,20 @@ async def login(
             detail="User key backup record is missing",
         )
 
-    return await _issue_session_bundle(
-        db=db,
-        settings=settings,
-        user=user,
-        device_id=payload.device_id,
-        backup=backup,
-    )
+    try:
+        return await _issue_session_bundle(
+            db=db,
+            settings=settings,
+            user=user,
+            device_id=payload.device_id,
+            backup=backup,
+        )
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Concurrent session or device registration conflict",
+        ) from exc
 
 
 @router.post("/refresh", response_model=RefreshResponse)
@@ -782,7 +803,14 @@ async def refresh_session(
         last_seen_at=now,
     )
     db.add(new_session)
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Concurrent session refresh conflict; please retry",
+        ) from exc
 
     access_token, _ = create_access_token(
         secret_key_bytes=settings.secret_key_bytes,
@@ -883,7 +911,7 @@ async def recovery_challenge(
     )
 
     user = (
-        await db.execute(select(User).where(func.lower(User.username) == username_lower))
+        await db.execute(select(User).where(User.username == username_lower))
     ).scalar_one_or_none()
     stored_hash = (
         user.recovery_auth_hash
@@ -1240,15 +1268,21 @@ async def admin_reset(
             target_user_id=user.id,
         )
     )
-    await db.flush()
-
-    session_bundle = await _issue_session_bundle(
-        db=db,
-        settings=settings,
-        user=user,
-        device_id=payload.device_id,
-        backup=backup,
-    )
+    try:
+        await db.flush()
+        session_bundle = await _issue_session_bundle(
+            db=db,
+            settings=settings,
+            user=user,
+            device_id=payload.device_id,
+            backup=backup,
+        )
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="admin-reset conflicted with an existing device_id or session",
+        ) from exc
     ws_hub = getattr(request.app.state, "ws_hub", None)
     if ws_hub is not None:
         await ws_hub.disconnect_user(user.id, code=4401, reason="password_reset")

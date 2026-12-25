@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
+from typing import Any
 
 from fastapi import Request
 from sqlalchemy.ext.asyncio import (
@@ -19,11 +20,14 @@ def create_engine_and_sessionmaker(
     echo: bool = False,
 ) -> tuple[AsyncEngine, async_sessionmaker[AsyncSession]]:
     """Create an async SQLAlchemy engine and session factory."""
-    engine = create_async_engine(
-        database_url,
-        echo=echo,
-        pool_pre_ping=True,
-    )
+    engine_kwargs: dict[str, Any] = {
+        "echo": echo,
+        "pool_pre_ping": True,
+    }
+    if database_url.startswith("postgresql"):
+        engine_kwargs["pool_recycle"] = 1800
+        engine_kwargs["pool_timeout"] = 30
+    engine = create_async_engine(database_url, **engine_kwargs)
     session_factory = async_sessionmaker(
         bind=engine,
         class_=AsyncSession,

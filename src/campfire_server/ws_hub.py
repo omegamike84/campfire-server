@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -14,6 +16,7 @@ logger = logging.getLogger("campfire_server.ws_hub")
 
 VALID_PRESENCE_STATES = frozenset({"online", "idle", "dnd"})
 MAX_CONNECTIONS_PER_USER = 8
+WS_SEND_TIMEOUT_SECONDS = 5.0
 
 
 class WsConnectionLimitError(Exception):
@@ -50,10 +53,16 @@ class WsConnection:
 class AppWsHub:
     """Tracks active WebSocket connections and fans out scoped JSON events."""
 
-    def __init__(self, *, max_connections_per_user: int = MAX_CONNECTIONS_PER_USER) -> None:
+    def __init__(
+        self,
+        *,
+        max_connections_per_user: int = MAX_CONNECTIONS_PER_USER,
+        send_timeout_seconds: float = WS_SEND_TIMEOUT_SECONDS,
+    ) -> None:
         self._connections: dict[str, set[WsConnection]] = {}
         self._presence: dict[str, str] = {}
         self._max_connections_per_user = max_connections_per_user
+        self._send_timeout_seconds = send_timeout_seconds
 
     def connection_count(self, user_id: str | UUID) -> int:
         bucket = self._connections.get(_norm_id(user_id))
@@ -120,9 +129,15 @@ class AppWsHub:
     def online_user_ids(self) -> list[str]:
         return list(self._connections.keys())
 
-    async def _send_envelope(self, conn: WsConnection, envelope: dict[str, Any]) -> bool:
+    def _serialize_envelope(self, event_type: str, payload: dict[str, Any]) -> str:
+        return json.dumps(build_event_envelope(event_type, payload), separators=(",", ":"))
+
+    async def _send_raw(self, conn: WsConnection, raw_frame: str) -> bool:
         try:
-            await conn.websocket.send_json(envelope)
+            await asyncio.wait_for(
+                conn.websocket.send_text(raw_frame),
+                timeout=self._send_timeout_seconds,
+            )
             return True
         except Exception:
             logger.debug(
@@ -132,23 +147,28 @@ class AppWsHub:
             self.unregister(conn)
             return False
 
+    async def _fanout(self, targets: list[WsConnection], raw_frame: str) -> int:
+        if not targets:
+            return 0
+        results = await asyncio.gather(
+            *(self._send_raw(conn, raw_frame) for conn in targets),
+            return_exceptions=True,
+        )
+        return sum(1 for result in results if result is True)
+
     async def send_to_user(
         self,
         user_id: str | UUID,
         event_type: str,
         payload: dict[str, Any],
     ) -> int:
-        """Send an event envelope to all active connections for ``user_id``."""
+        """Send an event envelope concurrently to all active connections for ``user_id``."""
         ukey = _norm_id(user_id)
         bucket = self._connections.get(ukey)
         if not bucket:
             return 0
-        envelope = build_event_envelope(event_type, payload)
-        sent = 0
-        for conn in list(bucket):
-            if await self._send_envelope(conn, envelope):
-                sent += 1
-        return sent
+        raw_frame = self._serialize_envelope(event_type, payload)
+        return await self._fanout(list(bucket), raw_frame)
 
     async def broadcast_all(
         self,
@@ -157,17 +177,17 @@ class AppWsHub:
         *,
         exclude_user_id: str | UUID | None = None,
     ) -> int:
-        """Broadcast an event envelope to all connected users."""
+        """Broadcast a pre-serialized event envelope concurrently to all connected users."""
         excluded = _norm_id(exclude_user_id) if exclude_user_id is not None else None
-        envelope = build_event_envelope(event_type, payload)
-        sent = 0
+        targets: list[WsConnection] = []
         for ukey, bucket in list(self._connections.items()):
             if excluded is not None and ukey == excluded:
                 continue
-            for conn in list(bucket):
-                if await self._send_envelope(conn, envelope):
-                    sent += 1
-        return sent
+            targets.extend(bucket)
+        if not targets:
+            return 0
+        raw_frame = self._serialize_envelope(event_type, payload)
+        return await self._fanout(targets, raw_frame)
 
     async def broadcast_channel(
         self,
@@ -192,16 +212,15 @@ class AppWsHub:
         if excluded is not None:
             target_ids.discard(excluded)
 
-        envelope = build_event_envelope(event_type, payload)
-        sent = 0
+        targets: list[WsConnection] = []
         for ukey in target_ids:
             bucket = self._connections.get(ukey)
-            if not bucket:
-                continue
-            for conn in list(bucket):
-                if await self._send_envelope(conn, envelope):
-                    sent += 1
-        return sent
+            if bucket:
+                targets.extend(bucket)
+        if not targets:
+            return 0
+        raw_frame = self._serialize_envelope(event_type, payload)
+        return await self._fanout(targets, raw_frame)
 
     async def disconnect_user(
         self,
