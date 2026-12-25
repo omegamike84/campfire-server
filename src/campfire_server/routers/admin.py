@@ -374,7 +374,7 @@ def _validate_server_icon_bytes(data: bytes) -> tuple[str, str]:
 
 
 def _has_server_icon(row: ServerSettings) -> bool:
-    return bool(row.icon_bytes and row.icon_sha256)
+    return bool(row.icon_sha256)
 
 
 async def _broadcast_server_settings(ws_hub: AppWsHub | None, row: ServerSettings) -> None:

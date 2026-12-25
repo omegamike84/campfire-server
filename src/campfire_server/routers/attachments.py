@@ -45,6 +45,7 @@ logger = logging.getLogger("campfire_server.routers.attachments")
 router = APIRouter(prefix="/api/v1", tags=["attachments"])
 
 STREAM_CHUNK_BYTES: Final[int] = 64 * 1024  # 64 KiB streaming chunk size
+UPLOAD_WRITE_BUFFER_BYTES: Final[int] = 256 * 1024  # 256 KiB coalesced write buffer
 DEFAULT_MAX_UPLOAD_BYTES: Final[int] = 50 * 1024 * 1024  # 50 MiB
 DEFAULT_USER_QUOTA_BYTES: Final[int] = 2 * 1024 * 1024 * 1024  # 2 GiB
 MAX_PREVIEW_BYTES: Final[int] = 2 * 1024 * 1024  # 2 MiB encrypted thumbnail cap
@@ -259,6 +260,7 @@ async def _stream_request_to_temp_file(
 
     tmp_path, handle = await asyncio.to_thread(_open_temp_upload_file, uploads_dir)
     total_bytes = 0
+    write_buf = bytearray()
     try:
         try:
             async for incoming in request.stream():
@@ -282,14 +284,20 @@ async def _stream_request_to_temp_file(
                             status_code=status.HTTP_507_INSUFFICIENT_STORAGE,
                             detail="User attachment storage quota exceeded",
                         )
-                    await asyncio.to_thread(handle.write, chunk)
+                    write_buf.extend(chunk)
                     total_bytes = next_total
+                    if len(write_buf) >= UPLOAD_WRITE_BUFFER_BYTES:
+                        await asyncio.to_thread(handle.write, bytes(write_buf))
+                        write_buf.clear()
 
             if total_bytes == 0:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail="Attachment body must not be empty",
                 )
+            if write_buf:
+                await asyncio.to_thread(handle.write, bytes(write_buf))
+                write_buf.clear()
             await asyncio.to_thread(_flush_and_fsync, handle)
         finally:
             await asyncio.to_thread(handle.close)
@@ -394,9 +402,11 @@ async def upload_attachment(
             detail="Invalid attachment storage path",
         )
 
-    # Re-check user quota right before commit to guard against concurrent uploads.
+    # Serialize quota checks per user with FOR UPDATE inside the final commit transaction.
+    await db.execute(select(User.id).where(User.id == uploader_id).with_for_update())
     used_now = await _get_user_used_bytes(db, uploader_id)
     if used_now + total_bytes > user_quota_bytes:
+        await db.rollback()
         await asyncio.to_thread(_safe_unlink_path, tmp_path)
         raise HTTPException(
             status_code=status.HTTP_507_INSUFFICIENT_STORAGE,
@@ -654,6 +664,6 @@ async def delete_attachment(
     await db.commit()
     await db.close()
 
-    safe_unlink_upload(cfg.uploads_dir, stored_path)
-    safe_unlink_upload(cfg.uploads_dir, preview_path)
+    await asyncio.to_thread(safe_unlink_upload, cfg.uploads_dir, stored_path)
+    await asyncio.to_thread(safe_unlink_upload, cfg.uploads_dir, preview_path)
     return Response(status_code=status.HTTP_204_NO_CONTENT)

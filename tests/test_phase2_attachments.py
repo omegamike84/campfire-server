@@ -858,5 +858,8 @@ def test_caddyfiles_have_scoped_attachment_body_limits() -> None:
         api_idx = text.index("handle @api_paths")
         assert wh_idx < att_idx < api_idx, f"{name} matcher order invalid"
         assert "path /api/v1/channels/*/attachments /api/v1/attachments/*/preview" in text
-        assert "max_size 55MB" in text
+        if name == "Caddyfile":
+            assert "max_size {$CAMPFIRE_MAX_UPLOAD_BODY:55MB}" in text
+        else:
+            assert "max_size 55MB" in text
         assert "max_size 2MB" in text

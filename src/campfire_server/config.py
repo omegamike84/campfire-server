@@ -70,6 +70,8 @@ class Settings(BaseSettings):
     database_url: str = Field(
         default="postgresql+psycopg://campfire:campfire@postgres:5432/campfire"
     )
+    db_pool_size: int = Field(default=10, ge=1, le=200)
+    db_max_overflow: int = Field(default=20, ge=0, le=200)
     jwt_access_ttl_seconds: int = Field(default=900, ge=60, le=3600)
     jwt_refresh_ttl_days: int = Field(default=30, ge=1, le=365)
     recovery_challenge_ttl_seconds: int = Field(default=600, ge=60, le=3600)

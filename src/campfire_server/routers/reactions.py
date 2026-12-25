@@ -14,7 +14,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import delete, select
+from sqlalchemy import case, delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -72,51 +72,85 @@ async def load_reactions_by_message_ids(
     message_ids: list[UUID],
     viewer_user_id: UUID,
 ) -> dict[UUID, list[ReactionSummary]]:
-    """Batch-load aggregated reactions for ``message_ids`` in a single SQL query."""
+    """Batch-load SQL-aggregated reactions and one sample ciphertext per slot."""
     if not message_ids:
         return {}
 
-    rows = (
+    agg_rows = (
         await db.execute(
-            select(MessageReaction)
+            select(
+                MessageReaction.message_id,
+                MessageReaction.reaction_slot_id,
+                func.count().label("cnt"),
+                func.max(case((MessageReaction.user_id == viewer_user_id, 1), else_=0)).label(
+                    "me_flag"
+                ),
+            )
             .where(MessageReaction.message_id.in_(message_ids))
-            .order_by(MessageReaction.created_at.asc(), MessageReaction.reaction_slot_id.asc())
+            .group_by(MessageReaction.message_id, MessageReaction.reaction_slot_id)
+            .order_by(
+                func.min(MessageReaction.created_at).asc(),
+                MessageReaction.reaction_slot_id.asc(),
+            )
         )
-    ).scalars().all()
+    ).all()
+    if not agg_rows:
+        return {}
 
-    grouped: dict[UUID, dict[str, dict[str, object]]] = defaultdict(dict)
-    for row in rows:
-        slots = grouped[row.message_id]
-        bucket = slots.get(row.reaction_slot_id)
-        if bucket is None:
-            slots[row.reaction_slot_id] = {
-                "count": 1,
-                "me_reacted": row.user_id == viewer_user_id,
-                "ciphertext_emoji": row.ciphertext_emoji,
-                "nonce": row.nonce,
-                "epoch": row.epoch,
-                "sample_user_id": row.user_id,
-            }
-        else:
-            bucket["count"] = int(bucket["count"]) + 1  # type: ignore[arg-type]
-            if row.user_id == viewer_user_id:
-                bucket["me_reacted"] = True
+    ranked = (
+        select(
+            MessageReaction.message_id,
+            MessageReaction.reaction_slot_id,
+            MessageReaction.ciphertext_emoji,
+            MessageReaction.nonce,
+            MessageReaction.epoch,
+            MessageReaction.user_id,
+            func.row_number()
+            .over(
+                partition_by=(MessageReaction.message_id, MessageReaction.reaction_slot_id),
+                order_by=(MessageReaction.created_at.asc(), MessageReaction.user_id.asc()),
+            )
+            .label("rn"),
+        )
+        .where(MessageReaction.message_id.in_(message_ids))
+        .subquery()
+    )
+    sample_rows = (
+        await db.execute(
+            select(
+                ranked.c.message_id,
+                ranked.c.reaction_slot_id,
+                ranked.c.ciphertext_emoji,
+                ranked.c.nonce,
+                ranked.c.epoch,
+                ranked.c.user_id,
+            ).where(ranked.c.rn == 1)
+        )
+    ).all()
 
-    result: dict[UUID, list[ReactionSummary]] = {}
-    for mid, slots in grouped.items():
-        result[mid] = [
+    samples: dict[tuple[UUID, str], tuple[bytes, bytes, int, UUID]] = {
+        (mid, slot_id): (ct, nonce, int(epoch), uid)
+        for mid, slot_id, ct, nonce, epoch, uid in sample_rows
+    }
+
+    result: dict[UUID, list[ReactionSummary]] = defaultdict(list)
+    for mid, slot_id, cnt, me_flag in agg_rows:
+        sample = samples.get((mid, slot_id))
+        if sample is None:
+            continue
+        ct_bytes, nonce_bytes, epoch_val, sample_uid = sample
+        result[mid].append(
             ReactionSummary(
                 reaction_slot_id=slot_id,
-                count=int(info["count"]),  # type: ignore[arg-type]
-                me_reacted=bool(info["me_reacted"]),
-                ciphertext_emoji_b64=b64_encode(info["ciphertext_emoji"]),  # type: ignore[arg-type]
-                nonce_b64=b64_encode(info["nonce"]),  # type: ignore[arg-type]
-                epoch=int(info["epoch"]),  # type: ignore[arg-type]
-                sample_user_id=info["sample_user_id"],  # type: ignore[arg-type]
+                count=int(cnt),
+                me_reacted=bool(me_flag),
+                ciphertext_emoji_b64=b64_encode(ct_bytes),
+                nonce_b64=b64_encode(nonce_bytes),
+                epoch=epoch_val,
+                sample_user_id=sample_uid,
             )
-            for slot_id, info in slots.items()
-        ]
-    return result
+        )
+    return dict(result)
 
 
 @router.post("", response_model=ReactionsResponse)
@@ -298,23 +332,36 @@ async def remove_reaction(
     sample_ct_b64: str | None = None
     sample_user_id: str | None = None
     if removed:
-        remaining = (
-            await db.execute(
-                select(MessageReaction)
-                .where(
-                    MessageReaction.message_id == msg.id,
-                    MessageReaction.reaction_slot_id == slot_id,
+        remaining_count = int(
+            (
+                await db.execute(
+                    select(func.count())
+                    .select_from(MessageReaction)
+                    .where(
+                        MessageReaction.message_id == msg.id,
+                        MessageReaction.reaction_slot_id == slot_id,
+                    )
                 )
-                .order_by(MessageReaction.created_at.asc())
-            )
-        ).scalars().all()
-        remaining_count = len(remaining)
-        if remaining:
-            first = remaining[0]
-            sample_epoch = first.epoch
-            sample_nonce_b64 = b64_encode(first.nonce)
-            sample_ct_b64 = b64_encode(first.ciphertext_emoji)
-            sample_user_id = str(first.user_id)
+            ).scalar_one()
+            or 0
+        )
+        if remaining_count > 0:
+            first = (
+                await db.execute(
+                    select(MessageReaction)
+                    .where(
+                        MessageReaction.message_id == msg.id,
+                        MessageReaction.reaction_slot_id == slot_id,
+                    )
+                    .order_by(MessageReaction.created_at.asc(), MessageReaction.user_id.asc())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if first is not None:
+                sample_epoch = first.epoch
+                sample_nonce_b64 = b64_encode(first.nonce)
+                sample_ct_b64 = b64_encode(first.ciphertext_emoji)
+                sample_user_id = str(first.user_id)
 
     await db.close()
 

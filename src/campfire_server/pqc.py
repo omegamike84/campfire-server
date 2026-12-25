@@ -18,12 +18,14 @@ from __future__ import annotations
 import asyncio
 import ctypes
 import ctypes.util
+import functools
 import hashlib
 import json
 import os
 import struct
 import threading
 import weakref
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Final
 
@@ -1406,10 +1408,19 @@ _SERVER_AUTH_HASHER = argon2.PasswordHasher(
 
 
 _MAX_PLAIN_PASSWORD_BYTES: Final[int] = 1024
+_CRYPTO_MAX_WORKERS: Final[int] = max(2, os.cpu_count() or 2)
+_CRYPTO_EXECUTOR: Final[ThreadPoolExecutor] = ThreadPoolExecutor(
+    max_workers=_CRYPTO_MAX_WORKERS,
+    thread_name_prefix="cf-crypto",
+)
 _ARGON2_MAX_CONCURRENT: Final[int] = 4
 _ARGON2_SEMAPHORES: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = (
     weakref.WeakKeyDictionary()
 )
+_SIG_VERIFY_MAX_CONCURRENT: Final[int] = max(4, (os.cpu_count() or 2) * 2)
+_SIG_VERIFY_SEMAPHORES: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, asyncio.Semaphore
+] = weakref.WeakKeyDictionary()
 
 
 def _get_argon2_semaphore() -> asyncio.Semaphore:
@@ -1418,6 +1429,15 @@ def _get_argon2_semaphore() -> asyncio.Semaphore:
     if sem is None:
         sem = asyncio.Semaphore(_ARGON2_MAX_CONCURRENT)
         _ARGON2_SEMAPHORES[loop] = sem
+    return sem
+
+
+def _get_sig_verify_semaphore() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    sem = _SIG_VERIFY_SEMAPHORES.get(loop)
+    if sem is None:
+        sem = asyncio.Semaphore(_SIG_VERIFY_MAX_CONCURRENT)
+        _SIG_VERIFY_SEMAPHORES[loop] = sem
     return sem
 
 
@@ -1468,27 +1488,35 @@ def verify_plain_password(stored_hash: str, password: str) -> bool:
 
 
 async def hash_auth_secret_async(auth_secret: bytes) -> str:
-    """Offload ``hash_auth_secret`` to a worker thread under a bounded Argon2id semaphore."""
+    """Offload ``hash_auth_secret`` to the dedicated crypto executor under a bounded semaphore."""
+    loop = asyncio.get_running_loop()
     async with _get_argon2_semaphore():
-        return await asyncio.to_thread(hash_auth_secret, auth_secret)
+        return await loop.run_in_executor(_CRYPTO_EXECUTOR, hash_auth_secret, auth_secret)
 
 
 async def verify_auth_secret_async(stored_hash: str, auth_secret: bytes) -> bool:
-    """Offload ``verify_auth_secret`` to a worker thread under a bounded Argon2id semaphore."""
+    """Offload ``verify_auth_secret`` to the dedicated crypto executor under a bounded semaphore."""
+    loop = asyncio.get_running_loop()
     async with _get_argon2_semaphore():
-        return await asyncio.to_thread(verify_auth_secret, stored_hash, auth_secret)
+        return await loop.run_in_executor(
+            _CRYPTO_EXECUTOR, verify_auth_secret, stored_hash, auth_secret
+        )
 
 
 async def hash_plain_password_async(password: str) -> str:
-    """Offload ``hash_plain_password`` to a worker thread under a bounded Argon2id semaphore."""
+    """Offload ``hash_plain_password`` to the crypto executor under a bounded semaphore."""
+    loop = asyncio.get_running_loop()
     async with _get_argon2_semaphore():
-        return await asyncio.to_thread(hash_plain_password, password)
+        return await loop.run_in_executor(_CRYPTO_EXECUTOR, hash_plain_password, password)
 
 
 async def verify_plain_password_async(stored_hash: str, password: str) -> bool:
-    """Offload ``verify_plain_password`` to a worker thread under a bounded Argon2id semaphore."""
+    """Offload ``verify_plain_password`` to the crypto executor under a bounded semaphore."""
+    loop = asyncio.get_running_loop()
     async with _get_argon2_semaphore():
-        return await asyncio.to_thread(verify_plain_password, stored_hash, password)
+        return await loop.run_in_executor(
+            _CRYPTO_EXECUTOR, verify_plain_password, stored_hash, password
+        )
 
 
 async def sig_verify_async(
@@ -1497,8 +1525,12 @@ async def sig_verify_async(
     signature: bytes,
     domain_prefix: bytes = MSG_SIG_DOMAIN,
 ) -> bool:
-    """Offload Hybrid ``Ed25519 + ML-DSA-65`` signature verification to a worker thread."""
-    return await asyncio.to_thread(sig_verify, ik_sig_pub, message, signature, domain_prefix)
+    """Offload Hybrid ``Ed25519 + ML-DSA-65`` signature verification to the crypto executor."""
+    loop = asyncio.get_running_loop()
+    async with _get_sig_verify_semaphore():
+        return await loop.run_in_executor(
+            _CRYPTO_EXECUTOR, sig_verify, ik_sig_pub, message, signature, domain_prefix
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1506,6 +1538,7 @@ async def sig_verify_async(
 # ---------------------------------------------------------------------------
 
 
+@functools.lru_cache(maxsize=64)
 def derive_server_subkey(server_secret_key: bytes, purpose: str) -> bytes:
     """Derive a domain-separated 256-bit subkey from ``CAMPFIRE_SECRET_KEY``."""
     if len(server_secret_key) < 32:

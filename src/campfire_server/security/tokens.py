@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import functools
 import hashlib
 import hmac
 import secrets
@@ -51,6 +52,7 @@ def ensure_utc(dt: datetime) -> datetime:
     return dt.astimezone(UTC)
 
 
+@functools.lru_cache(maxsize=64)
 def derive_jwt_signing_key(secret_key_bytes: bytes) -> bytes:
     """Derive a 48-byte HS384 signing key (RFC 7518 Section 3.2) from ``jwt_access`` subkey."""
     base_subkey = derive_server_subkey(secret_key_bytes, JWT_ACCESS_PURPOSE)

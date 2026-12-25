@@ -68,7 +68,7 @@ class ServerSettings(Base):
     server_password_hash: Mapped[str | None] = mapped_column(String(255), nullable=True)
     server_sig_public_key: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
     encrypted_server_secrets: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
-    icon_bytes: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    icon_bytes: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True, deferred=True)
     icon_mime: Mapped[str | None] = mapped_column(String(32), nullable=True)
     icon_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
 

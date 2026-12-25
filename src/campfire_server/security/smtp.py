@@ -9,12 +9,14 @@ Configuration resolution order:
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
 import smtplib
 import ssl
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from email.message import EmailMessage
-from typing import Any
+from typing import Any, Final
 
 from campfire_server.config import Settings
 from campfire_server.db.models import ServerSettings
@@ -24,6 +26,10 @@ logger = logging.getLogger("campfire_server.smtp")
 
 _SMTP_SECRET_KEY = "smtp"  # noqa: S105
 _SMTP_TIMEOUT_SECONDS = 10.0
+_SMTP_EXECUTOR: Final[ThreadPoolExecutor] = ThreadPoolExecutor(
+    max_workers=2,
+    thread_name_prefix="cf-smtp",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -225,8 +231,9 @@ async def send_reset_email(
     home_domain: str = "campfire.local",
     require_tls: bool = True,
 ) -> None:
-    """Send a plain-text password reset email via a worker thread with strict TLS."""
-    await asyncio.to_thread(
+    """Send a plain-text password reset email via the isolated SMTP thread pool with strict TLS."""
+    loop = asyncio.get_running_loop()
+    fn = functools.partial(
         _send_email_sync,
         config,
         to_email,
@@ -235,3 +242,4 @@ async def send_reset_email(
         home_domain,
         require_tls=require_tls,
     )
+    await loop.run_in_executor(_SMTP_EXECUTOR, fn)

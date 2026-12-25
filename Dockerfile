@@ -28,7 +28,7 @@ COPY --chown=root:root pyproject.toml uv.lock* README.md LICENSE alembic.ini ./
 COPY --chown=root:root alembic ./alembic
 COPY --chown=root:root src ./src
 
-RUN uv sync --frozen --no-dev --no-editable \
+RUN uv sync --frozen --no-dev --no-editable --no-cache \
     && chown -R root:root /app \
     && chmod -R u=rwX,go=rX /app
 
@@ -37,4 +37,4 @@ USER campfire
 EXPOSE 8000
 
 # Single async Uvicorn worker per BLUEPRINT.md V1 architecture
-CMD ["sh", "-c", "exec uvicorn campfire_server.main:app --host 0.0.0.0 --port 8000 --workers 1 --ws-max-size 16384 --proxy-headers --forwarded-allow-ips \"${FORWARDED_ALLOW_IPS:-127.0.0.1}\""]
+CMD ["sh", "-c", "exec uvicorn campfire_server.main:app --host 0.0.0.0 --port 8000 --workers 1 --ws-max-size 16384 --timeout-graceful-shutdown 10 --timeout-keep-alive 30 --proxy-headers --forwarded-allow-ips \"${FORWARDED_ALLOW_IPS:-127.0.0.1}\""]

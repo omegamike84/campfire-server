@@ -590,6 +590,40 @@ class RoomStateManager:
                 removed_occupant_ids=removed_occupants,
             )
 
+    async def prune_idle_rooms(self) -> int:
+        """Remove empty rooms (no occupants, reservations, streams, or active exclusions)."""
+        pruned_count = 0
+        for ckey in list(self._rooms.keys()):
+            lock = self._locks.get(ckey)
+            if lock is None:
+                continue
+            async with lock:
+                room = self._rooms.get(ckey)
+                if room is None:
+                    if self._locks.get(ckey) is lock:
+                        self._locks.pop(ckey, None)
+                    continue
+                now = self._clock()
+                self._prune_expired_reservations(room, now)
+                self._prune_stale_streams(room)
+                self._prune_expired_exclusions(room, now)
+                if (
+                    not room.occupants
+                    and not room.reservations
+                    and not room.streams
+                    and not room.kick_exclusions
+                ):
+                    room.seats.clear()
+                    room.surface_bindings.clear()
+                    room.pending_pruned_streams.clear()
+                    room.toast_user_id = None
+                    room.toast_expires_at = None
+                    self._rooms.pop(ckey, None)
+                    if self._locks.get(ckey) is lock:
+                        self._locks.pop(ckey, None)
+                    pruned_count += 1
+        return pruned_count
+
     async def claim_seat(
         self,
         channel_id: str | UUID,

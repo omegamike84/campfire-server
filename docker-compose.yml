@@ -42,6 +42,7 @@ services:
   postgres:
     image: postgres:16-alpine
     restart: unless-stopped
+    shm_size: 256m
     mem_limit: 1g
     cpus: 1.0
     logging:

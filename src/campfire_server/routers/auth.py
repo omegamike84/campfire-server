@@ -63,7 +63,11 @@ from campfire_server.routers.schemas import (
     UserPublic,
 )
 from campfire_server.security.deps import STAFF_ROLES, AuthContext, get_current_auth, get_db
-from campfire_server.security.rate_limit import SlidingWindowRateLimiter, check_rate_limit
+from campfire_server.security.rate_limit import (
+    SlidingWindowRateLimiter,
+    check_rate_limit,
+    get_security_rate_limiter,
+)
 from campfire_server.security.server_secrets import encrypt_mod_log_note
 from campfire_server.security.smtp import SmtpConfig, resolve_smtp_config, send_reset_email
 from campfire_server.security.tokens import (
@@ -387,9 +391,10 @@ def _normalize_and_validate_email(raw: str) -> str:
 
 def _check_mfa_user_rate_limit(request: Request, user_id: UUID) -> None:
     limiter: SlidingWindowRateLimiter | None = getattr(request.app.state, "rate_limiter", None)
-    if limiter is None:
+    if limiter is None and getattr(request.app.state, "security_rate_limiter", None) is None:
         return
-    limiter.check(
+    sec_limiter = get_security_rate_limiter(request)
+    sec_limiter.check(
         f"auth_mfa_verify_user:{str(user_id).lower()}",
         limit=_MFA_VERIFY_LIMIT,
         window_seconds=_MFA_VERIFY_WINDOW_SECONDS,

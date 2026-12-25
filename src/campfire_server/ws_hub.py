@@ -1,11 +1,12 @@
-"""Realtime App WebSocket hub for single-worker async broadcasting and presence."""
+"""Realtime App WebSocket hub with bounded per-socket writer queues."""
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
@@ -17,6 +18,8 @@ logger = logging.getLogger("campfire_server.ws_hub")
 VALID_PRESENCE_STATES = frozenset({"online", "idle", "dnd"})
 MAX_CONNECTIONS_PER_USER = 8
 WS_SEND_TIMEOUT_SECONDS = 5.0
+WS_QUEUE_MAXSIZE = 256
+_DRAIN_SENTINEL: object = object()
 
 
 class WsConnectionLimitError(Exception):
@@ -42,31 +45,70 @@ def build_event_envelope(event_type: str, payload: dict[str, Any]) -> dict[str, 
 
 @dataclass(eq=False, slots=True)
 class WsConnection:
-    """One authenticated App WebSocket connection bound to a user and device."""
+    """One authenticated App WebSocket connection with a serialized outbound queue."""
 
     websocket: WebSocket
     user_id: str
     device_id: str
     session_jti: str
+    send_queue: asyncio.Queue[object] = field(
+        default_factory=lambda: asyncio.Queue(maxsize=WS_QUEUE_MAXSIZE)
+    )
+    writer_task: asyncio.Task[None] | None = None
+    closed: bool = False
 
 
 class AppWsHub:
-    """Tracks active WebSocket connections and fans out scoped JSON events."""
+    """Tracks active WebSocket connections and fans out scoped JSON events non-blockingly."""
 
     def __init__(
         self,
         *,
         max_connections_per_user: int = MAX_CONNECTIONS_PER_USER,
         send_timeout_seconds: float = WS_SEND_TIMEOUT_SECONDS,
+        queue_maxsize: int = WS_QUEUE_MAXSIZE,
     ) -> None:
         self._connections: dict[str, set[WsConnection]] = {}
         self._presence: dict[str, str] = {}
         self._max_connections_per_user = max_connections_per_user
         self._send_timeout_seconds = send_timeout_seconds
+        self._queue_maxsize = queue_maxsize
 
     def connection_count(self, user_id: str | UUID) -> int:
         bucket = self._connections.get(_norm_id(user_id))
         return len(bucket) if bucket is not None else 0
+
+    def _ensure_writer(self, conn: WsConnection) -> None:
+        if conn.closed or (conn.writer_task is not None and not conn.writer_task.done()):
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        conn.writer_task = loop.create_task(self._writer_loop(conn))
+
+    async def _writer_loop(self, conn: WsConnection) -> None:
+        try:
+            while True:
+                item = await conn.send_queue.get()
+                if item is _DRAIN_SENTINEL:
+                    break
+                if not isinstance(item, str):
+                    continue
+                await asyncio.wait_for(
+                    conn.websocket.send_text(item),
+                    timeout=self._send_timeout_seconds,
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.debug(
+                "pruning stale websocket connection",
+                extra={"user_id": conn.user_id, "device_id": conn.device_id},
+            )
+            self.unregister(conn)
+            with contextlib.suppress(Exception):
+                await conn.websocket.close(code=1011, reason="Send failed or timed out")
 
     def register(
         self,
@@ -89,6 +131,7 @@ class AppWsHub:
             user_id=ukey,
             device_id=dkey,
             session_jti=session_jti,
+            send_queue=asyncio.Queue(maxsize=self._queue_maxsize),
         )
         became_online = False
         if bucket is None:
@@ -97,10 +140,23 @@ class AppWsHub:
             self._presence[ukey] = "online"
             became_online = True
         bucket.add(conn)
+        self._ensure_writer(conn)
         return conn, became_online
 
     def unregister(self, conn: WsConnection) -> bool:
-        """Remove a closed socket. Returns ``True`` if user has no remaining connections."""
+        """Remove a closed socket and cancel its writer task.
+
+        Returns ``True`` if user has no remaining connections.
+        """
+        conn.closed = True
+        writer = conn.writer_task
+        if writer is not None and not writer.done():
+            current: asyncio.Task[Any] | None = None
+            with contextlib.suppress(RuntimeError):
+                current = asyncio.current_task()
+            if current is not writer:
+                writer.cancel()
+
         bucket = self._connections.get(conn.user_id)
         if bucket is None:
             return False
@@ -110,6 +166,41 @@ class AppWsHub:
             self._presence.pop(conn.user_id, None)
             return True
         return False
+
+    async def close_connection(
+        self,
+        conn: WsConnection,
+        *,
+        drain: bool = False,
+        drain_timeout: float = 1.0,
+    ) -> None:
+        """Cleanly stop and await ``conn.writer_task`` without leaking background tasks."""
+        writer = conn.writer_task
+        if writer is None:
+            conn.closed = True
+            return
+        if writer.done():
+            conn.closed = True
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await writer
+            return
+
+        if drain:
+            try:
+                conn.send_queue.put_nowait(_DRAIN_SENTINEL)
+                await asyncio.wait_for(asyncio.shield(writer), timeout=drain_timeout)
+                conn.closed = True
+                return
+            except (asyncio.QueueFull, TimeoutError):
+                pass
+            except (asyncio.CancelledError, Exception):
+                conn.closed = True
+                return
+
+        conn.closed = True
+        writer.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await writer
 
     def set_presence(self, user_id: str | UUID, status: str) -> bool:
         """Update user presence if valid and connected. Returns ``True`` if changed."""
@@ -132,29 +223,43 @@ class AppWsHub:
     def _serialize_envelope(self, event_type: str, payload: dict[str, Any]) -> str:
         return json.dumps(build_event_envelope(event_type, payload), separators=(",", ":"))
 
-    async def _send_raw(self, conn: WsConnection, raw_frame: str) -> bool:
+    def enqueue_raw(self, conn: WsConnection, raw_frame: str) -> bool:
+        """Non-blockingly enqueue a pre-serialized frame; evict connection if queue is full."""
+        if conn.closed:
+            return False
+        self._ensure_writer(conn)
         try:
-            await asyncio.wait_for(
-                conn.websocket.send_text(raw_frame),
-                timeout=self._send_timeout_seconds,
-            )
+            conn.send_queue.put_nowait(raw_frame)
             return True
-        except Exception:
+        except asyncio.QueueFull:
             logger.debug(
-                "pruning stale websocket connection",
+                "evicting slow websocket connection due to full send queue",
                 extra={"user_id": conn.user_id, "device_id": conn.device_id},
             )
             self.unregister(conn)
+            with contextlib.suppress(RuntimeError):
+                loop = asyncio.get_running_loop()
+                loop.create_task(self._safe_close_socket(conn.websocket, 1008, "Slow consumer"))
             return False
+
+    def enqueue_json(self, conn: WsConnection, data: dict[str, Any]) -> bool:
+        """Serialize ``data`` compactly and enqueue it on ``conn``'s single writer queue."""
+        raw = json.dumps(data, separators=(",", ":"))
+        return self.enqueue_raw(conn, raw)
+
+    @staticmethod
+    async def _safe_close_socket(websocket: WebSocket, code: int, reason: str) -> None:
+        with contextlib.suppress(Exception):
+            await websocket.close(code=code, reason=reason)
 
     async def _fanout(self, targets: list[WsConnection], raw_frame: str) -> int:
         if not targets:
             return 0
-        results = await asyncio.gather(
-            *(self._send_raw(conn, raw_frame) for conn in targets),
-            return_exceptions=True,
-        )
-        return sum(1 for result in results if result is True)
+        sent = 0
+        for conn in targets:
+            if self.enqueue_raw(conn, raw_frame):
+                sent += 1
+        return sent
 
     async def send_to_user(
         self,
@@ -162,7 +267,7 @@ class AppWsHub:
         event_type: str,
         payload: dict[str, Any],
     ) -> int:
-        """Send an event envelope concurrently to all active connections for ``user_id``."""
+        """Enqueue an event envelope non-blockingly to all active connections for ``user_id``."""
         ukey = _norm_id(user_id)
         bucket = self._connections.get(ukey)
         if not bucket:
@@ -177,7 +282,7 @@ class AppWsHub:
         *,
         exclude_user_id: str | UUID | None = None,
     ) -> int:
-        """Broadcast a pre-serialized event envelope concurrently to all connected users."""
+        """Broadcast a pre-serialized event envelope non-blockingly to all connected users."""
         excluded = _norm_id(exclude_user_id) if exclude_user_id is not None else None
         targets: list[WsConnection] = []
         for ukey, bucket in list(self._connections.items()):
@@ -237,6 +342,9 @@ class AppWsHub:
             return 0
         closed = 0
         for conn in list(bucket):
+            conn.closed = True
+            if conn.writer_task is not None and not conn.writer_task.done():
+                conn.writer_task.cancel()
             try:
                 await conn.websocket.close(code=code, reason=reason)
             except Exception as exc:

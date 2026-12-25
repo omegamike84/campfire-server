@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from campfire_server.config import Settings
 from campfire_server.db.models import (
+    Attachment,
     Channel,
     ChannelKeyEnvelope,
     ChannelKeyEpoch,
@@ -592,10 +593,31 @@ async def delete_channel(
         ).scalars().all()
         target_members = {str(uid).lower() for uid in m_rows}
 
+    att_paths = (
+        await db.execute(
+            select(Attachment.storage_uuid_path, Attachment.preview_uuid_path).where(
+                Attachment.channel_id == channel.id
+            )
+        )
+    ).all()
+    files_to_unlink: list[str] = []
+    for storage_path, preview_path in att_paths:
+        if storage_path:
+            files_to_unlink.append(storage_path)
+        if preview_path:
+            files_to_unlink.append(preview_path)
+
+    cfg: Settings = request.app.state.settings
     await db.delete(channel)
     await db.commit()
-    # Release DB connection before room cleanup, LiveKit RPCs, and WS broadcasts.
+    # Release DB connection before disk cleanup, room cleanup, LiveKit RPCs, and WS broadcasts.
     await db.close()
+
+    if files_to_unlink:
+        from campfire_server.routers.attachments import safe_unlink_upload
+
+        for stored_path in files_to_unlink:
+            await asyncio.to_thread(safe_unlink_upload, cfg.uploads_dir, stored_path)
 
     room_state: RoomStateManager | None = getattr(request.app.state, "room_state", None)
     lk_service: LiveKitServiceProtocol | None = getattr(request.app.state, "livekit_service", None)

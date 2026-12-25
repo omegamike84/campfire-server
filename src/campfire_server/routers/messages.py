@@ -6,15 +6,15 @@ so plaintext fields like ``body``, ``content``, or ``text`` can never be accepte
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Annotated
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, literal, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -44,6 +44,7 @@ from campfire_server.pqc import (
 from campfire_server.routers.attachments import (
     MAX_ATTACHMENTS_PER_MESSAGE,
     load_attachments_by_message_ids,
+    safe_unlink_upload,
 )
 from campfire_server.routers.channels import ensure_channel_access, require_active_device
 from campfire_server.routers.reactions import load_reactions_by_message_ids
@@ -162,29 +163,6 @@ def _message_to_public(
     )
 
 
-def _safe_unlink_upload(uploads_dir: Path, stored_path: str | None) -> None:
-    """Safely remove an encrypted upload file strictly within ``uploads_dir``."""
-    if not stored_path:
-        return
-    base_dir = uploads_dir.resolve()
-    raw_path = Path(stored_path)
-    candidate = raw_path.resolve() if raw_path.is_absolute() else (base_dir / raw_path).resolve()
-    if candidate == base_dir or not candidate.is_relative_to(base_dir):
-        logger.warning(
-            "refusing to unlink attachment path outside uploads_dir",
-            extra={"stored_path": stored_path},
-        )
-        return
-    try:
-        if candidate.is_file():
-            candidate.unlink(missing_ok=True)
-    except OSError as exc:
-        logger.warning(
-            "failed to unlink deleted message attachment blob",
-            extra={"error": type(exc).__name__},
-        )
-
-
 async def _increment_unread_counts(
     db: AsyncSession,
     channel: Channel,
@@ -193,46 +171,51 @@ async def _increment_unread_counts(
     excluded_user_ids: set[str],
     now: datetime,
 ) -> None:
-    """Atomically increment ``unread_count`` for other authorized channel members."""
+    """Atomically increment ``unread_count`` for other authorized channel members in O(1) params."""
+    skip_ids: set[UUID] = {author_id}
+    for raw_id in excluded_user_ids:
+        try:
+            skip_ids.add(UUID(raw_id))
+        except (ValueError, TypeError):
+            continue
+
     if channel.is_private:
-        rows = (
-            await db.execute(
-                select(ChannelMember.user_id)
-                .join(User, User.id == ChannelMember.user_id)
-                .where(
-                    ChannelMember.channel_id == channel.id,
-                    ChannelMember.user_id != author_id,
-                    User.is_banned.is_(False),
-                    User.status == "active",
-                )
+        source_stmt = (
+            select(
+                ChannelMember.user_id,
+                literal(channel.id).label("channel_id"),
+                literal(None).label("last_read_message_id"),
+                literal(1).label("unread_count"),
+                literal(False).label("muted"),
+                literal(now).label("updated_at"),
             )
-        ).scalars().all()
+            .join(User, User.id == ChannelMember.user_id)
+            .where(
+                ChannelMember.channel_id == channel.id,
+                ChannelMember.user_id.not_in(skip_ids),
+                User.is_banned.is_(False),
+                User.status == "active",
+            )
+            .order_by(ChannelMember.user_id.asc())
+        )
     else:
-        rows = (
-            await db.execute(
-                select(User.id).where(
-                    User.id != author_id,
-                    User.is_banned.is_(False),
-                    User.status == "active",
-                )
+        source_stmt = (
+            select(
+                User.id.label("user_id"),
+                literal(channel.id).label("channel_id"),
+                literal(None).label("last_read_message_id"),
+                literal(1).label("unread_count"),
+                literal(False).label("muted"),
+                literal(now).label("updated_at"),
             )
-        ).scalars().all()
+            .where(
+                User.id.not_in(skip_ids),
+                User.is_banned.is_(False),
+                User.status == "active",
+            )
+            .order_by(User.id.asc())
+        )
 
-    target_ids = [uid for uid in rows if str(uid).lower() not in excluded_user_ids]
-    if not target_ids:
-        return
-
-    values = [
-        {
-            "user_id": uid,
-            "channel_id": channel.id,
-            "last_read_message_id": None,
-            "unread_count": 1,
-            "muted": False,
-            "updated_at": now,
-        }
-        for uid in target_ids
-    ]
     if hasattr(db, "get_bind"):
         bind = db.get_bind()
     else:
@@ -244,12 +227,22 @@ async def _increment_unread_counts(
     else:
         from sqlalchemy.dialects.postgresql import insert as dialect_insert
 
-    stmt = dialect_insert(ChannelReadState).values(values)
+    stmt = dialect_insert(ChannelReadState).from_select(
+        [
+            "user_id",
+            "channel_id",
+            "last_read_message_id",
+            "unread_count",
+            "muted",
+            "updated_at",
+        ],
+        source_stmt,
+    )
     stmt = stmt.on_conflict_do_update(
         index_elements=[ChannelReadState.user_id, ChannelReadState.channel_id],
         set_={
             "unread_count": ChannelReadState.unread_count + 1,
-            "updated_at": now,
+            "updated_at": stmt.excluded.updated_at,
         },
     )
     await db.execute(stmt)
@@ -695,7 +688,7 @@ async def delete_message(
     await db.close()
 
     for stored_path in files_to_unlink:
-        _safe_unlink_upload(cfg.uploads_dir, stored_path)
+        await asyncio.to_thread(safe_unlink_upload, cfg.uploads_dir, stored_path)
 
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
     if ws_hub is not None:

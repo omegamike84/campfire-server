@@ -15,7 +15,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -118,22 +118,44 @@ async def load_polls_by_message_ids(
             .order_by(PollOption.position.asc(), PollOption.id.asc())
         )
     ).scalars().all()
-    votes = (
-        await db.execute(select(PollVote).where(PollVote.poll_id.in_(poll_ids)))
-    ).scalars().all()
+    counts_rows = (
+        await db.execute(
+            select(PollVote.poll_id, PollVote.option_id, func.count())
+            .where(PollVote.poll_id.in_(poll_ids))
+            .group_by(PollVote.poll_id, PollVote.option_id)
+        )
+    ).all()
+    voter_totals_rows = (
+        await db.execute(
+            select(PollVote.poll_id, func.count(func.distinct(PollVote.user_id)))
+            .where(PollVote.poll_id.in_(poll_ids))
+            .group_by(PollVote.poll_id)
+        )
+    ).all()
+    my_votes_rows = (
+        await db.execute(
+            select(PollVote.poll_id, PollVote.option_id).where(
+                PollVote.poll_id.in_(poll_ids),
+                PollVote.user_id == viewer_user_id,
+            )
+        )
+    ).all()
 
     opts_by_poll: dict[UUID, list[PollOption]] = defaultdict(list)
     for opt in options:
         opts_by_poll[opt.poll_id].append(opt)
 
-    counts_by_poll: dict[UUID, dict[UUID, int]] = defaultdict(lambda: defaultdict(int))
-    voters_by_poll: dict[UUID, set[UUID]] = defaultdict(set)
+    counts_by_poll: dict[UUID, dict[UUID, int]] = defaultdict(dict)
+    for poll_id, option_id, cnt in counts_rows:
+        counts_by_poll[poll_id][option_id] = int(cnt)
+
+    voter_totals_by_poll: dict[UUID, int] = {
+        poll_id: int(total) for poll_id, total in voter_totals_rows
+    }
+
     my_votes_by_poll: dict[UUID, list[UUID]] = defaultdict(list)
-    for vote in votes:
-        counts_by_poll[vote.poll_id][vote.option_id] += 1
-        voters_by_poll[vote.poll_id].add(vote.user_id)
-        if vote.user_id == viewer_user_id:
-            my_votes_by_poll[vote.poll_id].append(vote.option_id)
+    for poll_id, option_id in my_votes_rows:
+        my_votes_by_poll[poll_id].append(option_id)
 
     result: dict[UUID, PollSummary] = {}
     for p in polls:
@@ -163,7 +185,7 @@ async def load_polls_by_message_ids(
             closed_at=p.closed_at,
             created_at=p.created_at,
             options=opt_summaries,
-            total_voters=len(voters_by_poll.get(p.id, set())),
+            total_voters=voter_totals_by_poll.get(p.id, 0),
             my_votes=my_votes_by_poll.get(p.id, []),
         )
     return result

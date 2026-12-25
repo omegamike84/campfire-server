@@ -80,8 +80,12 @@ async def test_ws_hub_broadcast_preserializes_once_and_evicts_stalled_socket() -
     elapsed = time.monotonic() - t0
 
     assert dumps_calls == 1
-    assert sent == 2
-    assert elapsed < 0.8
+    assert sent == 4  # non-blocking enqueue succeeds for all 4 before writer tasks run
+    assert elapsed < 0.05
+
+    # Yield so healthy and broken writers complete immediately, and stalled hits 0.1s timeout.
+    await asyncio.sleep(0.2)
+
     assert len(healthy_1.frames) == 1
     assert len(healthy_2.frames) == 1
     assert healthy_1.frames[0] == healthy_2.frames[0]
@@ -93,6 +97,8 @@ async def test_ws_hub_broadcast_preserializes_once_and_evicts_stalled_socket() -
     assert hub.connection_count(u2) == 1
     assert hub.connection_count(u3) == 0
     assert hub.connection_count(u4) == 0
+    await hub.disconnect_user(u1)
+    await hub.disconnect_user(u2)
 
 
 async def test_ws_hub_broadcast_channel_preserializes_once() -> None:
@@ -121,9 +127,13 @@ async def test_ws_hub_broadcast_channel_preserializes_once() -> None:
 
     assert dumps_calls == 1
     assert sent == 2
+    await asyncio.sleep(0.05)
     assert len(ws1.frames) == 1
     assert len(ws2.frames) == 1
     assert len(ws3.frames) == 0
+    await hub.disconnect_user(u1)
+    await hub.disconnect_user(u2)
+    await hub.disconnect_user(u3)
 
 
 def test_bulk_upload_cek_envelopes_and_validation() -> None:

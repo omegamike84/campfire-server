@@ -38,31 +38,13 @@ WS_CLOSE_TOO_MANY_CONNECTIONS = 4429
 _FORBIDDEN_QUERY_PARAMS = ("token", "access_token", "jwt", "auth")
 
 
-async def _authenticate_ws(
-    websocket: WebSocket,
+async def _authenticate_token(
+    app: object,
+    token: str,
 ) -> tuple[UUID, UUID, str, float] | None:
-    """Wait up to 5s for the first-frame auth message and verify token + session state."""
-    try:
-        raw_text = await asyncio.wait_for(
-            websocket.receive_text(),
-            timeout=WS_AUTH_TIMEOUT_SECONDS,
-        )
-    except (TimeoutError, WebSocketDisconnect, RuntimeError):
-        return None
-
-    try:
-        msg = json.loads(raw_text)
-    except json.JSONDecodeError:
-        return None
-
-    if not isinstance(msg, dict) or msg.get("type") != "auth":
-        return None
-
-    token = msg.get("token")
-    if not isinstance(token, str) or not token.strip():
-        return None
-
-    settings: Settings = websocket.app.state.settings
+    """Verify an access JWT and confirm active user, device key, and session in DB."""
+    state = app.state  # type: ignore[attr-defined]
+    settings: Settings = state.settings
     try:
         claims = verify_access_token(
             secret_key_bytes=settings.secret_key_bytes,
@@ -76,7 +58,7 @@ async def _authenticate_ws(
     except (jwt.PyJWTError, ValueError, KeyError, TypeError):
         return None
 
-    session_factory = getattr(websocket.app.state, "db_session_factory", None)
+    session_factory = getattr(state, "db_session_factory", None)
     if session_factory is None:
         return None
 
@@ -133,6 +115,33 @@ async def _authenticate_ws(
     return user_id, device_id, jti, exp_ts
 
 
+async def _authenticate_ws(
+    websocket: WebSocket,
+) -> tuple[UUID, UUID, str, float] | None:
+    """Wait up to 5s for the first-frame auth message and verify token + session state."""
+    try:
+        raw_text = await asyncio.wait_for(
+            websocket.receive_text(),
+            timeout=WS_AUTH_TIMEOUT_SECONDS,
+        )
+    except (TimeoutError, WebSocketDisconnect, RuntimeError):
+        return None
+
+    try:
+        msg = json.loads(raw_text)
+    except json.JSONDecodeError:
+        return None
+
+    if not isinstance(msg, dict) or msg.get("type") != "auth":
+        return None
+
+    token = msg.get("token")
+    if not isinstance(token, str) or not token.strip():
+        return None
+
+    return await _authenticate_token(websocket.app, token)
+
+
 @router.websocket("/api/v1/ws")
 async def app_websocket(websocket: WebSocket) -> None:
     """Authenticated realtime event channel (ciphertext messages, presence, rooms)."""
@@ -172,13 +181,14 @@ async def app_websocket(websocket: WebSocket) -> None:
         return
 
     try:
-        await websocket.send_json(
+        hub.enqueue_json(
+            conn,
             {
                 "type": "auth_ok",
                 "user_id": str(user_id),
                 "device_id": str(device_id),
                 "presence": hub.get_presence(user_id),
-            }
+            },
         )
         if became_online:
             await hub.broadcast_all(
@@ -189,11 +199,13 @@ async def app_websocket(websocket: WebSocket) -> None:
         while True:
             remaining = exp_ts - datetime.now(UTC).timestamp()
             if remaining <= 0:
+                await hub.close_connection(conn, drain=True)
                 await websocket.close(code=WS_CLOSE_UNAUTHORIZED, reason="Token expired")
                 return
             try:
                 raw = await asyncio.wait_for(websocket.receive_text(), timeout=remaining)
             except TimeoutError:
+                await hub.close_connection(conn, drain=True)
                 await websocket.close(code=WS_CLOSE_UNAUTHORIZED, reason="Token expired")
                 return
             limiter = getattr(websocket.app.state, "rate_limiter", None)
@@ -205,21 +217,23 @@ async def app_websocket(websocket: WebSocket) -> None:
                         window_seconds=60,
                     )
                 except HTTPException:
-                    await websocket.send_json(
+                    hub.enqueue_json(
+                        conn,
                         {
                             "type": "error",
                             "code": "rate_limited",
                             "detail": "Rate limit exceeded; please retry shortly",
-                        }
+                        },
                     )
                     continue
             if len(raw.encode("utf-8")) > 4096:
-                await websocket.send_json(
+                hub.enqueue_json(
+                    conn,
                     {
                         "type": "error",
                         "code": "frame_too_large",
                         "detail": "Frame exceeds 4096 bytes",
-                    }
+                    },
                 )
                 continue
             try:
@@ -231,8 +245,43 @@ async def app_websocket(websocket: WebSocket) -> None:
 
             frame_type = frame.get("type")
             if frame_type == "ping":
-                await websocket.send_json(
-                    {"type": "pong", "ts": datetime.now(UTC).isoformat()}
+                hub.enqueue_json(
+                    conn,
+                    {"type": "pong", "ts": datetime.now(UTC).isoformat()},
+                )
+            elif frame_type == "reauth":
+                new_token = frame.get("token")
+                reauth_result = (
+                    await _authenticate_token(websocket.app, new_token)
+                    if isinstance(new_token, str) and new_token.strip()
+                    else None
+                )
+                if (
+                    reauth_result is None
+                    or reauth_result[0] != user_id
+                    or reauth_result[1] != device_id
+                ):
+                    hub.enqueue_json(
+                        conn,
+                        {
+                            "type": "error",
+                            "code": "reauth_failed",
+                            "detail": "Re-authentication failed",
+                        },
+                    )
+                    await hub.close_connection(conn, drain=True)
+                    await websocket.close(
+                        code=WS_CLOSE_UNAUTHORIZED,
+                        reason="Re-authentication failed",
+                    )
+                    return
+                _, _, new_jti, new_exp_ts = reauth_result
+                jti = new_jti
+                conn.session_jti = new_jti
+                exp_ts = new_exp_ts
+                hub.enqueue_json(
+                    conn,
+                    {"type": "reauth_ok", "expires_at": new_exp_ts},
                 )
             elif frame_type == "presence":
                 status_val = frame.get("status")
@@ -251,6 +300,7 @@ async def app_websocket(websocket: WebSocket) -> None:
         pass
     finally:
         went_offline = hub.unregister(conn)
+        await hub.close_connection(conn, drain=False)
         if went_offline:
             await hub.broadcast_all(
                 "presence_update",
