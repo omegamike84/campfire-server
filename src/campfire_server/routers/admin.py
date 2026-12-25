@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import re
+import struct
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal
 from uuid import UUID, uuid4
@@ -38,6 +40,7 @@ from campfire_server.security.deps import (
     get_db,
     require_role,
 )
+from campfire_server.security.rate_limit import check_rate_limit
 from campfire_server.security.server_secrets import (
     decrypt_mod_log_note,
     encrypt_mod_log_note,
@@ -45,7 +48,11 @@ from campfire_server.security.server_secrets import (
     save_encrypted_server_secrets,
 )
 from campfire_server.security.smtp import has_control_chars
-from campfire_server.security.tokens import generate_opaque_token, hash_opaque_token
+from campfire_server.security.tokens import (
+    decode_b64_bytes,
+    generate_opaque_token,
+    hash_opaque_token,
+)
 from campfire_server.ws_hub import AppWsHub
 
 logger = logging.getLogger("campfire_server.routers.admin")
@@ -55,6 +62,10 @@ router = APIRouter(prefix="/api/v1/admin", tags=["admin"])
 UserStatusType = Literal["pending_claim", "active", "banned"]
 _USERNAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,62}[a-z0-9]$|^[a-z0-9]{2}$")
 _SMTP_JSON_FIELD = "smtp"
+_SERVER_ICON_MAX_BYTES = 262_144
+_SERVER_ICON_MIN_DIM = 16
+_SERVER_ICON_MAX_DIM = 512
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 
 # ---------------------------------------------------------------------------
@@ -199,7 +210,15 @@ class AdminSettingsResponse(BaseModel):
     smtp_from_address: str | None = None
     smtp_use_tls: bool = True
     smtp_starttls: bool = False
+    has_server_icon: bool = False
+    icon_sha256: str | None = None
     updated_at: datetime
+
+
+class UpdateServerIconRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    image_b64: str
 
 
 class UpdateAdminSettingsRequest(BaseModel):
@@ -282,6 +301,99 @@ def _resolve_smtp_tls_flags(smtp_cfg: dict[str, Any]) -> tuple[bool, bool]:
     return False, False
 
 
+def _validate_server_icon_bytes(data: bytes) -> tuple[str, str]:
+    """Validate PNG/WebP magic bytes and header dimensions without external codecs."""
+    if not data or len(data) > _SERVER_ICON_MAX_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"Server icon must be between 1 and {_SERVER_ICON_MAX_BYTES} bytes",
+        )
+
+    mime: str | None = None
+    width = 0
+    height = 0
+
+    if data.startswith(_PNG_SIGNATURE):
+        if len(data) < 24 or data[12:16] != b"IHDR":
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Malformed PNG header",
+            )
+        width, height = struct.unpack(">II", data[16:24])
+        mime = "image/png"
+    elif len(data) >= 30 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        chunk_type = data[12:16]
+        if chunk_type == b"VP8X":
+            width = int.from_bytes(data[24:27], "little") + 1
+            height = int.from_bytes(data[27:30], "little") + 1
+            mime = "image/webp"
+        elif chunk_type == b"VP8 ":
+            if data[23:26] != b"\x9d\x01\x2a":
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail="Malformed WebP VP8 header",
+                )
+            width = struct.unpack("<H", data[26:28])[0] & 0x3FFF
+            height = struct.unpack("<H", data[28:30])[0] & 0x3FFF
+            mime = "image/webp"
+        elif chunk_type == b"VP8L":
+            if data[20] != 0x2F:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail="Malformed WebP VP8L header",
+                )
+            bits = struct.unpack("<I", data[21:25])[0]
+            width = (bits & 0x3FFF) + 1
+            height = ((bits >> 14) & 0x3FFF) + 1
+            mime = "image/webp"
+        else:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Unsupported WebP chunk format",
+            )
+    else:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Server icon must be a valid PNG or WebP image",
+        )
+
+    if not (
+        _SERVER_ICON_MIN_DIM <= width <= _SERVER_ICON_MAX_DIM
+        and _SERVER_ICON_MIN_DIM <= height <= _SERVER_ICON_MAX_DIM
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=(
+                f"Server icon dimensions must be between "
+                f"{_SERVER_ICON_MIN_DIM}x{_SERVER_ICON_MIN_DIM} and "
+                f"{_SERVER_ICON_MAX_DIM}x{_SERVER_ICON_MAX_DIM} pixels"
+            ),
+        )
+
+    return mime, hashlib.sha256(data).hexdigest()
+
+
+def _has_server_icon(row: ServerSettings) -> bool:
+    return bool(row.icon_bytes and row.icon_sha256)
+
+
+async def _broadcast_server_settings(ws_hub: AppWsHub | None, row: ServerSettings) -> None:
+    if ws_hub is None:
+        return
+    has_icon = _has_server_icon(row)
+    await ws_hub.broadcast_all(
+        "server_settings_updated",
+        {
+            "community_name": row.community_name,
+            "max_upload_bytes": row.max_upload_bytes,
+            "max_stream_bitrate_kbps": row.max_stream_bitrate_kbps,
+            "max_concurrent_streams": row.max_concurrent_streams,
+            "has_server_icon": has_icon,
+            "icon_sha256": row.icon_sha256 if has_icon else None,
+        },
+    )
+
+
 def _build_settings_response(
     row: ServerSettings,
     secrets_dict: dict[str, Any],
@@ -295,6 +407,7 @@ def _build_settings_response(
         bool(smtp_cfg.get("use_tls", True)),
         bool(smtp_cfg.get("starttls", False)),
     )
+    has_icon = _has_server_icon(row)
     return AdminSettingsResponse(
         community_name=row.community_name,
         max_upload_bytes=row.max_upload_bytes,
@@ -312,6 +425,8 @@ def _build_settings_response(
         ),
         smtp_use_tls=eff_use_tls,
         smtp_starttls=eff_starttls,
+        has_server_icon=has_icon,
+        icon_sha256=row.icon_sha256 if has_icon else None,
         updated_at=row.updated_at,
     )
 
@@ -1185,15 +1300,99 @@ async def update_admin_settings(
         )
     ):
         ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
-        if ws_hub is not None:
-            await ws_hub.broadcast_all(
-                "server_settings_updated",
-                {
-                    "community_name": row.community_name,
-                    "max_upload_bytes": row.max_upload_bytes,
-                    "max_stream_bitrate_kbps": row.max_stream_bitrate_kbps,
-                    "max_concurrent_streams": row.max_concurrent_streams,
-                },
-            )
+        await _broadcast_server_settings(ws_hub, row)
 
+    return _build_settings_response(row, secrets_dict)
+
+
+@router.put("/server-icon", response_model=AdminSettingsResponse)
+async def upload_server_icon(
+    payload: UpdateServerIconRequest,
+    request: Request,
+    auth: AuthContext = Depends(require_role("owner", "admin")),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> AdminSettingsResponse:
+    check_rate_limit(
+        request,
+        "admin_server_icon",
+        limit=10,
+        window_seconds=60,
+        extra_key=str(auth.user.id),
+    )
+    raw_bytes = decode_b64_bytes(
+        payload.image_b64,
+        field_name="image_b64",
+        min_len=24,
+        max_len=_SERVER_ICON_MAX_BYTES,
+    )
+    mime, sha256_hex = _validate_server_icon_bytes(raw_bytes)
+
+    row = await _load_server_settings(db, for_update=True)
+    cfg: Settings = request.app.state.settings
+    row.icon_bytes = raw_bytes
+    row.icon_mime = mime
+    row.icon_sha256 = sha256_hex
+    db.add(
+        ModerationLog(
+            id=uuid4(),
+            action="server_icon_updated",
+            actor_id=auth.user.id,
+            notes_encrypted=encrypt_mod_log_note(
+                cfg.secret_key_bytes,
+                {"mime": mime, "sha256": sha256_hex, "bytes": len(raw_bytes)},
+            ),
+        )
+    )
+    await db.commit()
+    await db.refresh(row)
+
+    ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
+    await _broadcast_server_settings(ws_hub, row)
+
+    secrets_dict = load_encrypted_server_secrets(
+        cfg.secret_key_bytes,
+        row.encrypted_server_secrets,
+    )
+    return _build_settings_response(row, secrets_dict)
+
+
+@router.delete("/server-icon", response_model=AdminSettingsResponse)
+async def delete_server_icon(
+    request: Request,
+    auth: AuthContext = Depends(require_role("owner", "admin")),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> AdminSettingsResponse:
+    check_rate_limit(
+        request,
+        "admin_server_icon",
+        limit=10,
+        window_seconds=60,
+        extra_key=str(auth.user.id),
+    )
+    row = await _load_server_settings(db, for_update=True)
+    cfg: Settings = request.app.state.settings
+    row.icon_bytes = None
+    row.icon_mime = None
+    row.icon_sha256 = None
+    db.add(
+        ModerationLog(
+            id=uuid4(),
+            action="server_icon_cleared",
+            actor_id=auth.user.id,
+            notes_encrypted=encrypt_mod_log_note(
+                cfg.secret_key_bytes,
+                {"cleared": True},
+            ),
+        )
+    )
+    await db.commit()
+    await db.refresh(row)
+
+    ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
+    await _broadcast_server_settings(ws_hub, row)
+
+    secrets_dict = load_encrypted_server_secrets(
+        cfg.secret_key_bytes,
+        row.encrypted_server_secrets,
+    )
     return _build_settings_response(row, secrets_dict)

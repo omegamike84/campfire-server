@@ -856,6 +856,8 @@ def test_admin_settings_and_write_only_smtp_secrets(env: Any) -> None:
             "max_upload_bytes": 10 * 1024 * 1024,
             "max_stream_bitrate_kbps": 8000,
             "max_concurrent_streams": 6,
+            "has_server_icon": False,
+            "icon_sha256": None,
         }
         assert secret_smtp_pw not in str(ws_evt)
 

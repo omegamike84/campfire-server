@@ -26,7 +26,7 @@ from typing import Annotated, Any, Literal
 from uuid import UUID
 
 import httpx
-from fastapi import FastAPI, HTTPException, Response, status
+from fastapi import FastAPI, HTTPException, Request, Response, status
 from livekit import api as livekit_api
 from pydantic import BaseModel, Field
 from sqlalchemy.exc import SQLAlchemyError
@@ -96,6 +96,8 @@ class ServerInfoResponse(BaseModel):
     max_concurrent_streams: int = 4
     capabilities: list[str]
     scene_ids: list[str]
+    has_server_icon: bool = False
+    icon_sha256: str | None = None
 
 
 class HealthChecks(BaseModel):
@@ -278,6 +280,7 @@ def create_app(
         if is_smtp_configured(cfg, server_cfg) and "smtp_reset" not in caps:
             caps.append("smtp_reset")
 
+        has_icon = bool(server_cfg and server_cfg.icon_bytes and server_cfg.icon_sha256)
         return ServerInfoResponse(
             server_version=cfg.server_version,
             api_version=cfg.api_version,
@@ -291,6 +294,37 @@ def create_app(
             max_concurrent_streams=server_cfg.max_concurrent_streams if server_cfg else 4,
             capabilities=caps,
             scene_ids=list(cfg.scene_ids),
+            has_server_icon=has_icon,
+            icon_sha256=server_cfg.icon_sha256 if (server_cfg and has_icon) else None,
+        )
+
+    @app.get("/api/v1/server-icon", tags=["discovery"])
+    async def get_server_icon(request: Request) -> Response:
+        server_cfg: ServerSettings | None = None
+        db_factory = getattr(app.state, "db_session_factory", None)
+        if db_factory is not None:
+            try:
+                async with db_factory() as db_session:
+                    server_cfg = await db_session.get(ServerSettings, 1)
+            except (SQLAlchemyError, OSError):
+                server_cfg = None
+        if server_cfg is None or not server_cfg.icon_bytes or not server_cfg.icon_sha256:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="No server icon configured",
+            )
+        etag = f'"{server_cfg.icon_sha256}"'
+        headers = {
+            "ETag": etag,
+            "Cache-Control": "public, max-age=300",
+            "X-Content-Type-Options": "nosniff",
+        }
+        if request.headers.get("if-none-match", "").strip() == etag:
+            return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers=headers)
+        return Response(
+            content=server_cfg.icon_bytes,
+            media_type=server_cfg.icon_mime or "image/png",
+            headers=headers,
         )
 
     @app.get("/healthz", response_model=HealthResponse, tags=["health"])
