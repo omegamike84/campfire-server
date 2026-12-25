@@ -3,22 +3,22 @@
 	"scene_id": "forest_camp_v1",
 	"theme_tag": "fantasy",
 	"max_occupants": 16,
-	"triangle_count": 45295,
+	"triangle_count": 68976,
 	"bounds": {
 		"min": [
-			-22.0,
-			-0.68,
-			-22.0
+			-22.008,
+			-0.89,
+			-23.294
 		],
 		"max": [
 			22.0,
-			13.454,
+			13.307,
 			22.0
 		],
 		"size": [
-			44.0,
-			14.134,
-			44.0
+			44.008,
+			14.198,
+			45.294
 		]
 	},
 	"spawns": [
