@@ -21,6 +21,7 @@ import ctypes.util
 import hashlib
 import json
 import os
+import struct
 import threading
 import weakref
 from dataclasses import dataclass
@@ -102,6 +103,14 @@ KEM_HKDF_SALT: Final[bytes] = b"campfire-hybrid-kem-v1"
 OBJ_KEY_INFO_PREFIX: Final[bytes] = b"campfire-obj-key-v1:"
 MSG_AAD_PREFIX: Final[bytes] = b"campfire-msg-aad-v1|"
 MSG_SIG_DOMAIN: Final[bytes] = b"campfire-msg-sig-v1|"
+MSG_EDIT_AAD_PREFIX: Final[bytes] = b"campfire-msg-edit-aad-v1|"
+MSG_EDIT_SIG_DOMAIN: Final[bytes] = b"campfire-msg-edit-sig-v1|"
+POLL_QUESTION_AAD_PREFIX: Final[bytes] = b"campfire-poll-q-aad-v1|"
+POLL_OPTION_AAD_PREFIX: Final[bytes] = b"campfire-poll-opt-aad-v1|"
+POLL_SIG_DOMAIN: Final[bytes] = b"campfire-poll-sig-v1|"
+EMOJI_BLOB_AAD_PREFIX: Final[bytes] = b"campfire-emoji-blob-aad-v1|"
+EMOJI_FEK_AAD_PREFIX: Final[bytes] = b"campfire-emoji-fek-aad-v1|"
+EMOJI_SIG_DOMAIN: Final[bytes] = b"campfire-emoji-sig-v1|"
 MEK_INFO_PREFIX: Final[bytes] = b"campfire-livekit-e2ee-v1|"
 AUTH_SECRET_INFO: Final[bytes] = b"campfire-auth-v1"
 VAULT_KEY_INFO: Final[bytes] = b"campfire-vault-v1"
@@ -902,6 +911,32 @@ def build_message_aad(
     )
 
 
+def build_message_edit_aad(
+    channel_id: str | bytes,
+    message_id: str | bytes,
+    author_id: str | bytes,
+    epoch: int,
+) -> bytes:
+    """Build canonical AES-256-GCM AAD for an edited channel message (PROTOCOL.md §3.7)."""
+    if epoch < 1:
+        raise ValueError(f"epoch must be >= 1, got {epoch}")
+    ch = _to_utf8_no_pipe(channel_id, "channel_id")
+    mid = _to_utf8_no_pipe(message_id, "message_id")
+    auth = _to_utf8_no_pipe(author_id, "author_id")
+    if not ch or not mid or not auth:
+        raise ValueError("channel_id, message_id, and author_id must be non-empty")
+    return (
+        MSG_EDIT_AAD_PREFIX
+        + ch
+        + b"|"
+        + mid
+        + b"|"
+        + auth
+        + b"|"
+        + str(epoch).encode("ascii")
+    )
+
+
 def build_cek_envelope_aad(
     channel_id: str | bytes,
     epoch: int,
@@ -928,6 +963,166 @@ def build_cek_envelope_aad(
         + b"|"
         + recipient
     )
+
+
+def build_poll_question_aad(
+    channel_id: str | bytes,
+    poll_id: str | bytes,
+    message_id: str | bytes,
+    epoch: int,
+) -> bytes:
+    """Build canonical AES-256-GCM AAD for an encrypted poll question (PROTOCOL.md §3.7)."""
+    if epoch < 1:
+        raise ValueError(f"epoch must be >= 1, got {epoch}")
+    ch = _to_utf8_no_pipe(channel_id, "channel_id")
+    pid = _to_utf8_no_pipe(poll_id, "poll_id")
+    mid = _to_utf8_no_pipe(message_id, "message_id")
+    if not ch or not pid or not mid:
+        raise ValueError("channel_id, poll_id, and message_id must be non-empty")
+    return (
+        POLL_QUESTION_AAD_PREFIX
+        + ch
+        + b"|"
+        + pid
+        + b"|"
+        + mid
+        + b"|"
+        + str(epoch).encode("ascii")
+    )
+
+
+def build_poll_option_aad(
+    channel_id: str | bytes,
+    poll_id: str | bytes,
+    option_id: str | bytes,
+    position: int,
+    epoch: int,
+) -> bytes:
+    """Build canonical AES-256-GCM AAD for an encrypted poll option label (PROTOCOL.md §3.7)."""
+    if epoch < 1:
+        raise ValueError(f"epoch must be >= 1, got {epoch}")
+    if position < 0:
+        raise ValueError(f"position must be >= 0, got {position}")
+    ch = _to_utf8_no_pipe(channel_id, "channel_id")
+    pid = _to_utf8_no_pipe(poll_id, "poll_id")
+    oid = _to_utf8_no_pipe(option_id, "option_id")
+    if not ch or not pid or not oid:
+        raise ValueError("channel_id, poll_id, and option_id must be non-empty")
+    return (
+        POLL_OPTION_AAD_PREFIX
+        + ch
+        + b"|"
+        + pid
+        + b"|"
+        + oid
+        + b"|"
+        + str(position).encode("ascii")
+        + b"|"
+        + str(epoch).encode("ascii")
+    )
+
+
+def build_poll_sig_payload(
+    channel_id: str | bytes,
+    poll_id: str | bytes,
+    message_id: str | bytes,
+    epoch: int,
+    question_nonce: bytes,
+    question_ciphertext: bytes,
+    options: list[tuple[str | bytes, int, bytes, bytes]],
+    *,
+    allows_multi_select: bool = False,
+    closes_at_iso: str = "",
+) -> bytes:
+    """Build canonical payload signed under ``POLL_SIG_DOMAIN`` (PROTOCOL.md §3.7).
+
+    ``options`` entries are ``(option_id, position, label_nonce, label_ciphertext)``.
+    Entries are sorted lexicographically by normalized lowercase UTF-8 ``option_id``
+    bytes before hashing::
+
+        SHA-384(concat(oid_lower || b"|" || be32(position) || b"|"
+                       || opt_nonce || be32(len(opt_ct)) || opt_ct))
+    """
+    question_aad = build_poll_question_aad(channel_id, poll_id, message_id, epoch)
+    closes_bytes = _to_utf8_no_pipe(closes_at_iso, "closes_at_iso")
+    normalized: list[tuple[bytes, int, bytes, bytes]] = []
+    for opt_id, position, opt_nonce, opt_ct in options:
+        if position < 0:
+            raise ValueError(f"position must be >= 0, got {position}")
+        oid_raw = opt_id.encode("utf-8") if isinstance(opt_id, str) else opt_id
+        oid = _to_utf8_no_pipe(oid_raw.lower(), "option_id")
+        if not oid:
+            raise ValueError("option_id must be non-empty")
+        normalized.append((oid, position, opt_nonce, opt_ct))
+    normalized.sort(key=lambda item: item[0])
+    hasher = hashlib.sha384()
+    for oid, position, opt_nonce, opt_ct in normalized:
+        hasher.update(oid)
+        hasher.update(b"|")
+        hasher.update(struct.pack(">I", position))
+        hasher.update(b"|")
+        hasher.update(opt_nonce)
+        hasher.update(struct.pack(">I", len(opt_ct)))
+        hasher.update(opt_ct)
+    options_hash = hasher.digest()
+    multi_flag = b"1" if allows_multi_select else b"0"
+    return (
+        question_aad
+        + b"|"
+        + multi_flag
+        + b"|"
+        + closes_bytes
+        + b"|"
+        + question_nonce
+        + struct.pack(">I", len(question_ciphertext))
+        + question_ciphertext
+        + b"|"
+        + options_hash
+    )
+
+
+def build_emoji_fek_aad(
+    emoji_id: str | bytes,
+    shortcode: str | bytes,
+    sender_device_id: str | bytes,
+    epoch: int,
+) -> bytes:
+    """Build canonical AES-256-GCM AAD for a custom emoji wrapped FEK (PROTOCOL.md §3.7)."""
+    if epoch < 1:
+        raise ValueError(f"epoch must be >= 1, got {epoch}")
+    eid = _to_utf8_no_pipe(emoji_id, "emoji_id")
+    sc = _to_utf8_no_pipe(shortcode, "shortcode")
+    sdid = _to_utf8_no_pipe(sender_device_id, "sender_device_id")
+    if not eid or not sc or not sdid:
+        raise ValueError("emoji_id, shortcode, and sender_device_id must be non-empty")
+    return (
+        EMOJI_FEK_AAD_PREFIX
+        + eid
+        + b"|"
+        + sc
+        + b"|"
+        + sdid
+        + b"|"
+        + str(epoch).encode("ascii")
+    )
+
+
+def build_emoji_sig_payload(
+    emoji_id: str | bytes,
+    shortcode: str | bytes,
+    sender_device_id: str | bytes,
+    epoch: int,
+    nonce: bytes,
+    wrapped_fek: bytes,
+    blob_sha384: bytes,
+) -> bytes:
+    """Build canonical payload signed under ``EMOJI_SIG_DOMAIN`` (PROTOCOL.md §3.7)."""
+    if len(blob_sha384) != FINGERPRINT_SHA384_LEN:
+        raise ValueError(
+            f"blob_sha384 must be {FINGERPRINT_SHA384_LEN} bytes, got {len(blob_sha384)}"
+        )
+    fek_aad = build_emoji_fek_aad(emoji_id, shortcode, sender_device_id, epoch)
+    return fek_aad + b"|" + nonce + wrapped_fek + b"|" + blob_sha384
 
 
 def build_recovery_reset_message(

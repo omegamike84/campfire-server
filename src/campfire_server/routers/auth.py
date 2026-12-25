@@ -9,14 +9,27 @@ from datetime import UTC, datetime, timedelta
 from typing import Annotated
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Body,
+    Depends,
+    HTTPException,
+    Request,
+    Response,
+    status,
+)
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from campfire_server.config import Settings
 from campfire_server.db.models import (
+    AccountClaimToken,
+    Channel,
+    ChannelMember,
     Invite,
     ModerationLog,
     PasswordResetToken,
@@ -26,6 +39,7 @@ from campfire_server.db.models import (
     User,
     UserIdentityKey,
     UserKeyBackup,
+    UserMfaBackupCode,
 )
 from campfire_server.pqc import (
     ARGON2_HASH_LEN,
@@ -47,8 +61,10 @@ from campfire_server.routers.schemas import (
     KeyBackupPublic,
     UserPublic,
 )
-from campfire_server.security.deps import AuthContext, get_current_auth, get_db
-from campfire_server.security.rate_limit import check_rate_limit
+from campfire_server.security.deps import STAFF_ROLES, AuthContext, get_current_auth, get_db
+from campfire_server.security.rate_limit import SlidingWindowRateLimiter, check_rate_limit
+from campfire_server.security.server_secrets import encrypt_mod_log_note
+from campfire_server.security.smtp import SmtpConfig, resolve_smtp_config, send_reset_email
 from campfire_server.security.tokens import (
     DEFAULT_KDF_PARAMS,
     DEVICE_SELF_SIG_DOMAIN,
@@ -63,15 +79,34 @@ from campfire_server.security.tokens import (
     hash_opaque_token,
     validate_kdf_params,
 )
+from campfire_server.security.totp import (
+    build_otpauth_uri,
+    compute_email_lookup_hmac,
+    create_pending_enrollment_token,
+    decrypt_totp_secret,
+    encrypt_email,
+    encrypt_totp_secret,
+    generate_backup_codes,
+    generate_totp_secret,
+    hash_backup_code,
+    normalize_email,
+    parse_pending_enrollment_token,
+    verify_backup_code_hash,
+    verify_totp,
+)
 
 logger = logging.getLogger("campfire_server.auth")
 
 router = APIRouter(prefix="/api/v1/auth", tags=["auth"])
 
 _USERNAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,62}[a-z0-9]$|^[a-z0-9]{2}$")
+_EMAIL_RE = re.compile(r"^[^@\s\x00-\x1f\x7f]+@[^@\s\x00-\x1f\x7f]+\.[^@\s\x00-\x1f\x7f]+$")
 _MIN_VAULT_BLOB_BYTES = 12 + 16  # 12 B nonce + 16 B GCM tag
 _MAX_VAULT_BLOB_BYTES = 192 * 1024
 _MAX_DEVICE_LABEL_BYTES = 4096
+_MFA_VERIFY_LIMIT = 5
+_MFA_VERIFY_WINDOW_SECONDS = 300
+_SMTP_RESET_TTL_MINUTES = 30
 
 # Precomputed dummy Argon2id PHC hash to equalize timing when a username does not exist.
 _DUMMY_ARGON2_HASH = hash_auth_secret(os.urandom(ARGON2_HASH_LEN))
@@ -114,6 +149,7 @@ class LoginRequest(BaseModel):
     auth_secret_b64: str
     device_id: UUID
     totp_code: str | None = Field(default=None, min_length=1, max_length=32)
+    backup_code: str | None = Field(default=None, min_length=1, max_length=32)
     # Optional PQ device registration bundle when logging in on a new device.
     device_label_ciphertext: str | None = None
     ik_sig_pub: str | None = None
@@ -129,6 +165,7 @@ class AuthSessionResponse(BaseModel):
     device_id: UUID
     user: UserPublic
     key_backup: KeyBackupPublic
+    mfa_enrollment_required: bool = False
 
 
 class RefreshRequest(BaseModel):
@@ -162,6 +199,7 @@ class RecoveryChallengeRequest(BaseModel):
     username: Annotated[str, Field(min_length=1, max_length=64)]
     recovery_auth_secret_b64: str
     totp_code: str | None = Field(default=None, min_length=1, max_length=32)
+    backup_code: str | None = Field(default=None, min_length=1, max_length=32)
 
 
 class RecoveryChallengeResponse(BaseModel):
@@ -207,6 +245,101 @@ class AdminResetRequest(BaseModel):
     device_self_sig: str
     key_backup: KeyBackupInput
     totp_code: str | None = Field(default=None, min_length=1, max_length=32)
+    backup_code: str | None = Field(default=None, min_length=1, max_length=32)
+
+
+class MfaEnrollResponse(BaseModel):
+    secret_b32: str
+    otpauth_uri: str
+    pending_enrollment_token: str
+
+
+class MfaConfirmRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    pending_enrollment_token: Annotated[str, Field(min_length=16, max_length=1024)]
+    totp_code: Annotated[str, Field(min_length=6, max_length=16)]
+
+
+class MfaConfirmResponse(BaseModel):
+    mfa_enabled: bool = True
+    backup_codes: list[str]
+
+
+class MfaDisableRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    auth_secret_b64: str
+    totp_code: str | None = Field(default=None, min_length=1, max_length=32)
+    backup_code: str | None = Field(default=None, min_length=1, max_length=32)
+
+
+class MfaDisableResponse(BaseModel):
+    mfa_enabled: bool = False
+
+
+class MfaBackupCodesRegenerateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    totp_code: Annotated[str, Field(min_length=6, max_length=16)]
+
+
+class MfaBackupCodesResponse(BaseModel):
+    backup_codes: list[str]
+
+
+class MfaStatusResponse(BaseModel):
+    mfa_enabled: bool
+    backup_codes_remaining: int
+    mfa_enrollment_required: bool
+    email_configured: bool
+
+
+class ClaimAccountRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    claim_token: Annotated[str, Field(min_length=16, max_length=256)]
+    auth_salt: str
+    auth_secret_b64: str
+    recovery_salt: str
+    recovery_auth_secret_b64: str
+    device_id: UUID
+    device_label_ciphertext: str
+    ik_sig_pub: str
+    dk_kem_pub: str
+    device_self_sig: str
+    key_backup: KeyBackupInput
+
+
+class EmailUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    email: Annotated[str, Field(min_length=3, max_length=254)]
+    auth_secret_b64: str
+    totp_code: str | None = Field(default=None, min_length=1, max_length=32)
+    backup_code: str | None = Field(default=None, min_length=1, max_length=32)
+
+
+class EmailDeleteRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    auth_secret_b64: str
+    totp_code: str | None = Field(default=None, min_length=1, max_length=32)
+    backup_code: str | None = Field(default=None, min_length=1, max_length=32)
+
+
+class EmailUpdateResponse(BaseModel):
+    email_configured: bool = True
+
+
+class SmtpResetRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    email: Annotated[str, Field(min_length=3, max_length=254)]
+
+
+class SmtpResetResponse(BaseModel):
+    status: str = "if_configured_email_sent"
 
 
 def _normalize_username(raw: str) -> str:
@@ -239,6 +372,197 @@ def _backup_to_public(backup: UserKeyBackup) -> KeyBackupPublic:
         recovery_wrapped_vault=b64_encode(backup.recovery_wrapped_vault),
         vault_version=backup.vault_version,
     )
+
+
+def _normalize_and_validate_email(raw: str) -> str:
+    cleaned = normalize_email(raw)
+    if len(cleaned) > 254 or not _EMAIL_RE.fullmatch(cleaned):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Invalid email address format",
+        )
+    return cleaned
+
+
+def _check_mfa_user_rate_limit(request: Request, user_id: UUID) -> None:
+    limiter: SlidingWindowRateLimiter | None = getattr(request.app.state, "rate_limiter", None)
+    if limiter is None:
+        return
+    limiter.check(
+        f"auth_mfa_verify_user:{str(user_id).lower()}",
+        limit=_MFA_VERIFY_LIMIT,
+        window_seconds=_MFA_VERIFY_WINDOW_SECONDS,
+    )
+
+
+def _mfa_required_response() -> JSONResponse:
+    return JSONResponse(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        content={"detail": "mfa_required", "mfa_required": True},
+    )
+
+
+async def _is_mfa_enrollment_required(db: AsyncSession, user: User) -> bool:
+    if user.role not in STAFF_ROLES or user.mfa_enabled:
+        return False
+    server_cfg = await db.get(ServerSettings, 1)
+    return bool(server_cfg is not None and server_cfg.require_mfa_for_staff)
+
+
+async def _verify_totp_for_user(
+    *,
+    db: AsyncSession,
+    settings: Settings,
+    request: Request,
+    user: User,
+    totp_code: str,
+) -> int:
+    """Verify a TOTP code and atomically advance ``mfa_last_used_step``."""
+    _check_mfa_user_rate_limit(request, user.id)
+    if not user.totp_secret_enc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid MFA code",
+        )
+    try:
+        secret_b32 = decrypt_totp_secret(settings.secret_key_bytes, user.id, user.totp_secret_enc)
+    except Exception as exc:
+        logger.warning(
+            "failed decrypting user TOTP secret",
+            extra={"user_id": str(user.id), "error": type(exc).__name__},
+        )
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid MFA code",
+        ) from exc
+
+    ok, step = verify_totp(
+        secret_b32,
+        totp_code,
+        window=1,
+        last_used_step=user.mfa_last_used_step,
+    )
+    if not ok or step is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid MFA code",
+        )
+
+    # Atomic monotonic update blocks concurrent replay of the same TOTP step.
+    upd = await db.execute(
+        update(User)
+        .where(
+            User.id == user.id,
+            (User.mfa_last_used_step.is_(None)) | (User.mfa_last_used_step < step),
+        )
+        .values(mfa_last_used_step=step)
+        .execution_options(synchronize_session=False)
+    )
+    if upd.rowcount != 1:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid MFA code",
+        )
+    user.mfa_last_used_step = step
+    return step
+
+
+async def _verify_backup_code_for_user(
+    *,
+    db: AsyncSession,
+    settings: Settings,
+    request: Request,
+    user: User,
+    backup_code: str,
+) -> None:
+    """Verify and atomically consume one single-use MFA backup code."""
+    _check_mfa_user_rate_limit(request, user.id)
+    now = datetime.now(UTC)
+    unused_rows = (
+        await db.execute(
+            select(UserMfaBackupCode.id, UserMfaBackupCode.code_hash).where(
+                UserMfaBackupCode.user_id == user.id,
+                UserMfaBackupCode.used_at.is_(None),
+            )
+        )
+    ).all()
+
+    matched_id: UUID | None = None
+    for row_id, stored_hash in unused_rows:
+        if verify_backup_code_hash(settings.secret_key_bytes, user.id, backup_code, stored_hash):
+            matched_id = row_id
+            break
+
+    if matched_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid MFA code",
+        )
+
+    consume = await db.execute(
+        update(UserMfaBackupCode)
+        .where(UserMfaBackupCode.id == matched_id, UserMfaBackupCode.used_at.is_(None))
+        .values(used_at=now)
+        .execution_options(synchronize_session=False)
+    )
+    if consume.rowcount != 1:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid MFA code",
+        )
+
+
+async def _enforce_mfa_if_enabled(
+    *,
+    db: AsyncSession,
+    settings: Settings,
+    request: Request,
+    user: User,
+    totp_code: str | None,
+    backup_code: str | None,
+) -> JSONResponse | None:
+    """Return ``401 mfa_required`` JSONResponse if missing, raise 401 on invalid code."""
+    if not user.mfa_enabled:
+        return None
+    if backup_code:
+        await _verify_backup_code_for_user(
+            db=db,
+            settings=settings,
+            request=request,
+            user=user,
+            backup_code=backup_code,
+        )
+        return None
+    if totp_code:
+        await _verify_totp_for_user(
+            db=db,
+            settings=settings,
+            request=request,
+            user=user,
+            totp_code=totp_code,
+        )
+        return None
+    return _mfa_required_response()
+
+
+async def _replace_backup_codes(
+    db: AsyncSession,
+    secret_key_bytes: bytes,
+    user_id: UUID,
+) -> list[str]:
+    await db.execute(delete(UserMfaBackupCode).where(UserMfaBackupCode.user_id == user_id))
+    fresh_codes = generate_backup_codes()
+    for code in fresh_codes:
+        db.add(
+            UserMfaBackupCode(
+                id=uuid4(),
+                user_id=user_id,
+                code_hash=hash_backup_code(secret_key_bytes, user_id, code),
+            )
+        )
+    return fresh_codes
 
 
 async def _validate_and_verify_device_bundle(
@@ -293,6 +617,7 @@ async def _issue_session_bundle(
     user: User,
     device_id: UUID,
     backup: UserKeyBackup,
+    mfa_enrollment_required: bool = False,
 ) -> AuthSessionResponse:
     now = datetime.now(UTC)
     refresh_token = generate_opaque_token(48)
@@ -323,6 +648,7 @@ async def _issue_session_bundle(
         device_id=device_id,
         user=_user_to_public(user),
         key_backup=_backup_to_public(backup),
+        mfa_enrollment_required=mfa_enrollment_required,
     )
 
 
@@ -581,21 +907,17 @@ async def login(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Account is banned or inactive",
         )
-    if user.mfa_enabled:
-        raise HTTPException(
-            status_code=status.HTTP_501_NOT_IMPLEMENTED,
-            detail="MFA is enabled on this account but TOTP verification is not yet implemented",
-        )
-    server_cfg = await db.get(ServerSettings, 1)
-    if (
-        server_cfg is not None
-        and server_cfg.require_mfa_for_staff
-        and user.role in ("owner", "admin", "moderator")
-    ):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="MFA is required for staff accounts",
-        )
+    mfa_err = await _enforce_mfa_if_enabled(
+        db=db,
+        settings=settings,
+        request=request,
+        user=user,
+        totp_code=payload.totp_code,
+        backup_code=payload.backup_code,
+    )
+    if mfa_err is not None:
+        return mfa_err  # type: ignore[return-value]
+    mfa_enrollment_required = await _is_mfa_enrollment_required(db, user)
 
     # Check device registration or optional new-device onboarding bundle.
     optional_device_fields = (
@@ -685,6 +1007,7 @@ async def login(
             user=user,
             device_id=payload.device_id,
             backup=backup,
+            mfa_enrollment_required=mfa_enrollment_required,
         )
     except IntegrityError as exc:
         await db.rollback()
@@ -924,11 +1247,16 @@ async def recovery_challenge(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid recovery credentials",
         )
-    if user.mfa_enabled:
-        raise HTTPException(
-            status_code=status.HTTP_501_NOT_IMPLEMENTED,
-            detail="MFA is enabled on this account but TOTP verification is not yet implemented",
-        )
+    mfa_err = await _enforce_mfa_if_enabled(
+        db=db,
+        settings=settings,
+        request=request,
+        user=user,
+        totp_code=payload.totp_code,
+        backup_code=payload.backup_code,
+    )
+    if mfa_err is not None:
+        return mfa_err  # type: ignore[return-value]
 
     backup = await db.get(UserKeyBackup, user.id)
     if backup is None:
@@ -1105,12 +1433,13 @@ async def recovery_complete(
     )
 
 
-@router.post("/admin-reset", response_model=AuthSessionResponse)
-async def admin_reset(
+async def _complete_token_reset(
+    *,
     payload: AdminResetRequest,
     request: Request,
-    db: AsyncSession = Depends(get_db),  # noqa: B008
-) -> AuthSessionResponse:
+    db: AsyncSession,
+    allowed_sources: tuple[str, ...],
+) -> AuthSessionResponse | JSONResponse:
     check_rate_limit(request, "auth_admin_reset", limit=5, window_seconds=60)
     settings: Settings = request.app.state.settings
     now = datetime.now(UTC)
@@ -1158,7 +1487,7 @@ async def admin_reset(
         await db.execute(
             select(PasswordResetToken).where(
                 PasswordResetToken.token_hash == token_hash,
-                PasswordResetToken.source == "admin",
+                PasswordResetToken.source.in_(allowed_sources),
             )
         )
     ).scalar_one_or_none()
@@ -1178,11 +1507,16 @@ async def admin_reset(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Account is banned or inactive",
         )
-    if user.mfa_enabled:
-        raise HTTPException(
-            status_code=status.HTTP_501_NOT_IMPLEMENTED,
-            detail="MFA is enabled on this account but TOTP verification is not yet implemented",
-        )
+    mfa_err = await _enforce_mfa_if_enabled(
+        db=db,
+        settings=settings,
+        request=request,
+        user=user,
+        totp_code=payload.totp_code,
+        backup_code=payload.backup_code,
+    )
+    if mfa_err is not None:
+        return mfa_err
 
     existing_same_device = (
         await db.execute(
@@ -1194,7 +1528,7 @@ async def admin_reset(
     if existing_same_device is not None:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="admin-reset requires a fresh globally unique device_id",
+            detail="Password reset requires a fresh globally unique device_id",
         )
 
     consume_result = await db.execute(
@@ -1213,6 +1547,28 @@ async def admin_reset(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Password reset token has already been consumed",
         )
+
+    # Gather accessible channels before issuing new session so we can emit CEK rotation events.
+    member_ch_ids_subq = select(ChannelMember.channel_id).where(ChannelMember.user_id == user.id)
+    accessible_channels = (
+        await db.execute(
+            select(Channel.id, Channel.is_private, Channel.current_key_epoch).where(
+                (Channel.is_private.is_(False)) | (Channel.id.in_(member_ch_ids_subq))
+            )
+        )
+    ).all()
+    private_ch_ids = [cid for cid, is_priv, _ in accessible_channels if is_priv]
+    rot_member_map: dict[UUID, set[str]] = {cid: set() for cid in private_ch_ids}
+    if private_ch_ids:
+        m_rows = (
+            await db.execute(
+                select(ChannelMember.channel_id, ChannelMember.user_id).where(
+                    ChannelMember.channel_id.in_(private_ch_ids)
+                )
+            )
+        ).all()
+        for cid, uid in m_rows:
+            rot_member_map[cid].add(str(uid).lower())
 
     # Revoke ALL prior sessions and identity keys (peers will observe TOFU key change).
     await db.execute(
@@ -1260,14 +1616,21 @@ async def admin_reset(
         backup.recovery_wrapped_vault = rec_vault
         backup.vault_version += 1
 
+    action_name = "smtp_password_reset" if reset_row.source == "smtp" else "admin_password_reset"
     db.add(
         ModerationLog(
             id=uuid4(),
-            action="admin_password_reset",
+            action=action_name,
             actor_id=reset_row.created_by_admin_id,
             target_user_id=user.id,
+            notes_encrypted=encrypt_mod_log_note(
+                settings.secret_key_bytes,
+                {"source": reset_row.source, "new_device_id": str(payload.device_id)},
+            ),
         )
     )
+    mfa_enrollment_required = await _is_mfa_enrollment_required(db, user)
+    target_user_id = user.id
     try:
         await db.flush()
         session_bundle = await _issue_session_bundle(
@@ -1276,14 +1639,607 @@ async def admin_reset(
             user=user,
             device_id=payload.device_id,
             backup=backup,
+            mfa_enrollment_required=mfa_enrollment_required,
         )
     except IntegrityError as exc:
         await db.rollback()
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="admin-reset conflicted with an existing device_id or session",
+            detail="Password reset conflicted with an existing device_id or session",
         ) from exc
+
     ws_hub = getattr(request.app.state, "ws_hub", None)
     if ws_hub is not None:
-        await ws_hub.disconnect_user(user.id, code=4401, reason="password_reset")
+        await ws_hub.disconnect_user(target_user_id, code=4401, reason="password_reset")
+        await ws_hub.broadcast_all(
+            "member_identity_changed",
+            {
+                "user_id": str(target_user_id),
+                "device_id": str(payload.device_id),
+                "fingerprint_sha384": fp_hex,
+            },
+        )
+        for ch_id, ch_private, ch_epoch in accessible_channels:
+            rot_members = rot_member_map[ch_id] if ch_private else None
+            await ws_hub.broadcast_channel(
+                ch_id,
+                rot_members,
+                "cek_rotation_required",
+                {
+                    "channel_id": str(ch_id),
+                    "current_epoch": ch_epoch,
+                    "next_epoch": ch_epoch + 1,
+                    "reason": "identity_reset",
+                    "excluded_user_id": None,
+                    "excluded_device_id": None,
+                },
+            )
     return session_bundle
+
+
+@router.post("/admin-reset", response_model=AuthSessionResponse)
+async def admin_reset(
+    payload: AdminResetRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> AuthSessionResponse:
+    return await _complete_token_reset(  # type: ignore[return-value]
+        payload=payload,
+        request=request,
+        db=db,
+        allowed_sources=("admin",),
+    )
+
+
+@router.post("/token-reset/complete", response_model=AuthSessionResponse)
+async def token_reset_complete(
+    payload: AdminResetRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> AuthSessionResponse:
+    return await _complete_token_reset(  # type: ignore[return-value]
+        payload=payload,
+        request=request,
+        db=db,
+        allowed_sources=("admin", "smtp"),
+    )
+
+
+# ---------------------------------------------------------------------------
+# TOTP MFA (RFC 6238) & Backup Codes
+# ---------------------------------------------------------------------------
+
+
+@router.post("/mfa/enroll", response_model=MfaEnrollResponse)
+async def mfa_enroll(
+    request: Request,
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> MfaEnrollResponse:
+    check_rate_limit(
+        request,
+        "auth_mfa_enroll",
+        limit=10,
+        window_seconds=300,
+        extra_key=str(auth.user.id),
+    )
+    settings: Settings = request.app.state.settings
+    server_cfg = await db.get(ServerSettings, 1)
+    issuer = server_cfg.community_name if server_cfg is not None else settings.community_name
+    secret_b32 = generate_totp_secret()
+    otpauth_uri = build_otpauth_uri(secret_b32, auth.user.username, issuer)
+    pending_token = create_pending_enrollment_token(
+        settings.secret_key_bytes,
+        auth.user.id,
+        secret_b32,
+    )
+    return MfaEnrollResponse(
+        secret_b32=secret_b32,
+        otpauth_uri=otpauth_uri,
+        pending_enrollment_token=pending_token,
+    )
+
+
+@router.post("/mfa/confirm", response_model=MfaConfirmResponse)
+async def mfa_confirm(
+    payload: MfaConfirmRequest,
+    request: Request,
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> MfaConfirmResponse:
+    settings: Settings = request.app.state.settings
+    _check_mfa_user_rate_limit(request, auth.user.id)
+
+    user = auth.user
+    if user.mfa_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="MFA is already enabled on this account",
+        )
+    try:
+        secret_b32 = parse_pending_enrollment_token(
+            settings.secret_key_bytes,
+            user.id,
+            payload.pending_enrollment_token,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
+    ok, step = verify_totp(secret_b32, payload.totp_code, window=1)
+    if not ok or step is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid MFA code",
+        )
+
+    user.totp_secret_enc = encrypt_totp_secret(settings.secret_key_bytes, user.id, secret_b32)
+    user.mfa_enabled = True
+    user.mfa_last_used_step = step
+    backup_codes = await _replace_backup_codes(db, settings.secret_key_bytes, user.id)
+    db.add(
+        ModerationLog(
+            id=uuid4(),
+            action="mfa_enabled",
+            actor_id=user.id,
+            target_user_id=user.id,
+        )
+    )
+    await db.commit()
+    return MfaConfirmResponse(mfa_enabled=True, backup_codes=backup_codes)
+
+
+@router.post("/mfa/disable", response_model=MfaDisableResponse)
+async def mfa_disable(
+    payload: MfaDisableRequest,
+    request: Request,
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> MfaDisableResponse:
+    settings: Settings = request.app.state.settings
+    user = auth.user
+    server_cfg = await db.get(ServerSettings, 1)
+    if (
+        server_cfg is not None
+        and server_cfg.require_mfa_for_staff
+        and auth.role in STAFF_ROLES
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="MFA cannot be disabled while required for staff accounts",
+        )
+    if not user.mfa_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="MFA is not enabled on this account",
+        )
+
+    auth_secret = decode_b64_bytes(
+        payload.auth_secret_b64, field_name="auth_secret_b64", exact_len=ARGON2_HASH_LEN
+    )
+    stored_hash = user.password_hash or _DUMMY_ARGON2_HASH
+    if not await verify_auth_secret_async(stored_hash, auth_secret):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid credentials",
+        )
+
+    if not payload.totp_code and not payload.backup_code:
+        return _mfa_required_response()  # type: ignore[return-value]
+    if payload.backup_code:
+        await _verify_backup_code_for_user(
+            db=db,
+            settings=settings,
+            request=request,
+            user=user,
+            backup_code=payload.backup_code,
+        )
+    else:
+        await _verify_totp_for_user(
+            db=db,
+            settings=settings,
+            request=request,
+            user=user,
+            totp_code=payload.totp_code or "",
+        )
+
+    user.mfa_enabled = False
+    user.totp_secret_enc = None
+    user.mfa_last_used_step = None
+    await db.execute(delete(UserMfaBackupCode).where(UserMfaBackupCode.user_id == user.id))
+    db.add(
+        ModerationLog(
+            id=uuid4(),
+            action="mfa_disabled",
+            actor_id=user.id,
+            target_user_id=user.id,
+        )
+    )
+    await db.commit()
+    return MfaDisableResponse(mfa_enabled=False)
+
+
+@router.post("/mfa/backup-codes/regenerate", response_model=MfaBackupCodesResponse)
+async def mfa_regenerate_backup_codes(
+    payload: MfaBackupCodesRegenerateRequest,
+    request: Request,
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> MfaBackupCodesResponse:
+    settings: Settings = request.app.state.settings
+    user = auth.user
+    if not user.mfa_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="MFA is not enabled on this account",
+        )
+    await _verify_totp_for_user(
+        db=db,
+        settings=settings,
+        request=request,
+        user=user,
+        totp_code=payload.totp_code,
+    )
+    fresh_codes = await _replace_backup_codes(db, settings.secret_key_bytes, user.id)
+    await db.commit()
+    return MfaBackupCodesResponse(backup_codes=fresh_codes)
+
+
+@router.get("/mfa/status", response_model=MfaStatusResponse)
+async def mfa_status(
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> MfaStatusResponse:
+    remaining = int(
+        (
+            await db.execute(
+                select(func.count(UserMfaBackupCode.id)).where(
+                    UserMfaBackupCode.user_id == auth.user.id,
+                    UserMfaBackupCode.used_at.is_(None),
+                )
+            )
+        ).scalar_one()
+    )
+    return MfaStatusResponse(
+        mfa_enabled=auth.user.mfa_enabled,
+        backup_codes_remaining=remaining,
+        mfa_enrollment_required=await _is_mfa_enrollment_required(db, auth.user),
+        email_configured=auth.user.email_lookup_hmac is not None,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Provisioned Account Claim & Encrypted Email / Optional SMTP Reset Fallback
+# ---------------------------------------------------------------------------
+
+
+@router.post("/claim-account", response_model=AuthSessionResponse)
+async def claim_account(
+    payload: ClaimAccountRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> AuthSessionResponse:
+    check_rate_limit(request, "auth_claim_account", limit=10, window_seconds=60)
+    settings: Settings = request.app.state.settings
+    now = datetime.now(UTC)
+
+    auth_salt = decode_b64_bytes(
+        payload.auth_salt, field_name="auth_salt", exact_len=ARGON2_SALT_LEN
+    )
+    auth_secret = decode_b64_bytes(
+        payload.auth_secret_b64, field_name="auth_secret_b64", exact_len=ARGON2_HASH_LEN
+    )
+    recovery_salt = decode_b64_bytes(
+        payload.recovery_salt, field_name="recovery_salt", exact_len=ARGON2_SALT_LEN
+    )
+    recovery_auth_secret = decode_b64_bytes(
+        payload.recovery_auth_secret_b64,
+        field_name="recovery_auth_secret_b64",
+        exact_len=ARGON2_HASH_LEN,
+    )
+    pw_vault = decode_b64_bytes(
+        payload.key_backup.password_wrapped_vault,
+        field_name="key_backup.password_wrapped_vault",
+        min_len=_MIN_VAULT_BLOB_BYTES,
+        max_len=_MAX_VAULT_BLOB_BYTES,
+    )
+    rec_vault = decode_b64_bytes(
+        payload.key_backup.recovery_wrapped_vault,
+        field_name="key_backup.recovery_wrapped_vault",
+        min_len=_MIN_VAULT_BLOB_BYTES,
+        max_len=_MAX_VAULT_BLOB_BYTES,
+    )
+    kdf_params = validate_kdf_params(payload.key_backup.kdf_params_json)
+
+    label_ct, ik_sig_pub, dk_kem_pub, device_self_sig, fp_hex = (
+        await _validate_and_verify_device_bundle(
+            device_id=payload.device_id,
+            device_label_ciphertext_b64=payload.device_label_ciphertext,
+            ik_sig_pub_b64=payload.ik_sig_pub,
+            dk_kem_pub_b64=payload.dk_kem_pub,
+            device_self_sig_b64=payload.device_self_sig,
+        )
+    )
+
+    token_hash = hash_opaque_token(payload.claim_token)
+    claim_row = (
+        await db.execute(
+            select(AccountClaimToken).where(AccountClaimToken.token_hash == token_hash)
+        )
+    ).scalar_one_or_none()
+    if (
+        claim_row is None
+        or claim_row.used_at is not None
+        or ensure_utc(claim_row.expires_at) <= now
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid, expired, or already-used account claim token",
+        )
+
+    user = await db.get(User, claim_row.user_id)
+    if user is None or user.is_banned or user.status != "pending_claim":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Account cannot be claimed",
+        )
+
+    existing_device = (
+        await db.execute(
+            select(UserIdentityKey.id).where(UserIdentityKey.device_id == payload.device_id)
+        )
+    ).scalar_one_or_none()
+    if existing_device is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="device_id is already registered",
+        )
+
+    consume_result = await db.execute(
+        update(AccountClaimToken)
+        .where(
+            AccountClaimToken.id == claim_row.id,
+            AccountClaimToken.used_at.is_(None),
+            AccountClaimToken.expires_at > now,
+        )
+        .values(used_at=now)
+        .execution_options(synchronize_session=False)
+    )
+    if consume_result.rowcount != 1:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Account claim token has already been consumed",
+        )
+
+    user.auth_salt = auth_salt
+    user.password_hash = await hash_auth_secret_async(auth_secret)
+    user.recovery_salt = recovery_salt
+    user.recovery_auth_hash = await hash_auth_secret_async(recovery_auth_secret)
+    user.status = "active"
+
+    device_key = UserIdentityKey(
+        id=uuid4(),
+        user_id=user.id,
+        device_id=payload.device_id,
+        device_label_ciphertext=label_ct,
+        ik_sig_pub=ik_sig_pub,
+        dk_kem_pub=dk_kem_pub,
+        device_self_sig=device_self_sig,
+        fingerprint_sha384=fp_hex,
+    )
+    key_backup = UserKeyBackup(
+        user_id=user.id,
+        kdf_params_json=kdf_params,
+        password_wrapped_vault=pw_vault,
+        recovery_wrapped_vault=rec_vault,
+        vault_version=1,
+    )
+    db.add(device_key)
+    db.add(key_backup)
+    db.add(
+        ModerationLog(
+            id=uuid4(),
+            action="account_claimed",
+            actor_id=user.id,
+            target_user_id=user.id,
+        )
+    )
+    mfa_enrollment_required = await _is_mfa_enrollment_required(db, user)
+    try:
+        await db.flush()
+        return await _issue_session_bundle(
+            db=db,
+            settings=settings,
+            user=user,
+            device_id=payload.device_id,
+            backup=key_backup,
+            mfa_enrollment_required=mfa_enrollment_required,
+        )
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Account claim conflicted with an existing device_id or session",
+        ) from exc
+
+
+async def _send_reset_email_safe(
+    *,
+    smtp_cfg: SmtpConfig,
+    to_email: str,
+    reset_token: str,
+    community_name: str,
+    home_domain: str,
+    require_tls: bool,
+    user_id: UUID,
+) -> None:
+    try:
+        await send_reset_email(
+            smtp_cfg,
+            to_email,
+            reset_token,
+            community_name,
+            home_domain=home_domain,
+            require_tls=require_tls,
+        )
+    except Exception as exc:
+        logger.warning(
+            "failed sending SMTP password reset email",
+            extra={"user_id": str(user_id), "error": type(exc).__name__},
+        )
+
+
+@router.put("/email", response_model=EmailUpdateResponse)
+async def set_recovery_email(
+    payload: EmailUpdateRequest,
+    request: Request,
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> EmailUpdateResponse:
+    settings: Settings = request.app.state.settings
+    normalized = _normalize_and_validate_email(payload.email)
+    auth_secret = decode_b64_bytes(
+        payload.auth_secret_b64, field_name="auth_secret_b64", exact_len=ARGON2_HASH_LEN
+    )
+    stored_hash = auth.user.password_hash or _DUMMY_ARGON2_HASH
+    if not await verify_auth_secret_async(stored_hash, auth_secret):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid credentials",
+        )
+    mfa_err = await _enforce_mfa_if_enabled(
+        db=db,
+        settings=settings,
+        request=request,
+        user=auth.user,
+        totp_code=payload.totp_code,
+        backup_code=payload.backup_code,
+    )
+    if mfa_err is not None:
+        return mfa_err  # type: ignore[return-value]
+
+    lookup_hmac = compute_email_lookup_hmac(settings.secret_key_bytes, normalized)
+    existing_owner = (
+        await db.execute(
+            select(User.id).where(
+                User.email_lookup_hmac == lookup_hmac,
+                User.id != auth.user.id,
+            )
+        )
+    ).scalar_one_or_none()
+    if existing_owner is not None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Could not update recovery email",
+        )
+
+    auth.user.email_ciphertext = encrypt_email(
+        settings.secret_key_bytes,
+        auth.user.id,
+        normalized,
+    )
+    auth.user.email_lookup_hmac = lookup_hmac
+    await db.commit()
+    return EmailUpdateResponse(email_configured=True)
+
+
+@router.delete("/email", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_recovery_email(
+    request: Request,
+    payload: EmailDeleteRequest = Body(...),  # noqa: B008
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> Response:
+    settings: Settings = request.app.state.settings
+    auth_secret = decode_b64_bytes(
+        payload.auth_secret_b64, field_name="auth_secret_b64", exact_len=ARGON2_HASH_LEN
+    )
+    stored_hash = auth.user.password_hash or _DUMMY_ARGON2_HASH
+    if not await verify_auth_secret_async(stored_hash, auth_secret):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid credentials",
+        )
+    mfa_err = await _enforce_mfa_if_enabled(
+        db=db,
+        settings=settings,
+        request=request,
+        user=auth.user,
+        totp_code=payload.totp_code,
+        backup_code=payload.backup_code,
+    )
+    if mfa_err is not None:
+        return mfa_err  # type: ignore[return-value]
+
+    auth.user.email_ciphertext = None
+    auth.user.email_lookup_hmac = None
+    await db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.post("/smtp-reset/request", response_model=SmtpResetResponse)
+async def smtp_reset_request(
+    payload: SmtpResetRequest,
+    request: Request,
+    background_tasks: BackgroundTasks,
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> SmtpResetResponse:
+    check_rate_limit(request, "auth_smtp_reset_ip", limit=10, window_seconds=60)
+    normalized = _normalize_and_validate_email(payload.email)
+    settings: Settings = request.app.state.settings
+    lookup_hmac = compute_email_lookup_hmac(settings.secret_key_bytes, normalized)
+    check_rate_limit(
+        request,
+        "auth_smtp_reset_email",
+        limit=3,
+        window_seconds=300,
+        extra_key=lookup_hmac.hex()[:24],
+    )
+
+    server_cfg = await db.get(ServerSettings, 1)
+    smtp_cfg = resolve_smtp_config(settings, server_cfg)
+    if smtp_cfg is None:
+        return SmtpResetResponse()
+
+    user = (
+        await db.execute(
+            select(User).where(
+                User.email_lookup_hmac == lookup_hmac,
+                User.status == "active",
+                User.is_banned.is_(False),
+            )
+        )
+    ).scalar_one_or_none()
+    if user is None:
+        return SmtpResetResponse()
+
+    now = datetime.now(UTC)
+    raw_token = generate_opaque_token(32)
+    db.add(
+        PasswordResetToken(
+            id=uuid4(),
+            user_id=user.id,
+            source="smtp",
+            token_hash=hash_opaque_token(raw_token),
+            expires_at=now + timedelta(minutes=_SMTP_RESET_TTL_MINUTES),
+        )
+    )
+    await db.commit()
+
+    community_name = (
+        server_cfg.community_name if server_cfg is not None else settings.community_name
+    )
+    background_tasks.add_task(
+        _send_reset_email_safe,
+        smtp_cfg=smtp_cfg,
+        to_email=normalized,
+        reset_token=raw_token,
+        community_name=community_name,
+        home_domain=settings.home_domain,
+        require_tls=not settings.dev_mode,
+        user_id=user.id,
+    )
+    return SmtpResetResponse()

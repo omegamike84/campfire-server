@@ -2,7 +2,7 @@
 
 Open-source (`Apache-2.0`), zero-knowledge, post-quantum self-hosted backend for **Campfire**.
 
-> **Current Milestone:** Phase 1 — Zero-Knowledge Spatial Hangout MVP  
+> **Current Milestone:** Phase 2 — Rich E2EE Chat, Local Encrypted Search, Polls, RBAC, TOTP MFA & Encrypted Files (Build Complete — Pending V0.5 Human Burn-In)  
 > **PQC Suite:** `mlkem768-mldsa65-aes256gcm-v1`  
 > **Multi-Arch:** `linux/amd64` + `linux/arm64` (single async Uvicorn worker for low-ops friend-hosting)
 
@@ -17,7 +17,8 @@ Client (Godot / Bot / Third-Party)
   │  TLS 1.3 (X25519MLKEM768 PQ-Hybrid)
   ▼
 Caddy 2.10+  (:443/tcp, :80/tcp)
-  ├── /api/*, /healthz ──► FastAPI / Uvicorn (api:8000) ──► PostgreSQL 16 (postgres:5432)
+  ├── /api/v1/channels/*/attachments ─► FastAPI (55MB streaming body cap → /data/uploads/*.enc)
+  ├── /api/*, /healthz ──► FastAPI / Uvicorn (api:8000, 2MB cap) ──► PostgreSQL 16 (postgres:5432)
   ├── /api/v1/webhooks/* ─► 403 Forbidden externally (internal Docker network only)
   └── /livekit/* ────────► LiveKit Server SFU (livekit:7880; media mux :7882/udp, :7881/tcp)
 ```
@@ -217,7 +218,17 @@ uv run python scripts/e2ee_load_bot.py \
 * **Open-source hygiene:** `campfire-server` contains **zero** proprietary client code and **zero** raw `.glb`/art assets (only compact JSON seat/anchor room manifests).
 * Report security issues privately via your deployment maintainer or repository security advisory channel before public disclosure. Never paste production `CAMPFIRE_SECRET_KEY`, LiveKit API secrets, JWTs, or database dumps into bug reports.
 
+## Phase 2 Capabilities & Optional Environment Variables
+
+* **Database Migration `0004_phase2_schema.py`:** Adds `channel_read_states`, `attachments`, `custom_emojis`, `message_reactions`, `polls`, `poll_options`, and `poll_votes` (zero plaintext content columns).
+* **Encrypted Storage (`CAMPFIRE_UPLOADS_DIR=/data/uploads`):** Stores opaque `.enc` attachment blobs, `.preview.enc` thumbnails, and `emojis/<uuid>.enc` custom server emojis outside web roots (`0600`, `nosniff`, `CSP: default-src 'none'`, `Content-Disposition: attachment`). Caddy allows `55MB` on attachment upload routes while keeping `2MB` on all other `/api/*` endpoints.
+* **TOTP MFA & Provisioning:** RFC 6238 TOTP enrollment/confirmation/disable, 10 single-use backup codes, `require_mfa_for_staff` enforcement, admin-provisioned `pending_claim` onboarding links (`POST /api/v1/admin/users/provision` + `POST /api/v1/auth/claim-account`), and full 3-tier RBAC (`/api/v1/admin/*`, channel CRUD, private-channel members, invites).
+* **Optional SMTP Password-Reset Fallback (`CAMPFIRE_SMTP_*`):** Configure via environment variables or the in-app Admin Panel (stored encrypted inside `encrypted_server_secrets`, write-only). TLS/STARTTLS is mandatory when `CAMPFIRE_DEV_MODE=false`.
+* **Rich E2EE Chat & Polls:** PQ-verified message edits, zero-knowledge soft-deletes (scrubbing ciphertext + unlinking attachments), cursor pagination, atomic `INSERT ... ON CONFLICT` unread counts, per-channel mute, device listing/revocation, opaque `HMAC-SHA384` reactions, and PQ-signed zero-knowledge polls.
+
+---
+
 ## Documentation
 
-* [`PROTOCOL.md`](./PROTOCOL.md) — Normative v0.2 wire contract: REST API, WebSocket events, `CampfireCrypto` v1 layouts, `MEK` derivation, and transient packet framing.
+* [`PROTOCOL.md`](./PROTOCOL.md) — Normative v0.3 wire contract: REST API, WebSocket events, `CampfireCrypto` v1 layouts, Phase 2 AAD/signature domains, `MEK` derivation, and transient packet framing.
 * [`docs/adr/ADR-005-pqc-cryptography.md`](./docs/adr/ADR-005-pqc-cryptography.md) — Post-quantum cryptographic architecture, OpenSSL 3.5+ evaluation, and LiveKit SFrame cipher-suite analysis.

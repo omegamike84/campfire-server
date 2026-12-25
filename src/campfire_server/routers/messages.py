@@ -1,37 +1,71 @@
 """Zero-plaintext encrypted message endpoints.
 
-``CreateMessageRequest`` strictly enforces ``extra="forbid"`` so plaintext fields
-like ``body``, ``content``, or ``text`` can never be accepted or persisted.
+``CreateMessageRequest`` and ``EditMessageRequest`` strictly enforce ``extra="forbid"``
+so plaintext fields like ``body``, ``content``, or ``text`` can never be accepted or persisted.
 """
 
 from __future__ import annotations
 
-from datetime import datetime
+import logging
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import Annotated
-from uuid import UUID
+from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from campfire_server.db.models import ChannelKeyEpoch, Message
+from campfire_server.config import Settings
+from campfire_server.db.models import (
+    Attachment,
+    Channel,
+    ChannelKeyEpoch,
+    ChannelMember,
+    ChannelReadState,
+    Message,
+    ModerationLog,
+    User,
+)
 from campfire_server.pqc import (
     AES256GCM_NONCE_LEN,
     AES256GCM_TAG_LEN,
     HYBRID_SIG_LEN,
+    MSG_EDIT_SIG_DOMAIN,
     MSG_SIG_DOMAIN,
     build_message_aad,
+    build_message_edit_aad,
     sig_verify_async,
 )
+from campfire_server.routers.attachments import (
+    MAX_ATTACHMENTS_PER_MESSAGE,
+    load_attachments_by_message_ids,
+)
 from campfire_server.routers.channels import ensure_channel_access, require_active_device
+from campfire_server.routers.reactions import load_reactions_by_message_ids
 from campfire_server.routers.rooms import get_channel_member_ids
-from campfire_server.routers.schemas import MessageType
-from campfire_server.security.deps import AuthContext, get_current_auth, get_db
+from campfire_server.routers.schemas import (
+    AttachmentSummary,
+    MessageType,
+    PollSummary,
+    ReactionSummary,
+)
+from campfire_server.security.deps import (
+    STAFF_ROLES,
+    AuthContext,
+    check_moderation_hierarchy,
+    ensure_staff_mfa_enrolled,
+    get_current_auth,
+    get_db,
+)
 from campfire_server.security.rate_limit import check_rate_limit
+from campfire_server.security.server_secrets import encrypt_mod_log_note
 from campfire_server.security.tokens import b64_encode, decode_b64_bytes
 from campfire_server.ws_hub import AppWsHub
+
+logger = logging.getLogger("campfire_server.routers.messages")
 
 router = APIRouter(prefix="/api/v1/channels/{channel_id}/messages", tags=["messages"])
 
@@ -48,6 +82,22 @@ class CreateMessageRequest(BaseModel):
     epoch: Annotated[int, Field(ge=1)]
     reply_to_id: UUID | None = None
     message_type: MessageType = "default"
+    nonce: str
+    ciphertext: str
+    sender_sig: str
+    attachment_ids: list[UUID] = Field(
+        default_factory=list,
+        max_length=MAX_ATTACHMENTS_PER_MESSAGE,
+    )
+
+
+class EditMessageRequest(BaseModel):
+    """Strict ciphertext-only message edit envelope (rejects unknown/plaintext fields)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    sender_device_id: UUID
+    epoch: Annotated[int, Field(ge=1)]
     nonce: str
     ciphertext: str
     sender_sig: str
@@ -69,9 +119,27 @@ class MessagePublic(BaseModel):
     edited_at: datetime | None = None
     deleted_at: datetime | None = None
     created_at: datetime
+    reactions: list[ReactionSummary] = Field(default_factory=list)
+    poll: PollSummary | None = None
+    attachments: list[AttachmentSummary] = Field(default_factory=list)
 
 
-def _message_to_public(row: Message) -> MessagePublic:
+class MessagePageResponse(BaseModel):
+    """Cursor-paginated envelope returned when ``?paginated=true``."""
+
+    messages: list[MessagePublic]
+    has_more: bool
+    next_before_id: UUID | None = None
+    next_before_created_at: datetime | None = None
+
+
+def _message_to_public(
+    row: Message,
+    *,
+    reactions: list[ReactionSummary] | None = None,
+    poll: PollSummary | None = None,
+    attachments: list[AttachmentSummary] | None = None,
+) -> MessagePublic:
     return MessagePublic(
         id=row.id,
         channel_id=row.channel_id,
@@ -86,7 +154,103 @@ def _message_to_public(row: Message) -> MessagePublic:
         edited_at=row.edited_at,
         deleted_at=row.deleted_at,
         created_at=row.created_at,
+        reactions=reactions if reactions is not None else [],
+        poll=poll,
+        attachments=attachments if attachments is not None else [],
     )
+
+
+def _safe_unlink_upload(uploads_dir: Path, stored_path: str | None) -> None:
+    """Safely remove an encrypted upload file strictly within ``uploads_dir``."""
+    if not stored_path:
+        return
+    base_dir = uploads_dir.resolve()
+    raw_path = Path(stored_path)
+    candidate = raw_path.resolve() if raw_path.is_absolute() else (base_dir / raw_path).resolve()
+    if candidate == base_dir or not candidate.is_relative_to(base_dir):
+        logger.warning(
+            "refusing to unlink attachment path outside uploads_dir",
+            extra={"stored_path": stored_path},
+        )
+        return
+    try:
+        if candidate.is_file():
+            candidate.unlink(missing_ok=True)
+    except OSError as exc:
+        logger.warning(
+            "failed to unlink deleted message attachment blob",
+            extra={"error": type(exc).__name__},
+        )
+
+
+async def _increment_unread_counts(
+    db: AsyncSession,
+    channel: Channel,
+    author_id: UUID,
+    *,
+    excluded_user_ids: set[str],
+    now: datetime,
+) -> None:
+    """Atomically increment ``unread_count`` for other authorized channel members."""
+    if channel.is_private:
+        rows = (
+            await db.execute(
+                select(ChannelMember.user_id)
+                .join(User, User.id == ChannelMember.user_id)
+                .where(
+                    ChannelMember.channel_id == channel.id,
+                    ChannelMember.user_id != author_id,
+                    User.is_banned.is_(False),
+                    User.status == "active",
+                )
+            )
+        ).scalars().all()
+    else:
+        rows = (
+            await db.execute(
+                select(User.id).where(
+                    User.id != author_id,
+                    User.is_banned.is_(False),
+                    User.status == "active",
+                )
+            )
+        ).scalars().all()
+
+    target_ids = [uid for uid in rows if str(uid).lower() not in excluded_user_ids]
+    if not target_ids:
+        return
+
+    values = [
+        {
+            "user_id": uid,
+            "channel_id": channel.id,
+            "last_read_message_id": None,
+            "unread_count": 1,
+            "muted": False,
+            "updated_at": now,
+        }
+        for uid in target_ids
+    ]
+    if hasattr(db, "get_bind"):
+        bind = db.get_bind()
+    else:
+        raw_session = getattr(db, "_s", None)
+        bind = raw_session.get_bind() if raw_session is not None else None
+    dialect_name = bind.dialect.name if bind is not None else "postgresql"
+    if dialect_name == "sqlite":
+        from sqlalchemy.dialects.sqlite import insert as dialect_insert
+    else:
+        from sqlalchemy.dialects.postgresql import insert as dialect_insert
+
+    stmt = dialect_insert(ChannelReadState).values(values)
+    stmt = stmt.on_conflict_do_update(
+        index_elements=[ChannelReadState.user_id, ChannelReadState.channel_id],
+        set_={
+            "unread_count": ChannelReadState.unread_count + 1,
+            "updated_at": now,
+        },
+    )
+    await db.execute(stmt)
 
 
 @router.post("", response_model=MessagePublic, status_code=status.HTTP_201_CREATED)
@@ -104,11 +268,13 @@ async def post_message(
         window_seconds=60,
         extra_key=str(auth.user.id),
     )
-    if payload.message_type == "system" and auth.role not in ("owner", "admin", "moderator"):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Only staff may send system messages",
-        )
+    if payload.message_type == "system":
+        if auth.role not in STAFF_ROLES:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Only staff may send system messages",
+            )
+        await ensure_staff_mfa_enrolled(db, auth)
     channel = await ensure_channel_access(db, channel_id, auth.user.id)
     room_state = getattr(request.app.state, "room_state", None)
     if room_state is not None and room_state.is_kicked_excluded(channel.id, auth.user.id):
@@ -185,7 +351,54 @@ async def post_message(
             detail="Message ID already exists",
         )
 
+    attached_summaries: list[AttachmentSummary] = []
+    if payload.attachment_ids:
+        if len(set(payload.attachment_ids)) != len(payload.attachment_ids):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Duplicate attachment_ids are not allowed",
+            )
+        att_rows = (
+            await db.execute(select(Attachment).where(Attachment.id.in_(payload.attachment_ids)))
+        ).scalars().all()
+        if len(att_rows) != len(payload.attachment_ids):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="One or more attachments were not found",
+            )
+        att_by_id = {att.id: att for att in att_rows}
+        for att_id in payload.attachment_ids:
+            att = att_by_id[att_id]
+            if att.uploader_id != auth.user.id:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Cannot attach an attachment uploaded by another user",
+                )
+            if att.channel_id != channel.id:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Cannot attach an attachment from another channel",
+                )
+            if att.message_id is not None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Attachment is already linked to a message",
+                )
+            attached_summaries.append(
+                AttachmentSummary(
+                    attachment_id=att.id,
+                    ciphertext_byte_size=att.ciphertext_byte_size,
+                    has_preview=bool(att.preview_uuid_path),
+                )
+            )
+
+    now = datetime.now(UTC)
     member_ids = await get_channel_member_ids(db, channel)
+    excluded_ids = (
+        room_state.excluded_user_ids(channel.id)
+        if room_state is not None and not channel.is_private
+        else set()
+    )
     msg = Message(
         id=payload.id,
         channel_id=channel.id,
@@ -199,6 +412,38 @@ async def post_message(
         sender_sig=sender_sig,
     )
     db.add(msg)
+    if payload.attachment_ids:
+        try:
+            await db.flush()
+        except IntegrityError as exc:
+            await db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Message ID already exists",
+            ) from exc
+        link_result = await db.execute(
+            update(Attachment)
+            .where(
+                Attachment.id.in_(payload.attachment_ids),
+                Attachment.uploader_id == auth.user.id,
+                Attachment.channel_id == channel.id,
+                Attachment.message_id.is_(None),
+            )
+            .values(message_id=msg.id)
+        )
+        if link_result.rowcount != len(payload.attachment_ids):
+            await db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="One or more attachments are already linked to a message",
+            )
+    await _increment_unread_counts(
+        db,
+        channel,
+        auth.user.id,
+        excluded_user_ids=excluded_ids,
+        now=now,
+    )
     try:
         await db.commit()
     except IntegrityError as exc:
@@ -208,7 +453,7 @@ async def post_message(
             detail="Message ID already exists",
         ) from exc
     await db.refresh(msg)
-    public_msg = _message_to_public(msg)
+    public_msg = _message_to_public(msg, attachments=attached_summaries)
     # Release DB connection back to pool before WS fan-out.
     await db.close()
 
@@ -232,20 +477,250 @@ async def post_message(
                 "ciphertext": public_msg.ciphertext,
                 "sender_sig": public_msg.sender_sig,
                 "created_at": public_msg.created_at.isoformat(),
+                "attachments": [
+                    {
+                        "attachment_id": str(att.attachment_id),
+                        "ciphertext_byte_size": att.ciphertext_byte_size,
+                        "has_preview": att.has_preview,
+                    }
+                    for att in public_msg.attachments
+                ],
             },
         )
     return public_msg
 
 
-@router.get("", response_model=list[MessagePublic])
-async def list_messages(
+@router.patch("/{message_id}", response_model=MessagePublic)
+async def edit_message(
     channel_id: UUID,
-    before: UUID | None = None,
-    before_id: UUID | None = None,
-    limit: int = Query(default=50, ge=1, le=100),
+    message_id: UUID,
+    payload: EditMessageRequest,
+    request: Request,
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
-) -> list[MessagePublic]:
+) -> MessagePublic:
+    check_rate_limit(
+        request,
+        "channel_message_edit",
+        limit=60,
+        window_seconds=60,
+        extra_key=str(auth.user.id),
+    )
+    channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    room_state = getattr(request.app.state, "room_state", None)
+    if room_state is not None and room_state.is_kicked_excluded(channel.id, auth.user.id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You were recently kicked from this channel and cannot edit messages yet",
+        )
+
+    msg = await db.get(Message, message_id)
+    if msg is None or msg.channel_id != channel.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Message not found in this channel",
+        )
+    if msg.deleted_at is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cannot edit a deleted message",
+        )
+    if msg.message_type == "poll":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Poll messages cannot be edited directly",
+        )
+    if msg.author_id != auth.user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only the message author may edit this message",
+        )
+    if payload.epoch != msg.epoch:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"Edit epoch {payload.epoch} must match original message epoch {msg.epoch}"
+            ),
+        )
+
+    sender_key = await require_active_device(db, auth.user.id, payload.sender_device_id)
+    nonce = decode_b64_bytes(
+        payload.nonce, field_name="nonce", exact_len=AES256GCM_NONCE_LEN
+    )
+    ciphertext = decode_b64_bytes(
+        payload.ciphertext,
+        field_name="ciphertext",
+        min_len=AES256GCM_TAG_LEN,
+        max_len=_MAX_CIPHERTEXT_BYTES,
+    )
+    sender_sig = decode_b64_bytes(
+        payload.sender_sig, field_name="sender_sig", exact_len=HYBRID_SIG_LEN
+    )
+
+    aad = build_message_edit_aad(
+        str(channel.id),
+        str(msg.id),
+        str(auth.user.id),
+        payload.epoch,
+    )
+    sig_payload = aad + b"|" + nonce + ciphertext
+    if not await sig_verify_async(
+        sender_key.ik_sig_pub,
+        sig_payload,
+        sender_sig,
+        domain_prefix=MSG_EDIT_SIG_DOMAIN,
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid hybrid sender_sig signature over message edit envelope",
+        )
+
+    member_ids = await get_channel_member_ids(db, channel)
+    msg.sender_device_id = payload.sender_device_id
+    msg.nonce = nonce
+    msg.ciphertext = ciphertext
+    msg.sender_sig = sender_sig
+    msg.edited_at = datetime.now(UTC)
+
+    await db.commit()
+    await db.refresh(msg)
+    attachments_map = await load_attachments_by_message_ids(db, [msg.id])
+    public_msg = _message_to_public(msg, attachments=attachments_map.get(msg.id, []))
+    await db.close()
+
+    ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
+    if ws_hub is not None:
+        await ws_hub.broadcast_channel(
+            public_msg.channel_id,
+            member_ids,
+            "message_updated",
+            {
+                "id": str(public_msg.id),
+                "channel_id": str(public_msg.channel_id),
+                "author_id": str(public_msg.author_id),
+                "sender_device_id": str(public_msg.sender_device_id),
+                "epoch": public_msg.epoch,
+                "nonce": public_msg.nonce,
+                "ciphertext": public_msg.ciphertext,
+                "sender_sig": public_msg.sender_sig,
+                "edited_at": public_msg.edited_at.isoformat() if public_msg.edited_at else None,
+            },
+        )
+    return public_msg
+
+
+@router.delete("/{message_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_message(
+    channel_id: UUID,
+    message_id: UUID,
+    request: Request,
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> Response:
+    channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    room_state = getattr(request.app.state, "room_state", None)
+    if room_state is not None and room_state.is_kicked_excluded(channel.id, auth.user.id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You were recently kicked from this channel and cannot delete messages yet",
+        )
+
+    msg = await db.get(Message, message_id)
+    if msg is None or msg.channel_id != channel.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Message not found in this channel",
+        )
+
+    is_author = msg.author_id == auth.user.id
+    if not is_author:
+        if auth.role not in STAFF_ROLES:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Only the message author or staff may delete this message",
+            )
+        await ensure_staff_mfa_enrolled(db, auth)
+        author = await db.get(User, msg.author_id)
+        if author is not None:
+            check_moderation_hierarchy(auth.role, author.role, "delete messages of")
+
+    if msg.deleted_at is not None:
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+    cfg: Settings = request.app.state.settings
+    now = datetime.now(UTC)
+    member_ids = await get_channel_member_ids(db, channel)
+
+    # Zero-knowledge scrub of message payload and signature.
+    msg.ciphertext = b""
+    msg.nonce = b""
+    msg.sender_sig = b""
+    msg.deleted_at = now
+
+    attachments = (
+        await db.execute(select(Attachment).where(Attachment.message_id == msg.id))
+    ).scalars().all()
+    files_to_unlink: list[str] = []
+    for att in attachments:
+        files_to_unlink.append(att.storage_uuid_path)
+        if att.preview_uuid_path:
+            files_to_unlink.append(att.preview_uuid_path)
+        await db.delete(att)
+
+    if not is_author:
+        db.add(
+            ModerationLog(
+                id=uuid4(),
+                action="message_delete",
+                actor_id=auth.user.id,
+                target_user_id=msg.author_id,
+                channel_id=channel.id,
+                notes_encrypted=encrypt_mod_log_note(
+                    cfg.secret_key_bytes,
+                    {
+                        "message_id": str(msg.id),
+                        "channel_id": str(channel.id),
+                        "deleted_by": str(auth.user.id),
+                    },
+                ),
+            )
+        )
+
+    await db.commit()
+    await db.close()
+
+    for stored_path in files_to_unlink:
+        _safe_unlink_upload(cfg.uploads_dir, stored_path)
+
+    ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
+    if ws_hub is not None:
+        await ws_hub.broadcast_channel(
+            channel.id,
+            member_ids,
+            "message_deleted",
+            {
+                "id": str(message_id),
+                "message_id": str(message_id),
+                "channel_id": str(channel.id),
+                "deleted_at": now.isoformat(),
+                "deleted_by": str(auth.user.id),
+            },
+        )
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.get("", response_model=list[MessagePublic] | MessagePageResponse)
+async def list_messages(
+    channel_id: UUID,
+    response: Response,
+    before: UUID | None = None,
+    before_id: UUID | None = None,
+    before_created_at: datetime | None = None,
+    limit: int = Query(default=50, ge=1, le=100),
+    paginated: bool = Query(default=False),
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> list[MessagePublic] | MessagePageResponse:
     channel = await ensure_channel_access(db, channel_id, auth.user.id)
     cursor_id = before or before_id
 
@@ -253,7 +728,14 @@ async def list_messages(
         Message.channel_id == channel.id,
         Message.deleted_at.is_(None),
     )
-    if cursor_id is not None:
+    if before_created_at is not None and cursor_id is not None:
+        stmt = stmt.where(
+            (Message.created_at < before_created_at)
+            | ((Message.created_at == before_created_at) & (Message.id < cursor_id))
+        )
+    elif before_created_at is not None:
+        stmt = stmt.where(Message.created_at < before_created_at)
+    elif cursor_id is not None:
         anchor = await db.get(Message, cursor_id)
         if anchor is None or anchor.channel_id != channel.id:
             raise HTTPException(
@@ -265,6 +747,44 @@ async def list_messages(
             | ((Message.created_at == anchor.created_at) & (Message.id < anchor.id))
         )
 
-    stmt = stmt.order_by(Message.created_at.desc(), Message.id.desc()).limit(limit)
+    stmt = stmt.order_by(Message.created_at.desc(), Message.id.desc()).limit(limit + 1)
     rows = (await db.execute(stmt)).scalars().all()
-    return [_message_to_public(row) for row in rows]
+    has_more = len(rows) > limit
+    page_rows = rows[:limit]
+    page_message_ids = [row.id for row in page_rows]
+    poll_message_ids = [row.id for row in page_rows if row.message_type == "poll"]
+    reactions_map = await load_reactions_by_message_ids(db, page_message_ids, auth.user.id)
+    attachments_map = await load_attachments_by_message_ids(db, page_message_ids)
+    if poll_message_ids:
+        from campfire_server.routers.polls import load_polls_by_message_ids
+
+        polls_map = await load_polls_by_message_ids(db, poll_message_ids, auth.user.id)
+    else:
+        polls_map = {}
+    public_rows = [
+        _message_to_public(
+            row,
+            reactions=reactions_map.get(row.id, []),
+            poll=polls_map.get(row.id),
+            attachments=attachments_map.get(row.id, []),
+        )
+        for row in page_rows
+    ]
+
+    next_before_id = page_rows[-1].id if (has_more and page_rows) else None
+    next_before_created_at = page_rows[-1].created_at if (has_more and page_rows) else None
+
+    response.headers["X-Has-More"] = "true" if has_more else "false"
+    if next_before_id is not None:
+        response.headers["X-Next-Before-Id"] = str(next_before_id)
+    if next_before_created_at is not None:
+        response.headers["X-Next-Before-Created-At"] = next_before_created_at.isoformat()
+
+    if paginated:
+        return MessagePageResponse(
+            messages=public_rows,
+            has_more=has_more,
+            next_before_id=next_before_id,
+            next_before_created_at=next_before_created_at,
+        )
+    return public_rows

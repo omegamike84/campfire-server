@@ -1,11 +1,16 @@
 """Security helpers: JWT tokens, opaque tokens, rate limiting, and FastAPI dependencies."""
 
 from campfire_server.security.deps import (
+    ROLE_RANK,
+    STAFF_ROLES,
     AuthContext,
+    check_moderation_hierarchy,
+    check_role_assignment_allowed,
     get_current_auth,
     get_current_user,
     get_db,
     require_role,
+    role_rank,
 )
 from campfire_server.security.rate_limit import (
     SlidingWindowRateLimiter,
@@ -38,11 +43,15 @@ __all__ = [
     "DUMMY_AUTH_SALT_PURPOSE",
     "JWT_ACCESS_PURPOSE",
     "JWT_ALGORITHM",
+    "ROLE_RANK",
+    "STAFF_ROLES",
     "AuthContext",
     "SlidingWindowRateLimiter",
     "b64_encode",
     "build_device_self_sig_message",
+    "check_moderation_hierarchy",
     "check_rate_limit",
+    "check_role_assignment_allowed",
     "compute_dummy_auth_salt",
     "create_access_token",
     "decode_b64_bytes",
@@ -56,6 +65,7 @@ __all__ = [
     "hash_opaque_token",
     "require_role",
     "reset_rate_limits",
+    "role_rank",
     "validate_kdf_params",
     "verify_access_token",
 ]

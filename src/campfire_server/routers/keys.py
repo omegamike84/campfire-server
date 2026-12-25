@@ -11,6 +11,7 @@ from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from campfire_server.config import Settings
 from campfire_server.db.models import (
     Channel,
     ChannelMember,
@@ -27,8 +28,15 @@ from campfire_server.pqc import (
     sig_verify_async,
 )
 from campfire_server.routers.schemas import ChannelDeviceKeyPublic, DeviceKeyPublic
-from campfire_server.security.deps import AuthContext, get_current_auth, get_db
+from campfire_server.security.deps import (
+    AuthContext,
+    check_moderation_hierarchy,
+    ensure_staff_mfa_enrolled,
+    get_current_auth,
+    get_db,
+)
 from campfire_server.security.rate_limit import check_rate_limit
+from campfire_server.security.server_secrets import encrypt_mod_log_note
 from campfire_server.security.tokens import (
     DEVICE_SELF_SIG_DOMAIN,
     b64_encode,
@@ -50,6 +58,27 @@ class RegisterDeviceRequest(BaseModel):
     ik_sig_pub: str
     dk_kem_pub: str
     device_self_sig: str
+
+
+class MyDevicePublic(BaseModel):
+    """Caller's device summary for ``GET /api/v1/keys/devices/me``."""
+
+    device_id: UUID
+    device_label_ciphertext: str
+    fingerprint_sha384: str
+    created_at: datetime
+    revoked_at: datetime | None = None
+    is_current: bool
+
+
+class DeviceRevokeResponse(BaseModel):
+    """Result payload for ``POST /api/v1/keys/devices/{device_id}/revoke``."""
+
+    device_id: UUID
+    user_id: UUID
+    revoked_at: datetime
+    sessions_revoked: int
+    channels_notified: int
 
 
 def _key_to_public(row: UserIdentityKey) -> DeviceKeyPublic:
@@ -156,6 +185,31 @@ async def register_device(
     return _key_to_public(row)
 
 
+@router.get("/keys/devices/me", response_model=list[MyDevicePublic])
+async def list_my_devices_me(
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> list[MyDevicePublic]:
+    """List all devices (active and revoked) belonging to the authenticated user."""
+    stmt = (
+        select(UserIdentityKey)
+        .where(UserIdentityKey.user_id == auth.user.id)
+        .order_by(UserIdentityKey.created_at.asc())
+    )
+    rows = (await db.execute(stmt)).scalars().all()
+    return [
+        MyDevicePublic(
+            device_id=row.device_id,
+            device_label_ciphertext=b64_encode(row.device_label_ciphertext),
+            fingerprint_sha384=row.fingerprint_sha384,
+            created_at=row.created_at,
+            revoked_at=row.revoked_at,
+            is_current=row.device_id == auth.device_id,
+        )
+        for row in rows
+    ]
+
+
 @router.get("/keys/devices", response_model=list[DeviceKeyPublic])
 async def list_my_devices(
     include_revoked: bool = False,
@@ -168,6 +222,157 @@ async def list_my_devices(
     stmt = stmt.order_by(UserIdentityKey.created_at.asc())
     rows = (await db.execute(stmt)).scalars().all()
     return [_key_to_public(row) for row in rows]
+
+
+async def _revoke_device_row(
+    db: AsyncSession,
+    request: Request,
+    auth: AuthContext,
+    row: UserIdentityKey,
+    *,
+    admin_action: bool,
+) -> tuple[datetime, int, int]:
+    """Revoke ``row``, invalidate its sessions, close WS sockets, and notify channels."""
+    now = datetime.now(UTC)
+    if row.revoked_at is not None:
+        return row.revoked_at, 0, 0
+
+    target_user_id = row.user_id
+    device_id = row.device_id
+    row.revoked_at = now
+    sess_res = await db.execute(
+        update(Session)
+        .where(
+            Session.user_id == target_user_id,
+            Session.device_id == device_id,
+            Session.revoked_at.is_(None),
+        )
+        .values(revoked_at=now)
+    )
+    sessions_revoked = int(sess_res.rowcount or 0)
+
+    cfg: Settings = request.app.state.settings
+    notes_enc = (
+        encrypt_mod_log_note(
+            cfg.secret_key_bytes,
+            {
+                "device_id": str(device_id),
+                "target_user_id": str(target_user_id),
+                "revoked_by": str(auth.user.id),
+            },
+        )
+        if admin_action
+        else None
+    )
+    db.add(
+        ModerationLog(
+            id=uuid4(),
+            action="device_revoked",
+            actor_id=auth.user.id,
+            target_user_id=target_user_id,
+            notes_encrypted=notes_enc,
+        )
+    )
+    await db.commit()
+
+    ws_hub = getattr(request.app.state, "ws_hub", None)
+    channels_notified = 0
+    if ws_hub is not None:
+        member_channel_ids = select(ChannelMember.channel_id).where(
+            ChannelMember.user_id == target_user_id
+        )
+        channels = (
+            await db.execute(
+                select(Channel).where(
+                    (Channel.is_private.is_(False)) | (Channel.id.in_(member_channel_ids))
+                )
+            )
+        ).scalars().all()
+        private_ids = [ch.id for ch in channels if ch.is_private]
+        private_member_map: dict[UUID, set[str]] = {cid: set() for cid in private_ids}
+        if private_ids:
+            m_rows = (
+                await db.execute(
+                    select(ChannelMember.channel_id, ChannelMember.user_id).where(
+                        ChannelMember.channel_id.in_(private_ids)
+                    )
+                )
+            ).all()
+            for cid, uid in m_rows:
+                private_member_map[cid].add(str(uid).lower())
+        # Release DB connection back to pool before WS disconnects/broadcasts.
+        await db.close()
+
+        await ws_hub.disconnect_device(
+            target_user_id,
+            device_id,
+            code=4401,
+            reason="device_revoked",
+        )
+        for ch in channels:
+            member_ids: set[str] | None = (
+                private_member_map[ch.id] if ch.is_private else None
+            )
+            await ws_hub.broadcast_channel(
+                ch.id,
+                member_ids,
+                "cek_rotation_required",
+                {
+                    "channel_id": str(ch.id),
+                    "current_epoch": ch.current_key_epoch,
+                    "next_epoch": ch.current_key_epoch + 1,
+                    "reason": "device_revoked",
+                    "excluded_user_id": str(target_user_id),
+                    "excluded_device_id": str(device_id),
+                },
+            )
+            channels_notified += 1
+
+    return now, sessions_revoked, channels_notified
+
+
+@router.post("/keys/devices/{device_id}/revoke", response_model=DeviceRevokeResponse)
+async def revoke_device(
+    device_id: UUID,
+    request: Request,
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> DeviceRevokeResponse:
+    """Revoke a device owned by the caller, or (as admin/owner) another user's device."""
+    row = (
+        await db.execute(
+            select(UserIdentityKey).where(UserIdentityKey.device_id == device_id)
+        )
+    ).scalar_one_or_none()
+    if row is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Device not found",
+        )
+
+    is_admin_action = row.user_id != auth.user.id
+    if is_admin_action:
+        if auth.role not in ("admin", "owner"):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Only the device owner, an admin, or the server owner may revoke a device",
+            )
+        await ensure_staff_mfa_enrolled(db, auth)
+        target_user = await db.get(User, row.user_id)
+        if target_user is not None:
+            check_moderation_hierarchy(auth.role, target_user.role, "revoke devices of")
+
+    target_user_id = row.user_id
+    revoked_at, sessions_revoked, channels_notified = await _revoke_device_row(
+        db, request, auth, row, admin_action=is_admin_action
+    )
+    return DeviceRevokeResponse(
+        device_id=device_id,
+        user_id=target_user_id,
+        revoked_at=revoked_at,
+        sessions_revoked=sessions_revoked,
+        channels_notified=channels_notified,
+    )
 
 
 @router.delete("/keys/devices/{device_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -190,78 +395,7 @@ async def revoke_my_device(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Device not found",
         )
-    now = datetime.now(UTC)
-    if row.revoked_at is None:
-        row.revoked_at = now
-        await db.execute(
-            update(Session)
-            .where(
-                Session.user_id == auth.user.id,
-                Session.device_id == device_id,
-                Session.revoked_at.is_(None),
-            )
-            .values(revoked_at=now)
-        )
-        db.add(
-            ModerationLog(
-                id=uuid4(),
-                action="device_revoked",
-                actor_id=auth.user.id,
-                target_user_id=auth.user.id,
-            )
-        )
-        await db.commit()
-
-        ws_hub = getattr(request.app.state, "ws_hub", None)
-        if ws_hub is not None:
-            member_channel_ids = select(ChannelMember.channel_id).where(
-                ChannelMember.user_id == auth.user.id
-            )
-            channels = (
-                await db.execute(
-                    select(Channel).where(
-                        (Channel.is_private.is_(False)) | (Channel.id.in_(member_channel_ids))
-                    )
-                )
-            ).scalars().all()
-            private_ids = [ch.id for ch in channels if ch.is_private]
-            private_member_map: dict[UUID, set[str]] = {cid: set() for cid in private_ids}
-            if private_ids:
-                m_rows = (
-                    await db.execute(
-                        select(ChannelMember.channel_id, ChannelMember.user_id).where(
-                            ChannelMember.channel_id.in_(private_ids)
-                        )
-                    )
-                ).all()
-                for cid, uid in m_rows:
-                    private_member_map[cid].add(str(uid).lower())
-            # Release DB connection back to pool before WS disconnects/broadcasts.
-            await db.close()
-
-            await ws_hub.disconnect_device(
-                auth.user.id,
-                device_id,
-                code=4401,
-                reason="device_revoked",
-            )
-            for ch in channels:
-                member_ids: set[str] | None = (
-                    private_member_map[ch.id] if ch.is_private else None
-                )
-                await ws_hub.broadcast_channel(
-                    ch.id,
-                    member_ids,
-                    "cek_rotation_required",
-                    {
-                        "channel_id": str(ch.id),
-                        "current_epoch": ch.current_key_epoch,
-                        "next_epoch": ch.current_key_epoch + 1,
-                        "reason": "device_revoked",
-                        "excluded_user_id": str(auth.user.id),
-                        "excluded_device_id": str(device_id),
-                    },
-                )
+    await _revoke_device_row(db, request, auth, row, admin_action=False)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 

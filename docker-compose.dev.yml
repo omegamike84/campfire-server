@@ -53,6 +53,7 @@ services:
       CAMPFIRE_SECRET_KEY: ${CAMPFIRE_SECRET_KEY:-00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff}
       CAMPFIRE_DEV_MODE: ${CAMPFIRE_DEV_MODE:-true}
       CAMPFIRE_SERVER_KEY_PATH: /data/server_identity.key.enc
+      CAMPFIRE_UPLOADS_DIR: /data/uploads
       CAMPFIRE_DATABASE_URL: ${CAMPFIRE_DATABASE_URL:-postgresql+psycopg://campfire:campfire@postgres:5432/campfire}
       CAMPFIRE_LIVEKIT_INTERNAL_URL: http://livekit:7880
       CAMPFIRE_LIVEKIT_PUBLIC_URL: ${CAMPFIRE_LIVEKIT_PUBLIC_URL:-wss://localhost/livekit}

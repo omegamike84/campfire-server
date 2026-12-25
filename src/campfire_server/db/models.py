@@ -514,3 +514,172 @@ class ModerationLog(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
     )
+
+
+class ChannelReadState(Base):
+    """Per-user, per-channel read marker, unread counter, and mute preference."""
+
+    __tablename__ = "channel_read_states"
+    __table_args__ = (CheckConstraint("unread_count >= 0", name="unread_count_non_negative"),)
+
+    user_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    channel_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("channels.id", ondelete="CASCADE"), primary_key=True
+    )
+    last_read_message_id: Mapped[UUID | None] = mapped_column(_UUID, nullable=True)
+    unread_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    muted: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=_utcnow,
+        onupdate=_utcnow,
+        server_default=func.now(),
+    )
+
+
+class Attachment(Base):
+    """Opaque encrypted attachment blob metadata (NO filename or MIME type columns)."""
+
+    __tablename__ = "attachments"
+    __table_args__ = (
+        CheckConstraint("ciphertext_byte_size >= 0", name="ciphertext_byte_size_non_negative"),
+    )
+
+    id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
+    message_id: Mapped[UUID | None] = mapped_column(
+        _UUID, ForeignKey("messages.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    channel_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("channels.id", ondelete="CASCADE"), nullable=False
+    )
+    uploader_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    storage_uuid_path: Mapped[str] = mapped_column(String(255), nullable=False)
+    preview_uuid_path: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    ciphertext_byte_size: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+
+
+class CustomEmoji(Base):
+    """Server custom emoji backed by an encrypted blob and wrapped FEK."""
+
+    __tablename__ = "custom_emojis"
+    __table_args__ = (
+        CheckConstraint("epoch >= 1", name="epoch_positive"),
+        CheckConstraint("shortcode = lower(shortcode)", name="shortcode_lowercase"),
+    )
+
+    id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
+    shortcode: Mapped[str] = mapped_column(String(32), nullable=False, unique=True)
+    epoch: Mapped[int] = mapped_column(Integer, nullable=False)
+    storage_uuid_path: Mapped[str] = mapped_column(String(255), nullable=False)
+    wrapped_fek: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    nonce: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    sender_device_id: Mapped[UUID] = mapped_column(_UUID, nullable=False)
+    sender_sig: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    created_by: Mapped[UUID | None] = mapped_column(
+        _UUID, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+
+
+class MessageReaction(Base):
+    """Encrypted message reaction keyed by opaque HMAC-SHA384 ``reaction_slot_id``."""
+
+    __tablename__ = "message_reactions"
+    __table_args__ = (
+        CheckConstraint("epoch >= 1", name="epoch_positive"),
+        Index("ix_message_reactions_message_id", "message_id"),
+    )
+
+    message_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("messages.id", ondelete="CASCADE"), primary_key=True
+    )
+    user_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    reaction_slot_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    ciphertext_emoji: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    nonce: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    epoch: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+
+
+class Poll(Base):
+    """Zero-plaintext encrypted poll header (NO plaintext question column)."""
+
+    __tablename__ = "polls"
+    __table_args__ = (CheckConstraint("epoch >= 1", name="epoch_positive"),)
+
+    id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
+    message_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("messages.id", ondelete="CASCADE"), nullable=False, unique=True
+    )
+    channel_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("channels.id", ondelete="CASCADE"), nullable=False
+    )
+    epoch: Mapped[int] = mapped_column(Integer, nullable=False)
+    question_ciphertext: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    question_nonce: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    sender_device_id: Mapped[UUID] = mapped_column(_UUID, nullable=False)
+    sender_sig: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    allows_multi_select: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    closes_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    closed_by: Mapped[UUID | None] = mapped_column(
+        _UUID, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+
+
+class PollOption(Base):
+    """Zero-plaintext encrypted poll option label (NO plaintext label column)."""
+
+    __tablename__ = "poll_options"
+    __table_args__ = (CheckConstraint("position >= 0", name="position_non_negative"),)
+
+    id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
+    poll_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("polls.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    label_ciphertext: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    label_nonce: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    position: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
+class PollVote(Base):
+    """Atomic uniqueness on opaque UUID poll option votes."""
+
+    __tablename__ = "poll_votes"
+    __table_args__ = (Index("ix_poll_votes_poll_id_user_id", "poll_id", "user_id"),)
+
+    poll_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("polls.id", ondelete="CASCADE"), primary_key=True
+    )
+    option_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("poll_options.id", ondelete="CASCADE"), primary_key=True
+    )
+    user_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )

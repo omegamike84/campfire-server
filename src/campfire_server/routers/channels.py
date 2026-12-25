@@ -7,12 +7,13 @@ from datetime import datetime
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from campfire_server.config import Settings
 from campfire_server.db.models import (
     Channel,
     ChannelKeyEnvelope,
@@ -30,10 +31,17 @@ from campfire_server.pqc import (
     build_cek_envelope_aad,
     sig_verify_async,
 )
-from campfire_server.routers.schemas import ChannelType, FederationAccessType
-from campfire_server.security.deps import AuthContext, get_current_auth, get_db, require_role
+from campfire_server.routers.schemas import ChannelType, FederationAccessType, RoleType
+from campfire_server.security.deps import (
+    AuthContext,
+    check_moderation_hierarchy,
+    get_current_auth,
+    get_db,
+    require_role,
+)
 from campfire_server.security.rate_limit import check_rate_limit
 from campfire_server.security.tokens import b64_encode, decode_b64_bytes
+from campfire_server.ws_hub import AppWsHub
 
 router = APIRouter(prefix="/api/v1/channels", tags=["channels"])
 
@@ -74,6 +82,34 @@ class CreateChannelRequest(BaseModel):
     max_occupants: int = Field(default=16, ge=2, le=16)
     member_ids: list[UUID] = Field(default_factory=list, max_length=512)
     creator_device_id: UUID | None = None
+
+
+class UpdateChannelRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: Annotated[str, Field(min_length=1, max_length=100)] | None = None
+    name_ciphertext: str | None = None
+    position: int | None = Field(default=None, ge=0, le=10_000)
+    is_private: bool | None = None
+    federation_access: FederationAccessType | None = None
+    theme_tag: str | None = Field(default=None, max_length=64)
+    scene_id: str | None = Field(default=None, max_length=64)
+    max_occupants: int | None = Field(default=None, ge=2, le=16)
+
+
+class ChannelMemberPublic(BaseModel):
+    user_id: UUID
+    username: str
+    display_name: str
+    role: RoleType
+    is_bot: bool
+    added_at: datetime
+
+
+class AddChannelMemberRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    user_id: UUID
 
 
 class EpochPublic(BaseModel):
@@ -222,9 +258,11 @@ async def list_channels(
 @router.post("", response_model=ChannelPublic, status_code=status.HTTP_201_CREATED)
 async def create_channel(
     payload: CreateChannelRequest,
+    request: Request,
     auth: AuthContext = Depends(require_role("owner", "admin")),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> ChannelPublic:
+    cfg: Settings = request.app.state.settings
     name_ct: bytes | None = None
     if payload.name_ciphertext is not None:
         name_ct = decode_b64_bytes(
@@ -255,8 +293,14 @@ async def create_channel(
             )
 
     scene_id = payload.scene_id
-    if payload.type == "campfire" and scene_id is None:
-        scene_id = "forest_camp_v1"
+    if payload.type == "campfire":
+        if scene_id is None:
+            scene_id = cfg.scene_ids[0] if cfg.scene_ids else "forest_camp_v1"
+        if scene_id not in cfg.scene_ids:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Unknown campfire scene_id '{scene_id}'",
+            )
 
     channel = Channel(
         name=payload.name.strip(),
@@ -290,7 +334,354 @@ async def create_channel(
 
     await db.commit()
     await db.refresh(channel)
-    return _channel_to_public(channel)
+
+    ch_public = _channel_to_public(channel)
+    ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
+    if ws_hub is not None:
+        target_members = {str(uid).lower() for uid in member_set} if channel.is_private else None
+        await ws_hub.broadcast_channel(
+            channel.id,
+            target_members,
+            "channel_created",
+            {"channel": ch_public.model_dump(mode="json")},
+        )
+    return ch_public
+
+
+@router.patch("/{channel_id}", response_model=ChannelPublic)
+async def update_channel(
+    channel_id: UUID,
+    payload: UpdateChannelRequest,
+    request: Request,
+    auth: AuthContext = Depends(require_role("owner", "admin")),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> ChannelPublic:
+    channel = await db.get(Channel, channel_id)
+    if channel is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Channel not found",
+        )
+
+    cfg: Settings = request.app.state.settings
+    fields = payload.model_fields_set
+
+    if "name" in fields and payload.name is not None:
+        stripped = payload.name.strip()
+        if not stripped:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Channel name cannot be empty",
+            )
+        channel.name = stripped
+    if "name_ciphertext" in fields:
+        if payload.name_ciphertext is None:
+            channel.name_ciphertext = None
+        else:
+            channel.name_ciphertext = decode_b64_bytes(
+                payload.name_ciphertext,
+                field_name="name_ciphertext",
+                min_len=1,
+                max_len=_MAX_NAME_CIPHERTEXT_BYTES,
+            )
+    if "position" in fields and payload.position is not None:
+        channel.position = payload.position
+    if "federation_access" in fields and payload.federation_access is not None:
+        channel.federation_access = payload.federation_access
+    if "theme_tag" in fields:
+        channel.theme_tag = payload.theme_tag
+    if "max_occupants" in fields and payload.max_occupants is not None:
+        channel.max_occupants = payload.max_occupants
+    if "scene_id" in fields:
+        if (
+            channel.type == "campfire"
+            and payload.scene_id is not None
+            and payload.scene_id not in cfg.scene_ids
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Unknown campfire scene_id '{payload.scene_id}'",
+            )
+        channel.scene_id = payload.scene_id
+
+    was_private = channel.is_private
+    flipped_to_private = False
+    if "is_private" in fields and payload.is_private is not None:
+        channel.is_private = payload.is_private
+        if not was_private and channel.is_private:
+            flipped_to_private = True
+            existing_member = await db.get(ChannelMember, (channel.id, auth.user.id))
+            if existing_member is None:
+                db.add(ChannelMember(channel_id=channel.id, user_id=auth.user.id))
+
+    await db.commit()
+    await db.refresh(channel)
+
+    room_state = getattr(request.app.state, "room_state", None)
+    ch_public = _channel_to_public(
+        channel,
+        occupant_count=room_state.occupancy_count(channel.id) if room_state is not None else 0,
+    )
+    ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
+    if ws_hub is not None:
+        target_members: set[str] | None = None
+        if channel.is_private:
+            m_rows = (
+                await db.execute(
+                    select(ChannelMember.user_id).where(ChannelMember.channel_id == channel.id)
+                )
+            ).scalars().all()
+            target_members = {str(uid).lower() for uid in m_rows}
+        await ws_hub.broadcast_channel(
+            channel.id,
+            target_members,
+            "channel_updated",
+            {"channel": ch_public.model_dump(mode="json")},
+        )
+        if flipped_to_private:
+            await ws_hub.broadcast_channel(
+                channel.id,
+                target_members,
+                "cek_rotation_required",
+                {
+                    "channel_id": str(channel.id),
+                    "current_epoch": channel.current_key_epoch,
+                    "next_epoch": channel.current_key_epoch + 1,
+                    "reason": "visibility_changed",
+                    "excluded_user_id": None,
+                    "excluded_device_id": None,
+                },
+            )
+    return ch_public
+
+
+@router.delete("/{channel_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_channel(
+    channel_id: UUID,
+    request: Request,
+    _auth: AuthContext = Depends(require_role("owner", "admin")),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> Response:
+    channel = await db.get(Channel, channel_id)
+    if channel is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Channel not found",
+        )
+
+    target_members: set[str] | None = None
+    if channel.is_private:
+        m_rows = (
+            await db.execute(
+                select(ChannelMember.user_id).where(ChannelMember.channel_id == channel.id)
+            )
+        ).scalars().all()
+        target_members = {str(uid).lower() for uid in m_rows}
+
+    await db.delete(channel)
+    await db.commit()
+
+    ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
+    if ws_hub is not None:
+        await ws_hub.broadcast_channel(
+            channel_id,
+            target_members,
+            "channel_deleted",
+            {"channel_id": str(channel_id)},
+        )
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.get("/{channel_id}/members", response_model=list[ChannelMemberPublic])
+async def list_channel_members(
+    channel_id: UUID,
+    auth: AuthContext = Depends(require_role("owner", "admin", "moderator")),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> list[ChannelMemberPublic]:
+    channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    if channel.is_private:
+        rows = (
+            await db.execute(
+                select(User, ChannelMember.added_at)
+                .join(ChannelMember, ChannelMember.user_id == User.id)
+                .where(ChannelMember.channel_id == channel.id)
+                .order_by(ChannelMember.added_at.asc())
+            )
+        ).all()
+        return [
+            ChannelMemberPublic(
+                user_id=user.id,
+                username=user.username,
+                display_name=user.display_name,
+                role=user.role,  # type: ignore[arg-type]
+                is_bot=user.is_bot,
+                added_at=added_at,
+            )
+            for user, added_at in rows
+        ]
+
+    users = (
+        await db.execute(
+            select(User)
+            .where(User.is_banned.is_(False), User.status == "active")
+            .order_by(User.created_at.asc())
+        )
+    ).scalars().all()
+    return [
+        ChannelMemberPublic(
+            user_id=user.id,
+            username=user.username,
+            display_name=user.display_name,
+            role=user.role,  # type: ignore[arg-type]
+            is_bot=user.is_bot,
+            added_at=user.created_at,
+        )
+        for user in users
+    ]
+
+
+@router.post(
+    "/{channel_id}/members",
+    response_model=ChannelMemberPublic,
+    status_code=status.HTTP_201_CREATED,
+)
+async def add_channel_member(
+    channel_id: UUID,
+    payload: AddChannelMemberRequest,
+    request: Request,
+    auth: AuthContext = Depends(require_role("owner", "admin", "moderator")),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> ChannelMemberPublic:
+    channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    if not channel.is_private:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Explicit member management only applies to private channels",
+        )
+    target = await db.get(User, payload.user_id)
+    if target is None or target.is_banned or target.status != "active":
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Active user not found",
+        )
+    existing = await db.get(ChannelMember, (channel.id, target.id))
+    if existing is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="User is already a member of this channel",
+        )
+
+    membership = ChannelMember(channel_id=channel.id, user_id=target.id)
+    db.add(membership)
+    await db.commit()
+    await db.refresh(membership)
+
+    ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
+    if ws_hub is not None:
+        m_rows = (
+            await db.execute(
+                select(ChannelMember.user_id).where(ChannelMember.channel_id == channel.id)
+            )
+        ).scalars().all()
+        target_members = {str(uid).lower() for uid in m_rows}
+        await ws_hub.broadcast_channel(
+            channel.id,
+            target_members,
+            "member_updated",
+            {
+                "user_id": str(target.id),
+                "role": target.role,
+                "status": target.status,
+                "is_banned": target.is_banned,
+                "channel_id": str(channel.id),
+                "action": "added",
+            },
+        )
+
+    return ChannelMemberPublic(
+        user_id=target.id,
+        username=target.username,
+        display_name=target.display_name,
+        role=target.role,  # type: ignore[arg-type]
+        is_bot=target.is_bot,
+        added_at=membership.added_at,
+    )
+
+
+@router.delete("/{channel_id}/members/{user_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def remove_channel_member(
+    channel_id: UUID,
+    user_id: UUID,
+    request: Request,
+    auth: AuthContext = Depends(require_role("owner", "admin", "moderator")),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> Response:
+    channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    if not channel.is_private:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Explicit member management only applies to private channels",
+        )
+    target = await db.get(User, user_id)
+    if target is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="User not found",
+        )
+    if target.id != auth.user.id:
+        check_moderation_hierarchy(auth.role, target.role, "remove")
+
+    del_res = await db.execute(
+        delete(ChannelMember).where(
+            ChannelMember.channel_id == channel.id,
+            ChannelMember.user_id == user_id,
+        )
+    )
+    if (del_res.rowcount or 0) == 0:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="User is not a member of this channel",
+        )
+
+    current_epoch = channel.current_key_epoch
+    remaining_rows = (
+        await db.execute(
+            select(ChannelMember.user_id).where(ChannelMember.channel_id == channel.id)
+        )
+    ).scalars().all()
+    remaining_members = {str(uid).lower() for uid in remaining_rows}
+    await db.commit()
+
+    ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
+    if ws_hub is not None:
+        await ws_hub.broadcast_channel(
+            channel.id,
+            remaining_members,
+            "cek_rotation_required",
+            {
+                "channel_id": str(channel.id),
+                "current_epoch": current_epoch,
+                "next_epoch": current_epoch + 1,
+                "reason": "member_removed",
+                "excluded_user_id": str(user_id),
+                "excluded_device_id": None,
+            },
+            exclude_user_id=user_id,
+        )
+        await ws_hub.broadcast_channel(
+            channel.id,
+            remaining_members | {str(user_id).lower()},
+            "member_updated",
+            {
+                "user_id": str(user_id),
+                "role": target.role,
+                "status": target.status,
+                "is_banned": target.is_banned,
+                "channel_id": str(channel.id),
+                "action": "removed",
+            },
+        )
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.get("/{channel_id}/epochs", response_model=ChannelEpochsResponse)

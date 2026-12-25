@@ -32,6 +32,18 @@
 		respond "Forbidden" 403
 	}
 
+	# Encrypted attachment uploads allow larger request bodies than general JSON APIs.
+	@attachment_uploads {
+		method POST
+		path /api/v1/channels/*/attachments /api/v1/attachments/*/preview
+	}
+	handle @attachment_uploads {
+		request_body {
+			max_size 55MB
+		}
+		reverse_proxy api:8000
+	}
+
 	@api_paths {
 		path /api/* /healthz
 	}

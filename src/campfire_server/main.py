@@ -34,6 +34,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from campfire_server.config import Settings
 from campfire_server.db.bootstrap import ensure_server_initialized
+from campfire_server.db.models import ServerSettings
 from campfire_server.db.session import create_engine_and_sessionmaker
 from campfire_server.logging_config import configure_logging
 from campfire_server.pqc import (
@@ -54,17 +55,24 @@ from campfire_server.rooms import (
     RoomStateManager,
 )
 from campfire_server.routers import (
+    admin,
+    attachments,
     auth,
     avatars,
     channels,
+    emojis,
     invites,
     keys,
     messages,
+    polls,
+    reactions,
+    read_states,
     rooms,
     webhooks,
     ws,
 )
 from campfire_server.security.rate_limit import SlidingWindowRateLimiter
+from campfire_server.security.smtp import is_smtp_configured
 from campfire_server.ws_hub import AppWsHub
 
 logger = logging.getLogger("campfire_server")
@@ -253,6 +261,21 @@ def create_app(
 
     @app.get("/api/v1/info", response_model=ServerInfoResponse, tags=["discovery"])
     async def get_server_info() -> ServerInfoResponse:
+        server_cfg: ServerSettings | None = None
+        db_factory = getattr(app.state, "db_session_factory", None)
+        if db_factory is not None:
+            try:
+                async with db_factory() as db_session:
+                    server_cfg = await db_session.get(ServerSettings, 1)
+            except (SQLAlchemyError, OSError):
+                server_cfg = None
+
+        caps = list(cfg.capabilities)
+        if "mfa_totp" not in caps:
+            caps.append("mfa_totp")
+        if is_smtp_configured(cfg, server_cfg) and "smtp_reset" not in caps:
+            caps.append("smtp_reset")
+
         return ServerInfoResponse(
             server_version=cfg.server_version,
             api_version=cfg.api_version,
@@ -260,9 +283,9 @@ def create_app(
             pqc_suite_version=PQC_SUITE_VERSION,
             server_sig_public_key=server_pub_b64,
             server_sig_fingerprint_sha384=server_fp_hex,
-            community_name=cfg.community_name,
-            require_invite=cfg.require_invite,
-            capabilities=list(cfg.capabilities),
+            community_name=server_cfg.community_name if server_cfg else cfg.community_name,
+            require_invite=server_cfg.require_invite if server_cfg else cfg.require_invite,
+            capabilities=caps,
             scene_ids=list(cfg.scene_ids),
         )
 
@@ -298,11 +321,17 @@ def create_app(
     app.include_router(keys.router)
     app.include_router(channels.router)
     app.include_router(messages.router)
+    app.include_router(attachments.router)
+    app.include_router(reactions.router)
+    app.include_router(polls.router)
+    app.include_router(emojis.router)
+    app.include_router(read_states.router)
     app.include_router(rooms.router)
     app.include_router(webhooks.router)
     app.include_router(ws.router)
     app.include_router(avatars.router)
     app.include_router(invites.router)
+    app.include_router(admin.router)
 
     if cfg.dev_mode:
 

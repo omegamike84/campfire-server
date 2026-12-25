@@ -18,6 +18,10 @@ DEFAULT_CAPABILITIES: Final[list[str]] = [
     "e2ee_pqc_v1",
     "livekit_sframe_e2ee",
     "campfire_3d",
+    "polls",
+    "reactions",
+    "custom_emojis",
+    "encrypted_attachments",
 ]
 
 # Known .env.example / development placeholders rejected when CAMPFIRE_DEV_MODE=false
@@ -70,6 +74,7 @@ class Settings(BaseSettings):
     jwt_refresh_ttl_days: int = Field(default=30, ge=1, le=365)
     recovery_challenge_ttl_seconds: int = Field(default=600, ge=60, le=3600)
     room_manifests_dir: Path | None = Field(default=None)
+    uploads_dir: Path = Field(default=Path("/data/uploads"))
 
     # LiveKit SFU settings
     livekit_internal_url: str | None = Field(default=None)
@@ -77,6 +82,16 @@ class Settings(BaseSettings):
     livekit_api_key: str = Field(default="")
     livekit_api_secret: SecretStr = Field(default_factory=lambda: SecretStr(""))
     livekit_health_timeout_s: float = Field(default=2.0, gt=0.0, le=15.0)
+
+    # Optional SMTP password-reset fallback (disabled by default; DB encrypted_server_secrets
+    # takes precedence over env vars when configured via PATCH /api/v1/admin/settings).
+    smtp_host: str | None = Field(default=None)
+    smtp_port: int = Field(default=587, ge=1, le=65535)
+    smtp_user: str | None = Field(default=None)
+    smtp_password: SecretStr = Field(default_factory=lambda: SecretStr(""))
+    smtp_from: str | None = Field(default=None)
+    smtp_starttls: bool = Field(default=True)
+    smtp_tls: bool = Field(default=False)
 
     log_level: str = Field(default="INFO")
 

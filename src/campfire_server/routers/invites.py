@@ -65,10 +65,10 @@ async def create_invite(
     auth: AuthContext = Depends(require_role("owner", "admin")),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> InviteCreatedResponse:
-    if payload.grants_role == "owner" and auth.role != "owner":
+    if payload.grants_role in ("owner", "admin") and auth.role != "owner":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Only an owner can mint owner-role invites",
+            detail=f"Only an owner can mint {payload.grants_role}-role invites",
         )
     raw_code = secrets.token_urlsafe(24)
     expires_at = (

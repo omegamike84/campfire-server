@@ -364,7 +364,8 @@ def test_h4_mfa_fail_closed_across_login_recovery_and_admin_reset() -> None:
             member = _register(client, "memberuser", password="member-pw-12345")
             _set_role(db, staff["user_id"], "admin")
 
-            # Enable require_mfa_for_staff -> staff login fails closed with 403, member allowed
+            # Enable require_mfa_for_staff -> staff login succeeds with mfa_enrollment_required
+            # and privileged admin/staff routes fail closed with 403 mfa_enrollment_required.
             with SyncSession(db.engine) as s:
                 ss = s.get(ServerSettings, 1)
                 assert ss is not None
@@ -379,7 +380,15 @@ def test_h4_mfa_fail_closed_across_login_recovery_and_admin_reset() -> None:
                     "device_id": str(staff["device_id"]),
                 },
             )
-            assert staff_login.status_code == 403
+            assert staff_login.status_code == 200
+            staff_body = staff_login.json()
+            assert staff_body["mfa_enrollment_required"] is True
+            staff_admin_resp = client.get(
+                "/api/v1/admin/users",
+                headers=_bearer(staff_body["access_token"]),
+            )
+            assert staff_admin_resp.status_code == 403
+            assert staff_admin_resp.json()["detail"] == "mfa_enrollment_required"
 
             member_login = client.post(
                 "/api/v1/auth/login",
@@ -390,8 +399,10 @@ def test_h4_mfa_fail_closed_across_login_recovery_and_admin_reset() -> None:
                 },
             )
             assert member_login.status_code == 200
+            assert member_login.json()["mfa_enrollment_required"] is False
 
-            # Enable mfa_enabled on member -> login, recovery/challenge, admin-reset fail 501
+            # Enable mfa_enabled on member -> login, recovery/challenge, admin-reset fail 401
+            # with {"detail": "mfa_required", "mfa_required": true} when no code is provided.
             raw_reset = "admin-reset-token-mfa-test-1234567890"
             with SyncSession(db.engine) as s:
                 u = s.get(User, member["user_id"])
@@ -416,8 +427,8 @@ def test_h4_mfa_fail_closed_across_login_recovery_and_admin_reset() -> None:
                     "device_id": str(member["device_id"]),
                 },
             )
-            assert mfa_login.status_code == 501
-            assert "TOTP verification is not yet implemented" in mfa_login.json()["detail"]
+            assert mfa_login.status_code == 401
+            assert mfa_login.json() == {"detail": "mfa_required", "mfa_required": True}
 
             mfa_rec = client.post(
                 "/api/v1/auth/recovery/challenge",
@@ -426,7 +437,8 @@ def test_h4_mfa_fail_closed_across_login_recovery_and_admin_reset() -> None:
                     "recovery_auth_secret_b64": _b64(member["rec_keys"].recovery_auth_secret),
                 },
             )
-            assert mfa_rec.status_code == 501
+            assert mfa_rec.status_code == 401
+            assert mfa_rec.json() == {"detail": "mfa_required", "mfa_required": True}
 
             fresh_dev = _make_device_bundle()
             mfa_admin_reset = client.post(
@@ -449,7 +461,8 @@ def test_h4_mfa_fail_closed_across_login_recovery_and_admin_reset() -> None:
                     },
                 },
             )
-            assert mfa_admin_reset.status_code == 501
+            assert mfa_admin_reset.status_code == 401
+            assert mfa_admin_reset.json() == {"detail": "mfa_required", "mfa_required": True}
     finally:
         db.dispose()
 

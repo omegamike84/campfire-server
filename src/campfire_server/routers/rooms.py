@@ -36,7 +36,13 @@ from campfire_server.rooms.state import (
 )
 from campfire_server.routers.avatars import AvatarRecipe
 from campfire_server.routers.channels import ensure_channel_access, require_active_device
-from campfire_server.security.deps import AuthContext, get_current_auth, get_db, require_role
+from campfire_server.security.deps import (
+    AuthContext,
+    check_moderation_hierarchy,
+    get_current_auth,
+    get_db,
+    require_role,
+)
 from campfire_server.security.rate_limit import check_rate_limit
 from campfire_server.security.tokens import decode_b64_bytes
 from campfire_server.ws_hub import AppWsHub
@@ -166,19 +172,6 @@ def _compact_avatar_recipe_json(recipe: AvatarRecipe | None) -> str:
             detail="avatar_recipe exceeds 2 KiB LiveKit attribute limit",
         )
     return encoded
-
-
-def _check_moderation_hierarchy(actor_role: str, target_role: str, action: str) -> None:
-    if target_role == "owner":
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"Cannot {action} the server owner",
-        )
-    if actor_role == "moderator" and target_role in ("admin", "moderator"):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=f"Moderators cannot {action} admins or other moderators",
-        )
 
 
 @router.post("/join", response_model=JoinChannelResponse)
@@ -589,7 +582,7 @@ async def kick_member(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Cannot kick or ban yourself",
         )
-    _check_moderation_hierarchy(auth.role, target.role, "ban" if payload.ban else "kick")
+    check_moderation_hierarchy(auth.role, target.role, "ban" if payload.ban else "kick")
 
     reason_bytes: bytes | None = None
     if payload.reason_ciphertext is not None:
@@ -816,7 +809,7 @@ async def mute_member(
             detail="Target user not found",
         )
     if target.id != auth.user.id:
-        _check_moderation_hierarchy(auth.role, target.role, "mute" if payload.muted else "unmute")
+        check_moderation_hierarchy(auth.role, target.role, "mute" if payload.muted else "unmute")
 
     lk_service: LiveKitServiceProtocol = request.app.state.livekit_service
     room_state: RoomStateManager = request.app.state.room_state

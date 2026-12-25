@@ -69,3 +69,55 @@ class ChannelDeviceKeyPublic(BaseModel):
     dk_kem_pub: str
     device_self_sig: str
     fingerprint_sha384: str
+
+
+class ReactionSummary(BaseModel):
+    """Aggregated encrypted reaction slot summary (never exposes plaintext emoji)."""
+
+    reaction_slot_id: str
+    count: int
+    me_reacted: bool
+    ciphertext_emoji_b64: str
+    nonce_b64: str
+    epoch: int
+    sample_user_id: UUID | None = None
+
+
+class PollOptionSummary(BaseModel):
+    """Encrypted poll option summary with aggregate count."""
+
+    id: UUID
+    position: int
+    label_ciphertext: str
+    label_nonce: str
+    vote_count: int
+
+
+class PollSummary(BaseModel):
+    """Zero-plaintext encrypted poll summary attached to poll messages and vote responses."""
+
+    id: UUID
+    message_id: UUID
+    channel_id: UUID
+    epoch: int
+    question_ciphertext: str
+    question_nonce: str
+    sender_device_id: UUID
+    sender_sig: str
+    allows_multi_select: bool
+    closes_at: datetime | None = None
+    closed_by: UUID | None = None
+    closed_at: datetime | None = None
+    created_at: datetime
+    options: list[PollOptionSummary]
+    total_voters: int
+    my_votes: list[UUID]
+
+
+class AttachmentSummary(BaseModel):
+    """Opaque encrypted attachment summary hydrated on messages (zero filename/MIME)."""
+
+    attachment_id: UUID
+    ciphertext_byte_size: int
+    has_preview: bool
+
