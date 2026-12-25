@@ -816,35 +816,50 @@ def test_admin_settings_and_write_only_smtp_secrets(env: Any) -> None:
         s.commit()
 
     secret_smtp_pw = "SUPER_SECRET_SMTP_PASS_2026!"
-    patched = client.patch(
-        "/api/v1/admin/settings",
-        headers=owner["headers"],
-        json={
+    with client.websocket_connect("/api/v1/ws") as owner_ws:
+        owner_ws.send_json({"type": "auth", "token": owner["access_token"]})
+        assert owner_ws.receive_json()["type"] == "auth_ok"
+
+        patched = client.patch(
+            "/api/v1/admin/settings",
+            headers=owner["headers"],
+            json={
+                "community_name": "Updated Campfire",
+                "max_upload_bytes": 10 * 1024 * 1024,
+                "user_quota_bytes": 1024 * 1024 * 1024,
+                "max_stream_bitrate_kbps": 8000,
+                "max_concurrent_streams": 6,
+                "require_invite": False,
+                "require_mfa_for_staff": True,
+                "smtp": {
+                    "host": "smtp.example.org",
+                    "port": 587,
+                    "username": "mailer@example.org",
+                    "password": secret_smtp_pw,
+                    "from_address": "noreply@example.org",
+                    "use_tls": True,
+                },
+            },
+        )
+        assert patched.status_code == 200, patched.text
+        pbody = patched.json()
+        assert pbody["community_name"] == "Updated Campfire"
+        assert pbody["require_mfa_for_staff"] is True
+        assert pbody["smtp_configured"] is True
+        assert pbody["smtp_host"] == "smtp.example.org"
+        assert "smtp_password" not in pbody
+        assert secret_smtp_pw not in patched.text
+
+        ws_evt = _collect_until_type(owner_ws, "server_settings_updated")
+        assert ws_evt["payload"] == {
             "community_name": "Updated Campfire",
             "max_upload_bytes": 10 * 1024 * 1024,
-            "user_quota_bytes": 1024 * 1024 * 1024,
-            "max_stream_bitrate_kbps": 8000,
-            "max_concurrent_streams": 6,
-            "require_invite": False,
-            "require_mfa_for_staff": True,
-            "smtp": {
-                "host": "smtp.example.org",
-                "port": 587,
-                "username": "mailer@example.org",
-                "password": secret_smtp_pw,
-                "from_address": "noreply@example.org",
-                "use_tls": True,
-            },
-        },
-    )
-    assert patched.status_code == 200, patched.text
-    pbody = patched.json()
-    assert pbody["community_name"] == "Updated Campfire"
-    assert pbody["require_mfa_for_staff"] is True
-    assert pbody["smtp_configured"] is True
-    assert pbody["smtp_host"] == "smtp.example.org"
-    assert "smtp_password" not in pbody
-    assert secret_smtp_pw not in patched.text
+        }
+        assert secret_smtp_pw not in str(ws_evt)
+
+    info_resp = client.get("/api/v1/info")
+    assert info_resp.status_code == 200
+    assert info_resp.json()["community_name"] == "Updated Campfire"
 
     # Raw encrypted_server_secrets blob must not contain plaintext SMTP password.
     with db.sync_session() as s:

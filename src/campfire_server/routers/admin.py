@@ -1149,4 +1149,16 @@ async def update_admin_settings(
 
     await db.commit()
     await db.refresh(row)
+
+    if "community_name" in changed_fields or "max_upload_bytes" in changed_fields:
+        ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
+        if ws_hub is not None:
+            await ws_hub.broadcast_all(
+                "server_settings_updated",
+                {
+                    "community_name": row.community_name,
+                    "max_upload_bytes": row.max_upload_bytes,
+                },
+            )
+
     return _build_settings_response(row, secrets_dict)

@@ -804,6 +804,7 @@ All events follow `{ "type": "<event>", "ts": "<ISO-8601 UTC>", "payload": { ...
 | `channel_updated` | `{ channel: <ChannelPublic> }` |
 | `channel_deleted` | `{ channel_id }` |
 | `member_updated` | `{ user_id, role, status, is_banned, channel_id \| null, action \| null }` |
+| `server_settings_updated` | `{ community_name, max_upload_bytes }` |
 | `custom_emoji_updated` | `{ action: "created" \| "deleted", emoji_id, shortcode \| null }` |
 | `seat_updated` | `{ channel_id, seat_id, user_id \| null }` |
 | `toast_updated` | `{ channel_id, active, actor_id, expires_at \| null }` |
