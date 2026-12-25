@@ -309,10 +309,13 @@ def test_bootstrap_seeds_server_settings_and_default_channels(test_env: Any) -> 
         channels = s.execute(select(Channel).order_by(Channel.position.asc())).scalars().all()
         assert [(c.name, c.type, c.federation_access) for c in channels] == [
             ("general", "text", "local_only"),
+            ("Lounge", "video", "local_only"),
             ("Forest Camp", "campfire", "local_only"),
         ]
-        assert channels[1].scene_id == "forest_camp_v1"
         assert channels[1].max_occupants == 16
+        assert channels[1].scene_id is None
+        assert channels[2].scene_id == "forest_camp_v1"
+        assert channels[2].max_occupants == 16
 
 
 def test_auth_lifecycle_dummy_salt_rotation_replay_and_logout(test_env: Any) -> None:

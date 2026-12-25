@@ -10,6 +10,8 @@ from campfire_server.config import Settings
 from campfire_server.db.models import Channel, ServerSettings
 
 DEFAULT_TEXT_CHANNEL_NAME = "general"
+DEFAULT_VIDEO_CHANNEL_NAME = "Lounge"
+DEFAULT_VIDEO_MAX_OCCUPANTS = 16
 DEFAULT_CAMPFIRE_CHANNEL_NAME = "Forest Camp"
 DEFAULT_CAMPFIRE_SCENE_ID = "forest_camp_v1"
 DEFAULT_CAMPFIRE_THEME_TAG = "fantasy"
@@ -39,11 +41,23 @@ def _build_default_general_channel() -> Channel:
     )
 
 
+def _build_default_video_channel() -> Channel:
+    return Channel(
+        name=DEFAULT_VIDEO_CHANNEL_NAME,
+        type="video",
+        position=1,
+        is_private=False,
+        federation_access="local_only",
+        current_key_epoch=1,
+        max_occupants=DEFAULT_VIDEO_MAX_OCCUPANTS,
+    )
+
+
 def _build_default_campfire_channel() -> Channel:
     return Channel(
         name=DEFAULT_CAMPFIRE_CHANNEL_NAME,
         type="campfire",
-        position=1,
+        position=2,
         is_private=False,
         federation_access="local_only",
         current_key_epoch=1,
@@ -58,7 +72,7 @@ async def ensure_server_initialized(
     settings: Settings,
     server_sig_pub_bytes: bytes,
 ) -> None:
-    """Idempotently seed ``server_settings`` (id=1), ``#general``, and ``Forest Camp``."""
+    """Idempotently seed ``server_settings`` (id=1) and default channels."""
     changed = False
 
     existing_settings = await session.get(ServerSettings, 1)
@@ -79,6 +93,18 @@ async def ensure_server_initialized(
     ).scalar_one_or_none()
     if general is None:
         session.add(_build_default_general_channel())
+        changed = True
+
+    lounge = (
+        await session.execute(
+            select(Channel).where(
+                Channel.name == DEFAULT_VIDEO_CHANNEL_NAME,
+                Channel.type == "video",
+            )
+        )
+    ).scalar_one_or_none()
+    if lounge is None:
+        session.add(_build_default_video_channel())
         changed = True
 
     campfire = (
@@ -121,6 +147,16 @@ def ensure_server_initialized_sync(
     ).scalar_one_or_none()
     if general is None:
         session.add(_build_default_general_channel())
+        changed = True
+
+    lounge = session.execute(
+        select(Channel).where(
+            Channel.name == DEFAULT_VIDEO_CHANNEL_NAME,
+            Channel.type == "video",
+        )
+    ).scalar_one_or_none()
+    if lounge is None:
+        session.add(_build_default_video_channel())
         changed = True
 
     campfire = session.execute(

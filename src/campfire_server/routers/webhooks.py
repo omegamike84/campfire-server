@@ -155,6 +155,28 @@ async def receive_livekit_webhook(request: Request) -> dict[str, str]:
             return {"status": "ignored", "event": event_name}
 
         result = await room_state.mark_left(channel_id, identity)
+        if result.released_surface_id is not None:
+            await ws_hub.broadcast_channel(
+                channel_id,
+                member_ids,
+                "stream_surface_unbound",
+                {
+                    "channel_id": str(channel_id),
+                    "surface_id": result.released_surface_id,
+                    "user_id": str(identity).lower(),
+                },
+            )
+        if result.stopped_stream:
+            await ws_hub.broadcast_channel(
+                channel_id,
+                member_ids,
+                "stream_stopped",
+                {
+                    "channel_id": str(channel_id),
+                    "user_id": str(identity).lower(),
+                    "released_surface_id": result.released_surface_id,
+                },
+            )
         if result.released_seat_id is not None:
             await ws_hub.broadcast_channel(
                 channel_id,
@@ -192,6 +214,28 @@ async def receive_livekit_webhook(request: Request) -> dict[str, str]:
 
     if event_name == "room_finished":
         result = await room_state.mark_room_finished(channel_id)
+        for surface_id in result.released_surface_ids:
+            await ws_hub.broadcast_channel(
+                channel_id,
+                member_ids,
+                "stream_surface_unbound",
+                {
+                    "channel_id": str(channel_id),
+                    "surface_id": surface_id,
+                    "user_id": result.released_surface_holders.get(surface_id),
+                },
+            )
+        for stream_user_id in result.stopped_stream_user_ids:
+            await ws_hub.broadcast_channel(
+                channel_id,
+                member_ids,
+                "stream_stopped",
+                {
+                    "channel_id": str(channel_id),
+                    "user_id": stream_user_id,
+                    "released_surface_id": result.stopped_stream_releases.get(stream_user_id),
+                },
+            )
         for seat_id in result.released_seat_ids:
             await ws_hub.broadcast_channel(
                 channel_id,

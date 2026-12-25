@@ -854,12 +854,16 @@ def test_admin_settings_and_write_only_smtp_secrets(env: Any) -> None:
         assert ws_evt["payload"] == {
             "community_name": "Updated Campfire",
             "max_upload_bytes": 10 * 1024 * 1024,
+            "max_stream_bitrate_kbps": 8000,
+            "max_concurrent_streams": 6,
         }
         assert secret_smtp_pw not in str(ws_evt)
 
     info_resp = client.get("/api/v1/info")
     assert info_resp.status_code == 200
     assert info_resp.json()["community_name"] == "Updated Campfire"
+    assert info_resp.json()["max_stream_bitrate_kbps"] == 8000
+    assert info_resp.json()["max_concurrent_streams"] == 6
 
     # Raw encrypted_server_secrets blob must not contain plaintext SMTP password.
     with db.sync_session() as s:

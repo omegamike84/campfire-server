@@ -2,8 +2,8 @@
 
 Open-source (`Apache-2.0`), zero-knowledge, post-quantum self-hosted backend for **Campfire**.
 
-> **Current Milestone:** Phase 2 — Rich E2EE Chat, Local Encrypted Search, Polls, RBAC, TOTP MFA & Encrypted Files (Build Complete — Pending V0.5 Human Burn-In)  
-> **PQC Suite:** `mlkem768-mldsa65-aes256gcm-v1`  
+> **Current Milestone:** Phase 3 — E2EE Video Channels & Game Broadcast Streaming (Build Complete — Pending Hardware / OS + Multi-User Gate)  
+> **Protocol:** `PROTOCOL.md` v0.4 · **PQC Suite:** `mlkem768-mldsa65-aes256gcm-v1`  
 > **Multi-Arch:** `linux/amd64` + `linux/arm64` (single async Uvicorn worker for low-ops friend-hosting)
 
 Campfire Server stores accounts, invite codes, encrypted key vaults, PQ public-key directories, opaque ciphertext message envelopes, channel metadata, and moderation audit logs—while delegating real-time spatial voice, audio, and transient avatar transforms to LiveKit Server running strictly as a zero-knowledge SFrame SFU.

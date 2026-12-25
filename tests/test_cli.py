@@ -76,8 +76,13 @@ def test_cli_create_owner_and_create_invite(tmp_path: Path, capsys) -> None:
     try:
         with SyncSession(bind=engine) as s:
             assert s.get(ServerSettings, 1) is not None
-            channels = s.execute(select(Channel)).scalars().all()
-            assert len(channels) == 2
+            channels = s.execute(select(Channel).order_by(Channel.position.asc())).scalars().all()
+            assert len(channels) == 3
+            assert [(c.name, c.type, c.position) for c in channels] == [
+                ("general", "text", 0),
+                ("Lounge", "video", 1),
+                ("Forest Camp", "campfire", 2),
+            ]
 
             owner_inv = s.execute(
                 select(Invite).where(Invite.code_hash == hash_invite_code(owner_code))

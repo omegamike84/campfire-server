@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from datetime import datetime
 from typing import Annotated
 from uuid import UUID
@@ -31,6 +32,8 @@ from campfire_server.pqc import (
     build_cek_envelope_aad,
     sig_verify_async,
 )
+from campfire_server.rooms.livekit_service import LiveKitServiceProtocol, build_room_name
+from campfire_server.rooms.state import RoomStateManager
 from campfire_server.routers.schemas import ChannelType, FederationAccessType, RoleType
 from campfire_server.security.deps import (
     AuthContext,
@@ -42,6 +45,8 @@ from campfire_server.security.deps import (
 from campfire_server.security.rate_limit import check_rate_limit
 from campfire_server.security.tokens import b64_encode, decode_b64_bytes
 from campfire_server.ws_hub import AppWsHub
+
+logger = logging.getLogger("campfire_server.routers.channels")
 
 router = APIRouter(prefix="/api/v1/channels", tags=["channels"])
 
@@ -480,8 +485,55 @@ async def delete_channel(
 
     await db.delete(channel)
     await db.commit()
+    # Release DB connection before room cleanup, LiveKit RPCs, and WS broadcasts.
+    await db.close()
 
+    room_state: RoomStateManager | None = getattr(request.app.state, "room_state", None)
+    lk_service: LiveKitServiceProtocol | None = getattr(request.app.state, "livekit_service", None)
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
+
+    if room_state is not None:
+        finished = await room_state.mark_room_finished(channel_id)
+        if lk_service is not None and finished.removed_occupant_ids:
+            room_name = build_room_name(channel_id)
+            for occ_uid in finished.removed_occupant_ids:
+                try:
+                    await lk_service.remove_participant(room_name, occ_uid)
+                except Exception as exc:
+                    logger.warning(
+                        "failed removing participant from deleted channel",
+                        extra={
+                            "room_name": room_name,
+                            "target_user_id": occ_uid,
+                            "error": type(exc).__name__,
+                        },
+                    )
+        if ws_hub is not None:
+            for surface_id in finished.released_surface_ids:
+                await ws_hub.broadcast_channel(
+                    channel_id,
+                    target_members,
+                    "stream_surface_unbound",
+                    {
+                        "channel_id": str(channel_id),
+                        "surface_id": surface_id,
+                        "user_id": finished.released_surface_holders.get(surface_id),
+                    },
+                )
+            for stream_user_id in finished.stopped_stream_user_ids:
+                await ws_hub.broadcast_channel(
+                    channel_id,
+                    target_members,
+                    "stream_stopped",
+                    {
+                        "channel_id": str(channel_id),
+                        "user_id": stream_user_id,
+                        "released_surface_id": finished.stopped_stream_releases.get(
+                            stream_user_id
+                        ),
+                    },
+                )
+
     if ws_hub is not None:
         await ws_hub.broadcast_channel(
             channel_id,

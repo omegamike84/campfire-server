@@ -92,6 +92,8 @@ class ServerInfoResponse(BaseModel):
     server_sig_fingerprint_sha384: str
     community_name: str
     require_invite: bool
+    max_stream_bitrate_kbps: int = 6000
+    max_concurrent_streams: int = 4
     capabilities: list[str]
     scene_ids: list[str]
 
@@ -285,6 +287,8 @@ def create_app(
             server_sig_fingerprint_sha384=server_fp_hex,
             community_name=server_cfg.community_name if server_cfg else cfg.community_name,
             require_invite=server_cfg.require_invite if server_cfg else cfg.require_invite,
+            max_stream_bitrate_kbps=server_cfg.max_stream_bitrate_kbps if server_cfg else 6000,
+            max_concurrent_streams=server_cfg.max_concurrent_streams if server_cfg else 4,
             capabilities=caps,
             scene_ids=list(cfg.scene_ids),
         )

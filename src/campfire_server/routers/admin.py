@@ -616,10 +616,35 @@ async def ban_user(
                         "error": type(exc).__name__,
                     },
                 )
+        leave_result = None
         if room_state is not None:
-            await room_state.mark_left(ch_id, target_id)
+            leave_result = await room_state.mark_left(ch_id, target_id)
         if ws_hub is not None:
             rot_members = rot_member_map[ch_id] if ch_private else None
+            if leave_result is not None and leave_result.released_surface_id is not None:
+                await ws_hub.broadcast_channel(
+                    ch_id,
+                    rot_members,
+                    "stream_surface_unbound",
+                    {
+                        "channel_id": str(ch_id),
+                        "surface_id": leave_result.released_surface_id,
+                        "user_id": str(target_id),
+                    },
+                    exclude_user_id=target_id,
+                )
+            if leave_result is not None and leave_result.stopped_stream:
+                await ws_hub.broadcast_channel(
+                    ch_id,
+                    rot_members,
+                    "stream_stopped",
+                    {
+                        "channel_id": str(ch_id),
+                        "user_id": str(target_id),
+                        "released_surface_id": leave_result.released_surface_id,
+                    },
+                    exclude_user_id=target_id,
+                )
             await ws_hub.broadcast_channel(
                 ch_id,
                 rot_members,
@@ -1150,7 +1175,15 @@ async def update_admin_settings(
     await db.commit()
     await db.refresh(row)
 
-    if "community_name" in changed_fields or "max_upload_bytes" in changed_fields:
+    if any(
+        field in changed_fields
+        for field in (
+            "community_name",
+            "max_upload_bytes",
+            "max_stream_bitrate_kbps",
+            "max_concurrent_streams",
+        )
+    ):
         ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
         if ws_hub is not None:
             await ws_hub.broadcast_all(
@@ -1158,6 +1191,8 @@ async def update_admin_settings(
                 {
                     "community_name": row.community_name,
                     "max_upload_bytes": row.max_upload_bytes,
+                    "max_stream_bitrate_kbps": row.max_stream_bitrate_kbps,
+                    "max_concurrent_streams": row.max_concurrent_streams,
                 },
             )
 

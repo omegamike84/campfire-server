@@ -111,6 +111,13 @@ class RoomManifestRegistry:
             return frozenset()
         return manifest.seat_ids
 
+    def valid_screen_ids(self, scene_id: str) -> frozenset[str]:
+        """Return the allowlisted screen/surface IDs for ``scene_id`` (empty set if unknown)."""
+        manifest = self._manifests.get(scene_id)
+        if manifest is None:
+            return frozenset()
+        return manifest.screen_ids
+
     def max_occupants(self, scene_id: str, default: int = 16) -> int:
         """Return the manifest's ``max_occupants`` for ``scene_id``."""
         manifest = self._manifests.get(scene_id)
