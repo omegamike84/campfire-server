@@ -1,0 +1,304 @@
+"""Post-quantum device key directory endpoints."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from uuid import UUID, uuid4
+
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from pydantic import BaseModel, ConfigDict
+from sqlalchemy import select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from campfire_server.db.models import (
+    Channel,
+    ChannelMember,
+    ModerationLog,
+    Session,
+    User,
+    UserIdentityKey,
+)
+from campfire_server.pqc import (
+    HYBRID_KEM_PUB_LEN,
+    HYBRID_SIG_LEN,
+    HYBRID_SIG_PUB_LEN,
+    sig_fingerprint_sha384,
+    sig_verify_async,
+)
+from campfire_server.routers.schemas import ChannelDeviceKeyPublic, DeviceKeyPublic
+from campfire_server.security.deps import AuthContext, get_current_auth, get_db
+from campfire_server.security.tokens import (
+    DEVICE_SELF_SIG_DOMAIN,
+    b64_encode,
+    build_device_self_sig_message,
+    decode_b64_bytes,
+)
+
+router = APIRouter(prefix="/api/v1", tags=["keys"])
+
+_MAX_DEVICE_LABEL_BYTES = 4096
+
+
+class RegisterDeviceRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    device_id: UUID
+    device_label_ciphertext: str
+    ik_sig_pub: str
+    dk_kem_pub: str
+    device_self_sig: str
+
+
+def _key_to_public(row: UserIdentityKey) -> DeviceKeyPublic:
+    return DeviceKeyPublic(
+        device_id=row.device_id,
+        device_label_ciphertext=b64_encode(row.device_label_ciphertext),
+        ik_sig_pub=b64_encode(row.ik_sig_pub),
+        dk_kem_pub=b64_encode(row.dk_kem_pub),
+        device_self_sig=b64_encode(row.device_self_sig),
+        fingerprint_sha384=row.fingerprint_sha384,
+        created_at=row.created_at,
+        revoked_at=row.revoked_at,
+    )
+
+
+@router.post("/keys/devices", response_model=DeviceKeyPublic, status_code=status.HTTP_201_CREATED)
+async def register_device(
+    payload: RegisterDeviceRequest,
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> DeviceKeyPublic:
+    existing = (
+        await db.execute(
+            select(UserIdentityKey.id).where(
+                UserIdentityKey.device_id == payload.device_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if existing is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="device_id is already registered",
+        )
+
+    label_ct = decode_b64_bytes(
+        payload.device_label_ciphertext,
+        field_name="device_label_ciphertext",
+        min_len=1,
+        max_len=_MAX_DEVICE_LABEL_BYTES,
+    )
+    ik_sig_pub = decode_b64_bytes(
+        payload.ik_sig_pub, field_name="ik_sig_pub", exact_len=HYBRID_SIG_PUB_LEN
+    )
+    dk_kem_pub = decode_b64_bytes(
+        payload.dk_kem_pub, field_name="dk_kem_pub", exact_len=HYBRID_KEM_PUB_LEN
+    )
+    device_self_sig = decode_b64_bytes(
+        payload.device_self_sig, field_name="device_self_sig", exact_len=HYBRID_SIG_LEN
+    )
+    signed_msg = build_device_self_sig_message(payload.device_id, ik_sig_pub, dk_kem_pub)
+    if not await sig_verify_async(
+        ik_sig_pub,
+        signed_msg,
+        device_self_sig,
+        domain_prefix=DEVICE_SELF_SIG_DOMAIN,
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid hybrid device_self_sig signature",
+        )
+
+    row = UserIdentityKey(
+        id=uuid4(),
+        user_id=auth.user.id,
+        device_id=payload.device_id,
+        device_label_ciphertext=label_ct,
+        ik_sig_pub=ik_sig_pub,
+        dk_kem_pub=dk_kem_pub,
+        device_self_sig=device_self_sig,
+        fingerprint_sha384=sig_fingerprint_sha384(ik_sig_pub).hex(),
+    )
+    db.add(row)
+    await db.commit()
+    await db.refresh(row)
+    return _key_to_public(row)
+
+
+@router.get("/keys/devices", response_model=list[DeviceKeyPublic])
+async def list_my_devices(
+    include_revoked: bool = False,
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> list[DeviceKeyPublic]:
+    stmt = select(UserIdentityKey).where(UserIdentityKey.user_id == auth.user.id)
+    if not include_revoked:
+        stmt = stmt.where(UserIdentityKey.revoked_at.is_(None))
+    stmt = stmt.order_by(UserIdentityKey.created_at.asc())
+    rows = (await db.execute(stmt)).scalars().all()
+    return [_key_to_public(row) for row in rows]
+
+
+@router.delete("/keys/devices/{device_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def revoke_my_device(
+    device_id: UUID,
+    request: Request,
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> Response:
+    row = (
+        await db.execute(
+            select(UserIdentityKey).where(
+                UserIdentityKey.user_id == auth.user.id,
+                UserIdentityKey.device_id == device_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if row is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Device not found",
+        )
+    now = datetime.now(UTC)
+    if row.revoked_at is None:
+        row.revoked_at = now
+        await db.execute(
+            update(Session)
+            .where(
+                Session.user_id == auth.user.id,
+                Session.device_id == device_id,
+                Session.revoked_at.is_(None),
+            )
+            .values(revoked_at=now)
+        )
+        db.add(
+            ModerationLog(
+                id=uuid4(),
+                action="device_revoked",
+                actor_id=auth.user.id,
+                target_user_id=auth.user.id,
+            )
+        )
+        await db.commit()
+
+        ws_hub = getattr(request.app.state, "ws_hub", None)
+        if ws_hub is not None:
+            await ws_hub.disconnect_device(
+                auth.user.id,
+                device_id,
+                code=4401,
+                reason="device_revoked",
+            )
+            member_channel_ids = select(ChannelMember.channel_id).where(
+                ChannelMember.user_id == auth.user.id
+            )
+            channels = (
+                await db.execute(
+                    select(Channel).where(
+                        (Channel.is_private.is_(False)) | (Channel.id.in_(member_channel_ids))
+                    )
+                )
+            ).scalars().all()
+            for ch in channels:
+                member_ids: set[str] | None = None
+                if ch.is_private:
+                    m_rows = (
+                        await db.execute(
+                            select(ChannelMember.user_id).where(
+                                ChannelMember.channel_id == ch.id
+                            )
+                        )
+                    ).scalars().all()
+                    member_ids = {str(uid).lower() for uid in m_rows}
+                await ws_hub.broadcast_channel(
+                    ch.id,
+                    member_ids,
+                    "cek_rotation_required",
+                    {
+                        "channel_id": str(ch.id),
+                        "current_epoch": ch.current_key_epoch,
+                        "next_epoch": ch.current_key_epoch + 1,
+                        "reason": "device_revoked",
+                        "excluded_user_id": str(auth.user.id),
+                        "excluded_device_id": str(device_id),
+                    },
+                )
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.get("/users/{user_id}/keys", response_model=list[DeviceKeyPublic])
+async def get_user_keys(
+    user_id: UUID,
+    include_revoked: bool = False,
+    _auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> list[DeviceKeyPublic]:
+    user = await db.get(User, user_id)
+    if user is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="User not found",
+        )
+    stmt = select(UserIdentityKey).where(UserIdentityKey.user_id == user_id)
+    if not include_revoked:
+        stmt = stmt.where(UserIdentityKey.revoked_at.is_(None))
+    stmt = stmt.order_by(UserIdentityKey.created_at.asc())
+    rows = (await db.execute(stmt)).scalars().all()
+    return [_key_to_public(row) for row in rows]
+
+
+@router.get("/channels/{channel_id}/keys", response_model=list[ChannelDeviceKeyPublic])
+async def get_channel_keys(
+    channel_id: UUID,
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> list[ChannelDeviceKeyPublic]:
+    channel = await db.get(Channel, channel_id)
+    if channel is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Channel not found",
+        )
+    if channel.is_private:
+        membership = await db.get(ChannelMember, (channel.id, auth.user.id))
+        if membership is None:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Not a member of this private channel",
+            )
+        stmt = (
+            select(UserIdentityKey, User.username)
+            .join(User, User.id == UserIdentityKey.user_id)
+            .join(ChannelMember, ChannelMember.user_id == User.id)
+            .where(
+                ChannelMember.channel_id == channel.id,
+                User.is_banned.is_(False),
+                User.status == "active",
+                UserIdentityKey.revoked_at.is_(None),
+            )
+            .order_by(User.username.asc(), UserIdentityKey.created_at.asc())
+        )
+    else:
+        stmt = (
+            select(UserIdentityKey, User.username)
+            .join(User, User.id == UserIdentityKey.user_id)
+            .where(
+                User.is_banned.is_(False),
+                User.status == "active",
+                UserIdentityKey.revoked_at.is_(None),
+            )
+            .order_by(User.username.asc(), UserIdentityKey.created_at.asc())
+        )
+
+    rows = (await db.execute(stmt)).all()
+    return [
+        ChannelDeviceKeyPublic(
+            user_id=key.user_id,
+            username=username,
+            device_id=key.device_id,
+            ik_sig_pub=b64_encode(key.ik_sig_pub),
+            dk_kem_pub=b64_encode(key.dk_kem_pub),
+            device_self_sig=b64_encode(key.device_self_sig),
+            fingerprint_sha384=key.fingerprint_sha384,
+        )
+        for key, username in rows
+    ]

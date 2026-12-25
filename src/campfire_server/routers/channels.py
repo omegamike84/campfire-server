@@ -1,0 +1,576 @@
+"""Channels, cryptographic key epochs, and PQ-wrapped CEK envelope endpoints."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Annotated
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from campfire_server.db.models import (
+    Channel,
+    ChannelKeyEnvelope,
+    ChannelKeyEpoch,
+    ChannelMember,
+    UserIdentityKey,
+)
+from campfire_server.pqc import (
+    AES256GCM_NONCE_LEN,
+    AES256GCM_TAG_LEN,
+    CEK_ENVELOPE_SIG_DOMAIN,
+    HYBRID_KEM_CT_LEN,
+    HYBRID_SIG_LEN,
+    build_cek_envelope_aad,
+    sig_verify_async,
+)
+from campfire_server.routers.schemas import ChannelType, FederationAccessType
+from campfire_server.security.deps import AuthContext, get_current_auth, get_db, require_role
+from campfire_server.security.rate_limit import check_rate_limit
+from campfire_server.security.tokens import b64_encode, decode_b64_bytes
+
+router = APIRouter(prefix="/api/v1/channels", tags=["channels"])
+
+_MIN_WRAPPED_CEK_BYTES = AES256GCM_NONCE_LEN + AES256GCM_TAG_LEN  # 28 B minimum
+_MAX_WRAPPED_CEK_BYTES = 256
+_MAX_ENVELOPE_BATCH = 256
+_MAX_NAME_CIPHERTEXT_BYTES = 4096
+
+
+class ChannelPublic(BaseModel):
+    id: UUID
+    name: str
+    name_ciphertext: str | None = None
+    type: ChannelType
+    position: int
+    is_private: bool
+    federation_access: FederationAccessType
+    current_key_epoch: int
+    theme_tag: str | None = None
+    scene_id: str | None = None
+    max_occupants: int
+    occupant_count: int = 0
+    created_at: datetime
+
+
+class CreateChannelRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: Annotated[str, Field(min_length=1, max_length=100)]
+    name_ciphertext: str | None = None
+    type: ChannelType
+    position: int = Field(default=0, ge=0, le=10_000)
+    is_private: bool = False
+    federation_access: FederationAccessType = "local_only"
+    theme_tag: str | None = Field(default=None, max_length=64)
+    scene_id: str | None = Field(default=None, max_length=64)
+    max_occupants: int = Field(default=16, ge=2, le=16)
+    member_ids: list[UUID] = Field(default_factory=list, max_length=512)
+    creator_device_id: UUID | None = None
+
+
+class EpochPublic(BaseModel):
+    epoch: int
+    created_by_device_id: UUID
+    rotation_reason: str
+    created_at: datetime
+
+
+class ChannelEpochsResponse(BaseModel):
+    channel_id: UUID
+    current_key_epoch: int
+    epochs: list[EpochPublic]
+
+
+class CreateEpochRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    epoch: Annotated[int, Field(ge=1)]
+    sender_device_id: UUID
+    rotation_reason: Annotated[str, Field(min_length=1, max_length=64)] = "manual"
+
+
+class EnvelopeItemInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    recipient_device_id: UUID
+    kem_ciphertext: str
+    wrapped_cek: str
+    sender_sig: str
+
+
+class UploadEnvelopesRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    epoch: Annotated[int, Field(ge=1)]
+    sender_device_id: UUID
+    envelopes: Annotated[
+        list[EnvelopeItemInput], Field(min_length=1, max_length=_MAX_ENVELOPE_BATCH)
+    ]
+
+
+class UploadEnvelopesResponse(BaseModel):
+    channel_id: UUID
+    epoch: int
+    stored_count: int
+
+
+class EnvelopePublic(BaseModel):
+    channel_id: UUID
+    epoch: int
+    sender_device_id: UUID
+    sender_ik_sig_pub: str
+    recipient_device_id: UUID
+    kem_ciphertext: str
+    wrapped_cek: str
+    sender_sig: str
+    created_at: datetime
+
+
+def _channel_to_public(row: Channel, *, occupant_count: int = 0) -> ChannelPublic:
+    return ChannelPublic(
+        id=row.id,
+        name=row.name,
+        name_ciphertext=b64_encode(row.name_ciphertext) if row.name_ciphertext else None,
+        type=row.type,  # type: ignore[arg-type]
+        position=row.position,
+        is_private=row.is_private,
+        federation_access=row.federation_access,  # type: ignore[arg-type]
+        current_key_epoch=row.current_key_epoch,
+        theme_tag=row.theme_tag,
+        scene_id=row.scene_id,
+        max_occupants=row.max_occupants,
+        occupant_count=occupant_count,
+        created_at=row.created_at,
+    )
+
+
+async def ensure_channel_access(db: AsyncSession, channel_id: UUID, user_id: UUID) -> Channel:
+    """Load a channel and enforce membership checks for ``is_private`` channels."""
+    channel = await db.get(Channel, channel_id)
+    if channel is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Channel not found",
+        )
+    if channel.is_private:
+        membership = await db.get(ChannelMember, (channel.id, user_id))
+        if membership is None:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Not a member of this private channel",
+            )
+    return channel
+
+
+async def require_active_device(
+    db: AsyncSession, user_id: UUID, device_id: UUID
+) -> UserIdentityKey:
+    """Verify that ``device_id`` belongs to ``user_id`` and has not been revoked."""
+    key_row = (
+        await db.execute(
+            select(UserIdentityKey).where(
+                UserIdentityKey.user_id == user_id,
+                UserIdentityKey.device_id == device_id,
+                UserIdentityKey.revoked_at.is_(None),
+            )
+        )
+    ).scalar_one_or_none()
+    if key_row is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Active registered identity key not found for device",
+        )
+    return key_row
+
+
+@router.get("", response_model=list[ChannelPublic])
+async def list_channels(
+    request: Request,
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> list[ChannelPublic]:
+    member_channel_ids = select(ChannelMember.channel_id).where(
+        ChannelMember.user_id == auth.user.id
+    )
+    stmt = (
+        select(Channel)
+        .where(
+            (Channel.is_private.is_(False)) | (Channel.id.in_(member_channel_ids))
+        )
+        .order_by(Channel.position.asc(), Channel.created_at.asc())
+    )
+    rows = (await db.execute(stmt)).scalars().all()
+    room_state = getattr(request.app.state, "room_state", None)
+    return [
+        _channel_to_public(
+            row,
+            occupant_count=room_state.occupancy_count(row.id) if room_state is not None else 0,
+        )
+        for row in rows
+    ]
+
+
+@router.post("", response_model=ChannelPublic, status_code=status.HTTP_201_CREATED)
+async def create_channel(
+    payload: CreateChannelRequest,
+    auth: AuthContext = Depends(require_role("owner", "admin")),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> ChannelPublic:
+    name_ct: bytes | None = None
+    if payload.name_ciphertext is not None:
+        name_ct = decode_b64_bytes(
+            payload.name_ciphertext,
+            field_name="name_ciphertext",
+            min_len=1,
+            max_len=_MAX_NAME_CIPHERTEXT_BYTES,
+        )
+
+    if payload.creator_device_id is not None:
+        await require_active_device(db, auth.user.id, payload.creator_device_id)
+
+    scene_id = payload.scene_id
+    if payload.type == "campfire" and scene_id is None:
+        scene_id = "forest_camp_v1"
+
+    channel = Channel(
+        name=payload.name.strip(),
+        name_ciphertext=name_ct,
+        type=payload.type,
+        position=payload.position,
+        is_private=payload.is_private,
+        federation_access=payload.federation_access,
+        current_key_epoch=1,
+        theme_tag=payload.theme_tag,
+        scene_id=scene_id,
+        max_occupants=payload.max_occupants,
+    )
+    db.add(channel)
+    await db.flush()
+
+    member_set = set(payload.member_ids)
+    if payload.is_private:
+        member_set.add(auth.user.id)
+    for member_id in member_set:
+        db.add(ChannelMember(channel_id=channel.id, user_id=member_id))
+
+    if payload.creator_device_id is not None:
+        db.add(
+            ChannelKeyEpoch(
+                channel_id=channel.id,
+                epoch=1,
+                created_by_device_id=payload.creator_device_id,
+                rotation_reason="initial",
+            )
+        )
+
+    await db.commit()
+    await db.refresh(channel)
+    return _channel_to_public(channel)
+
+
+@router.get("/{channel_id}/epochs", response_model=ChannelEpochsResponse)
+async def list_channel_epochs(
+    channel_id: UUID,
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> ChannelEpochsResponse:
+    channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    rows = (
+        await db.execute(
+            select(ChannelKeyEpoch)
+            .where(ChannelKeyEpoch.channel_id == channel.id)
+            .order_by(ChannelKeyEpoch.epoch.asc())
+        )
+    ).scalars().all()
+    return ChannelEpochsResponse(
+        channel_id=channel.id,
+        current_key_epoch=channel.current_key_epoch,
+        epochs=[
+            EpochPublic(
+                epoch=row.epoch,
+                created_by_device_id=row.created_by_device_id,
+                rotation_reason=row.rotation_reason,
+                created_at=row.created_at,
+            )
+            for row in rows
+        ],
+    )
+
+
+@router.post(
+    "/{channel_id}/epochs",
+    response_model=EpochPublic,
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_channel_epoch(
+    channel_id: UUID,
+    payload: CreateEpochRequest,
+    request: Request,
+    auth: AuthContext = Depends(require_role("owner", "admin", "moderator")),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> EpochPublic:
+    check_rate_limit(
+        request,
+        "channel_epoch",
+        limit=10,
+        window_seconds=60,
+        extra_key=f"{auth.user.id}:{channel_id}",
+    )
+    channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    await require_active_device(db, auth.user.id, payload.sender_device_id)
+
+    # Allow bootstrapping epoch 1 metadata row for seeded channels that have none yet.
+    if payload.epoch == 1 and channel.current_key_epoch == 1:
+        existing_epoch_1 = await db.get(ChannelKeyEpoch, (channel.id, 1))
+        if existing_epoch_1 is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Epoch 1 already exists; advance strictly to current_key_epoch + 1",
+            )
+        epoch_row = ChannelKeyEpoch(
+            channel_id=channel.id,
+            epoch=1,
+            created_by_device_id=payload.sender_device_id,
+            rotation_reason=payload.rotation_reason,
+        )
+        db.add(epoch_row)
+        await db.commit()
+        await db.refresh(epoch_row)
+        return EpochPublic(
+            epoch=epoch_row.epoch,
+            created_by_device_id=epoch_row.created_by_device_id,
+            rotation_reason=epoch_row.rotation_reason,
+            created_at=epoch_row.created_at,
+        )
+
+    expected_next = channel.current_key_epoch + 1
+    if payload.epoch != expected_next:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Epoch must advance strictly monotonically to {expected_next}",
+        )
+
+    # Atomic compare-and-swap on current_key_epoch prevents fork races.
+    cas = await db.execute(
+        update(Channel)
+        .where(
+            Channel.id == channel.id,
+            Channel.current_key_epoch == channel.current_key_epoch,
+        )
+        .values(current_key_epoch=payload.epoch)
+    )
+    if cas.rowcount != 1:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Concurrent epoch rotation detected; refresh and retry",
+        )
+
+    epoch_row = ChannelKeyEpoch(
+        channel_id=channel.id,
+        epoch=payload.epoch,
+        created_by_device_id=payload.sender_device_id,
+        rotation_reason=payload.rotation_reason,
+    )
+    db.add(epoch_row)
+    await db.commit()
+    await db.refresh(epoch_row)
+    return EpochPublic(
+        epoch=epoch_row.epoch,
+        created_by_device_id=epoch_row.created_by_device_id,
+        rotation_reason=epoch_row.rotation_reason,
+        created_at=epoch_row.created_at,
+    )
+
+
+@router.post(
+    "/{channel_id}/envelopes",
+    response_model=UploadEnvelopesResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def upload_cek_envelopes(
+    channel_id: UUID,
+    payload: UploadEnvelopesRequest,
+    auth: AuthContext = Depends(require_role("owner", "admin", "moderator")),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> UploadEnvelopesResponse:
+    if payload.sender_device_id != auth.device_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="sender_device_id must match the authenticated device",
+        )
+    channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    sender_key = await require_active_device(db, auth.user.id, payload.sender_device_id)
+
+    epoch_row = await db.get(ChannelKeyEpoch, (channel.id, payload.epoch))
+    if epoch_row is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Channel epoch {payload.epoch} does not exist; create epoch first",
+        )
+
+    seen_recipients: set[UUID] = set()
+    to_insert: list[ChannelKeyEnvelope] = []
+
+    for item in payload.envelopes:
+        if item.recipient_device_id in seen_recipients:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Duplicate recipient_device_id in batch: {item.recipient_device_id}",
+            )
+        seen_recipients.add(item.recipient_device_id)
+
+        kem_ct = decode_b64_bytes(
+            item.kem_ciphertext,
+            field_name="kem_ciphertext",
+            exact_len=HYBRID_KEM_CT_LEN,
+        )
+        wrapped_cek = decode_b64_bytes(
+            item.wrapped_cek,
+            field_name="wrapped_cek",
+            min_len=_MIN_WRAPPED_CEK_BYTES,
+            max_len=_MAX_WRAPPED_CEK_BYTES,
+        )
+        sender_sig = decode_b64_bytes(
+            item.sender_sig,
+            field_name="sender_sig",
+            exact_len=HYBRID_SIG_LEN,
+        )
+
+        # Verify Hybrid Ed25519+ML-DSA-65 signature over canonical CEK envelope payload.
+        aad = build_cek_envelope_aad(
+            str(channel.id),
+            payload.epoch,
+            str(payload.sender_device_id),
+            str(item.recipient_device_id),
+        )
+        sig_payload = aad + b"|" + kem_ct + wrapped_cek
+        if not await sig_verify_async(
+            sender_key.ik_sig_pub,
+            sig_payload,
+            sender_sig,
+            domain_prefix=CEK_ENVELOPE_SIG_DOMAIN,
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Invalid sender_sig for recipient device {item.recipient_device_id}",
+            )
+
+        # Confirm recipient device exists and is active.
+        recipient_key = (
+            await db.execute(
+                select(UserIdentityKey).where(
+                    UserIdentityKey.device_id == item.recipient_device_id,
+                    UserIdentityKey.revoked_at.is_(None),
+                )
+            )
+        ).scalar_one_or_none()
+        if recipient_key is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Active recipient device not found: {item.recipient_device_id}",
+            )
+        if channel.is_private:
+            rec_member = await db.get(ChannelMember, (channel.id, recipient_key.user_id))
+            if rec_member is None:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Recipient device does not belong to a member of this private channel",
+                )
+
+        existing_env = await db.get(
+            ChannelKeyEnvelope, (channel.id, payload.epoch, item.recipient_device_id)
+        )
+        if existing_env is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f"Envelope already exists for epoch {payload.epoch} "
+                    f"and device {item.recipient_device_id}"
+                ),
+            )
+
+        to_insert.append(
+            ChannelKeyEnvelope(
+                channel_id=channel.id,
+                epoch=payload.epoch,
+                recipient_device_id=item.recipient_device_id,
+                sender_device_id=payload.sender_device_id,
+                kem_ciphertext=kem_ct,
+                wrapped_cek=wrapped_cek,
+                sender_sig=sender_sig,
+            )
+        )
+
+    db.add_all(to_insert)
+    await db.commit()
+    return UploadEnvelopesResponse(
+        channel_id=channel.id,
+        epoch=payload.epoch,
+        stored_count=len(to_insert),
+    )
+
+
+@router.get("/{channel_id}/envelopes/me", response_model=list[EnvelopePublic])
+async def get_my_envelopes(
+    channel_id: UUID,
+    device_id: UUID | None = None,
+    epoch: int | None = Query(default=None, ge=1),
+    since_epoch: int | None = Query(default=None, ge=1),
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> list[EnvelopePublic]:
+    channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    target_device_id = device_id or auth.device_id
+
+    # Enforce that callers can only fetch envelopes addressed to their own device.
+    own_device = (
+        await db.execute(
+            select(UserIdentityKey.id).where(
+                UserIdentityKey.user_id == auth.user.id,
+                UserIdentityKey.device_id == target_device_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if own_device is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Cannot fetch key envelopes for another user's device",
+        )
+
+    stmt = (
+        select(ChannelKeyEnvelope, UserIdentityKey.ik_sig_pub)
+        .join(
+            UserIdentityKey,
+            UserIdentityKey.device_id == ChannelKeyEnvelope.sender_device_id,
+        )
+        .where(
+            ChannelKeyEnvelope.channel_id == channel.id,
+            ChannelKeyEnvelope.recipient_device_id == target_device_id,
+        )
+    )
+    if epoch is not None:
+        stmt = stmt.where(ChannelKeyEnvelope.epoch == epoch)
+    elif since_epoch is not None:
+        stmt = stmt.where(ChannelKeyEnvelope.epoch >= since_epoch)
+    stmt = stmt.order_by(ChannelKeyEnvelope.epoch.asc())
+
+    rows = (await db.execute(stmt)).all()
+    return [
+        EnvelopePublic(
+            channel_id=env.channel_id,
+            epoch=env.epoch,
+            sender_device_id=env.sender_device_id,
+            sender_ik_sig_pub=b64_encode(sender_ik_pub),
+            recipient_device_id=env.recipient_device_id,
+            kem_ciphertext=b64_encode(env.kem_ciphertext),
+            wrapped_cek=b64_encode(env.wrapped_cek),
+            sender_sig=b64_encode(env.sender_sig),
+            created_at=env.created_at,
+        )
+        for env, sender_ik_pub in rows
+    ]

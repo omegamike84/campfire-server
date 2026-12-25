@@ -20,6 +20,11 @@ room:
   max_participants: 16
   empty_timeout: 300
 
+webhook:
+  api_key: devkey
+  urls:
+    - http://api:8000/api/v1/webhooks/livekit
+
 logging:
   level: info
   json: true

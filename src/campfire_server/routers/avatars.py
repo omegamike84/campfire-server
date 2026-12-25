@@ -1,0 +1,223 @@
+"""Modular avatar preset recipe storage with strict schema & hex tint validation."""
+
+from __future__ import annotations
+
+import json
+import re
+from datetime import datetime
+from typing import Annotated, Literal
+from uuid import UUID, uuid4
+
+from fastapi import APIRouter, Depends, HTTPException, status
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+from sqlalchemy import func, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from campfire_server.db.models import AvatarPreset
+from campfire_server.security.deps import AuthContext, get_current_auth, get_db
+
+router = APIRouter(prefix="/api/v1/avatars/presets", tags=["avatars"])
+
+_IDENT_RE = re.compile(r"^[a-zA-Z0-9_.-]{1,64}$")
+_ASSET_ID_RE = re.compile(r"^(?!/)[a-zA-Z0-9_./-]{0,128}$")
+_HEX_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
+_MAX_RECIPE_BYTES = 16 * 1024
+_MAX_PRESETS_PER_USER = 32
+
+
+class AvatarRecipe(BaseModel):
+    """Strict allowlisted modular avatar recipe (``schema_version == 1``)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: Literal[1]
+    rig: Annotated[str, Field(min_length=1, max_length=64)]
+    archetype: Annotated[str, Field(min_length=1, max_length=64)]
+    slots: dict[str, str] = Field(default_factory=dict, max_length=32)
+    tints: dict[str, str] = Field(default_factory=dict, max_length=32)
+
+    @field_validator("rig", "archetype")
+    @classmethod
+    def _validate_ident(cls, value: str) -> str:
+        if not _IDENT_RE.fullmatch(value):
+            raise ValueError("Must contain only alphanumeric characters, '_', '.', or '-'")
+        return value
+
+    @field_validator("slots")
+    @classmethod
+    def _validate_slots(cls, value: dict[str, str]) -> dict[str, str]:
+        for slot_name, asset_id in value.items():
+            if not _IDENT_RE.fullmatch(slot_name):
+                raise ValueError(f"Invalid slot name: {slot_name!r}")
+            if ".." in asset_id or "://" in asset_id or not _ASSET_ID_RE.fullmatch(asset_id):
+                raise ValueError(f"Invalid asset id for slot {slot_name!r}")
+        return value
+
+    @field_validator("tints")
+    @classmethod
+    def _validate_tints(cls, value: dict[str, str]) -> dict[str, str]:
+        normalized: dict[str, str] = {}
+        for tint_name, hex_color in value.items():
+            if not _IDENT_RE.fullmatch(tint_name):
+                raise ValueError(f"Invalid tint key: {tint_name!r}")
+            if not _HEX_COLOR_RE.fullmatch(hex_color):
+                raise ValueError(
+                    f"Tint {tint_name!r} must be a strict '#RRGGBB' hex color"
+                )
+            normalized[tint_name] = hex_color.upper()
+        return normalized
+
+
+class AvatarPresetInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: Annotated[str, Field(min_length=1, max_length=64)]
+    theme_tag: str | None = Field(default=None, max_length=64)
+    recipe_json: AvatarRecipe
+    is_default: bool = False
+
+
+class AvatarPresetPublic(BaseModel):
+    id: UUID
+    name: str
+    theme_tag: str | None
+    recipe_json: dict[str, object]
+    is_default: bool
+    created_at: datetime
+    updated_at: datetime
+
+
+def _preset_to_public(row: AvatarPreset) -> AvatarPresetPublic:
+    return AvatarPresetPublic(
+        id=row.id,
+        name=row.name,
+        theme_tag=row.theme_tag,
+        recipe_json=dict(row.recipe_json),
+        is_default=row.is_default,
+        created_at=row.created_at,
+        updated_at=row.updated_at,
+    )
+
+
+def _dump_checked_recipe(recipe: AvatarRecipe) -> dict[str, object]:
+    dumped = recipe.model_dump()
+    if len(json.dumps(dumped).encode("utf-8")) > _MAX_RECIPE_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="recipe_json exceeds 16 KiB limit",
+        )
+    return dumped
+
+
+@router.get("", response_model=list[AvatarPresetPublic])
+async def list_avatar_presets(
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> list[AvatarPresetPublic]:
+    rows = (
+        await db.execute(
+            select(AvatarPreset)
+            .where(AvatarPreset.user_id == auth.user.id)
+            .order_by(AvatarPreset.created_at.asc())
+        )
+    ).scalars().all()
+    return [_preset_to_public(row) for row in rows]
+
+
+@router.post("", response_model=AvatarPresetPublic, status_code=status.HTTP_201_CREATED)
+async def create_avatar_preset(
+    payload: AvatarPresetInput,
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> AvatarPresetPublic:
+    recipe_dict = _dump_checked_recipe(payload.recipe_json)
+    existing_count = (
+        await db.execute(
+            select(func.count())
+            .select_from(AvatarPreset)
+            .where(AvatarPreset.user_id == auth.user.id)
+        )
+    ).scalar_one()
+    if existing_count >= _MAX_PRESETS_PER_USER:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Maximum of {_MAX_PRESETS_PER_USER} avatar presets per user reached",
+        )
+    if payload.is_default:
+        await db.execute(
+            update(AvatarPreset)
+            .where(AvatarPreset.user_id == auth.user.id, AvatarPreset.is_default.is_(True))
+            .values(is_default=False)
+        )
+    preset = AvatarPreset(
+        id=uuid4(),
+        user_id=auth.user.id,
+        name=payload.name.strip(),
+        theme_tag=payload.theme_tag,
+        recipe_json=recipe_dict,
+        is_default=payload.is_default,
+    )
+    db.add(preset)
+    if payload.is_default:
+        auth.user.default_avatar_preset_id = preset.id
+    await db.commit()
+    await db.refresh(preset)
+    return _preset_to_public(preset)
+
+
+@router.put("/{preset_id}", response_model=AvatarPresetPublic)
+async def upsert_avatar_preset(
+    preset_id: UUID,
+    payload: AvatarPresetInput,
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> AvatarPresetPublic:
+    recipe_dict = _dump_checked_recipe(payload.recipe_json)
+    preset = await db.get(AvatarPreset, preset_id)
+    if preset is not None and preset.user_id != auth.user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Cannot modify another user's avatar preset",
+        )
+
+    if payload.is_default:
+        await db.execute(
+            update(AvatarPreset)
+            .where(AvatarPreset.user_id == auth.user.id, AvatarPreset.is_default.is_(True))
+            .values(is_default=False)
+        )
+
+    if preset is None:
+        existing_count = (
+            await db.execute(
+                select(func.count())
+                .select_from(AvatarPreset)
+                .where(AvatarPreset.user_id == auth.user.id)
+            )
+        ).scalar_one()
+        if existing_count >= _MAX_PRESETS_PER_USER:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Maximum of {_MAX_PRESETS_PER_USER} avatar presets per user reached",
+            )
+        preset = AvatarPreset(
+            id=preset_id,
+            user_id=auth.user.id,
+            name=payload.name.strip(),
+            theme_tag=payload.theme_tag,
+            recipe_json=recipe_dict,
+            is_default=payload.is_default,
+        )
+        db.add(preset)
+    else:
+        preset.name = payload.name.strip()
+        preset.theme_tag = payload.theme_tag
+        preset.recipe_json = recipe_dict
+        preset.is_default = payload.is_default
+
+    if payload.is_default:
+        auth.user.default_avatar_preset_id = preset.id
+
+    await db.commit()
+    await db.refresh(preset)
+    return _preset_to_public(preset)

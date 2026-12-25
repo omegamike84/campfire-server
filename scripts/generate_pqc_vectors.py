@@ -9,6 +9,7 @@ HKDF-SHA384 / Argon2id derivations against Python-generated PQ outputs.
 
 from __future__ import annotations
 
+import argparse
 import json
 from pathlib import Path
 
@@ -18,6 +19,8 @@ from campfire_server.pqc import (
     ARGON2_PARALLELISM,
     ARGON2_TIME_COST,
     AUTH_SECRET_INFO,
+    CEK_ENVELOPE_AAD_PREFIX,
+    CEK_ENVELOPE_SIG_DOMAIN,
     HYBRID_KEM_CT_LEN,
     HYBRID_KEM_PRIV_LEN,
     HYBRID_KEM_PUB_LEN,
@@ -30,12 +33,20 @@ from campfire_server.pqc import (
     MSG_SIG_DOMAIN,
     OBJ_KEY_INFO_PREFIX,
     PQC_SUITE_VERSION,
+    RECOVERY_AUTH_INFO,
+    RECOVERY_RESET_SIG_DOMAIN,
+    RECOVERY_VAULT_INFO,
     VAULT_KEY_INFO,
+    aead_decrypt,
+    aead_encrypt,
+    build_cek_envelope_aad,
     build_message_aad,
+    build_recovery_reset_message,
     decrypt_message,
     derive_mek,
     derive_object_key,
     derive_password_keys,
+    derive_recovery_keys,
     encrypt_message,
     get_pqc_backend,
     kem_decapsulate,
@@ -51,7 +62,112 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_OUTPUT = REPO_ROOT / "tests" / "vectors" / "pqc_v1_vectors.json"
 
 
-def generate_vectors() -> dict[str, object]:
+def _build_recovery_kdf_vector() -> dict[str, object]:
+    recovery_key_utf8 = (
+        "amber birch cedar drift ember flint grove haven "
+        "inlet juniper kettle lantern moss north oak pine "
+        "quartz ridge spruce trail umber valley willow yoke"
+    )
+    recovery_salt = bytes.fromhex("ffeeddccbbaa99887766554433221100")
+    rec_keys = derive_recovery_keys(recovery_key_utf8.encode("utf-8"), recovery_salt)
+    return {
+        "recovery_key_utf8": recovery_key_utf8,
+        "salt_hex": recovery_salt.hex(),
+        "argon2id_params": {
+            "memory_kib": ARGON2_MEMORY_KIB,
+            "time_cost": ARGON2_TIME_COST,
+            "parallelism": ARGON2_PARALLELISM,
+            "hash_len": ARGON2_HASH_LEN,
+        },
+        "recovery_auth_info_utf8": RECOVERY_AUTH_INFO.decode("ascii"),
+        "recovery_vault_info_utf8": RECOVERY_VAULT_INFO.decode("ascii"),
+        "recovery_reset_sig_domain_utf8": RECOVERY_RESET_SIG_DOMAIN.decode("ascii"),
+        "master_hex": rec_keys.master.hex(),
+        "recovery_auth_secret_hex": rec_keys.recovery_auth_secret.hex(),
+        "recovery_vault_key_hex": rec_keys.recovery_vault_key.hex(),
+        "reset_challenge_sample": {
+            "challenge_id": "01950000-0000-7000-8000-0000000000cc",
+            "challenge_nonce_b64": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=",
+            "new_auth_salt_b64": "AAECAwQFBgcICQoLDA0ODw==",
+            "new_auth_secret_b64": "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=",
+            "message_utf8": build_recovery_reset_message(
+                "01950000-0000-7000-8000-0000000000cc",
+                "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=",
+                "AAECAwQFBgcICQoLDA0ODw==",
+                "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=",
+            ).decode("utf-8"),
+        },
+    }
+
+
+def _build_cek_envelope_vector(
+    *,
+    cek: bytes,
+    channel_id: str,
+    dk_kem_pub: bytes,
+    dk_kem_priv: bytes,
+    kem_ct: bytes,
+    shared_secret: bytes,
+    ik_sig_pub: bytes,
+    ik_sig_priv: bytes,
+) -> dict[str, object]:
+    if kem_decapsulate(dk_kem_priv, kem_ct, dk_kem_pub) != shared_secret:
+        raise RuntimeError("Hybrid KEM shared secret mismatch while building cek_envelope vector")
+
+    epoch = 1
+    sender_device_id = "01950000-0000-7000-8000-0000000000d1"
+    recipient_device_id = "01950000-0000-7000-8000-0000000000d2"
+    wrap_nonce = bytes.fromhex("102030405060708090a0b0c0")
+
+    aad = build_cek_envelope_aad(channel_id, epoch, sender_device_id, recipient_device_id)
+    wrapped_ct = aead_encrypt(shared_secret, wrap_nonce, cek, aad)
+    wrapped_cek = wrap_nonce + wrapped_ct
+    if aead_decrypt(shared_secret, wrap_nonce, wrapped_ct, aad) != cek:
+        raise RuntimeError("CEK envelope AEAD round-trip mismatch")
+
+    sig_payload = aad + b"|" + kem_ct + wrapped_cek
+    sender_sig = sig_sign(ik_sig_priv, sig_payload, domain_prefix=CEK_ENVELOPE_SIG_DOMAIN)
+    if not sig_verify(ik_sig_pub, sig_payload, sender_sig, domain_prefix=CEK_ENVELOPE_SIG_DOMAIN):
+        raise RuntimeError("CEK envelope signature verification failed")
+
+    return {
+        "aad_prefix_utf8": CEK_ENVELOPE_AAD_PREFIX.decode("ascii"),
+        "sig_domain_prefix_utf8": CEK_ENVELOPE_SIG_DOMAIN.decode("ascii"),
+        "channel_id": channel_id,
+        "epoch": epoch,
+        "sender_device_id": sender_device_id,
+        "recipient_device_id": recipient_device_id,
+        "cek_hex": cek.hex(),
+        "kem_ciphertext_hex": kem_ct.hex(),
+        "shared_secret_hex": shared_secret.hex(),
+        "wrap_nonce_hex": wrap_nonce.hex(),
+        "aad_utf8": aad.decode("utf-8"),
+        "aad_hex": aad.hex(),
+        "wrapped_cek_hex": wrapped_cek.hex(),
+        "sender_sig_hex": sender_sig.hex(),
+    }
+
+
+def generate_vectors(*, existing: dict[str, object] | None = None) -> dict[str, object]:
+    if existing is not None:
+        vectors = dict(existing)
+        kem = vectors["hybrid_kem"]
+        sig = vectors["hybrid_sig"]
+        aead_sec = vectors["aead_message"]
+        assert isinstance(kem, dict) and isinstance(sig, dict) and isinstance(aead_sec, dict)
+        vectors["recovery_kdf"] = _build_recovery_kdf_vector()
+        vectors["cek_envelope"] = _build_cek_envelope_vector(
+            cek=bytes.fromhex(aead_sec["cek_hex"]),
+            channel_id=aead_sec["root_message"]["channel_id"],
+            dk_kem_pub=bytes.fromhex(kem["dk_kem_pub_hex"]),
+            dk_kem_priv=bytes.fromhex(kem["dk_kem_priv_hex"]),
+            kem_ct=bytes.fromhex(kem["kem_ciphertext_hex"]),
+            shared_secret=bytes.fromhex(kem["shared_secret_hex"]),
+            ik_sig_pub=bytes.fromhex(sig["ik_sig_pub_hex"]),
+            ik_sig_priv=bytes.fromhex(sig["ik_sig_priv_hex"]),
+        )
+        return vectors
+
     backend = get_pqc_backend()
 
     # 1. Hybrid KEM (X25519 + ML-KEM-768)
@@ -213,11 +329,34 @@ def generate_vectors() -> dict[str, object]:
             "auth_secret_hex": pw_keys.auth_secret.hex(),
             "vault_key_hex": pw_keys.vault_key.hex(),
         },
+        "recovery_kdf": _build_recovery_kdf_vector(),
+        "cek_envelope": _build_cek_envelope_vector(
+            cek=cek,
+            channel_id=channel_id,
+            dk_kem_pub=kem_kp.public_key,
+            dk_kem_priv=kem_kp.private_key,
+            kem_ct=kem_ct,
+            shared_secret=kem_ss,
+            ik_sig_pub=sig_kp.public_key,
+            ik_sig_priv=sig_kp.private_key,
+        ),
     }
 
 
 def main() -> None:
-    vectors = generate_vectors()
+    parser = argparse.ArgumentParser(description="Generate or extend CampfireCrypto v1 vectors")
+    parser.add_argument(
+        "--full-regen",
+        action="store_true",
+        help="Regenerate fresh random KEM/Sig keypairs instead of preserving existing vectors",
+    )
+    args = parser.parse_args()
+
+    existing: dict[str, object] | None = None
+    if not args.full_regen and DEFAULT_OUTPUT.exists():
+        existing = json.loads(DEFAULT_OUTPUT.read_text(encoding="utf-8"))
+
+    vectors = generate_vectors(existing=existing)
     DEFAULT_OUTPUT.parent.mkdir(parents=True, exist_ok=True)
     DEFAULT_OUTPUT.write_text(json.dumps(vectors, indent=2) + "\n", encoding="utf-8")
     print(f"Wrote verified CampfireCrypto v1 vectors to {DEFAULT_OUTPUT}")

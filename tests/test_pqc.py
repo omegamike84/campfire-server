@@ -13,6 +13,8 @@ from campfire_server.pqc import (
     AES256GCM_KEY_LEN,
     AES256GCM_NONCE_LEN,
     AES256GCM_TAG_LEN,
+    CEK_ENVELOPE_AAD_PREFIX,
+    CEK_ENVELOPE_SIG_DOMAIN,
     FINGERPRINT_SHA384_LEN,
     HYBRID_KEM_CT_LEN,
     HYBRID_KEM_PRIV_LEN,
@@ -23,16 +25,22 @@ from campfire_server.pqc import (
     HYBRID_SIG_PUB_LEN,
     MSG_SIG_DOMAIN,
     PQC_SUITE_VERSION,
+    RECOVERY_AUTH_INFO,
+    RECOVERY_RESET_SIG_DOMAIN,
+    RECOVERY_VAULT_INFO,
     X25519_PUB_LEN,
     PqcDecryptionError,
     aead_decrypt,
     aead_encrypt,
+    build_cek_envelope_aad,
     build_message_aad,
+    build_recovery_reset_message,
     decrypt_message,
     decrypt_server_secret,
     derive_mek,
     derive_object_key,
     derive_password_keys,
+    derive_recovery_keys,
     encrypt_message,
     encrypt_server_secret,
     get_pqc_backend,
@@ -321,6 +329,38 @@ class TestPasswordKdfAndServerSecrets:
         with pytest.raises(PqcDecryptionError):
             decrypt_server_secret(master, "livekit_webhook", _flip_byte(blob, -1))
 
+    def test_recovery_kdf_domain_separation_from_password_kdf(self) -> None:
+        salt = os.urandom(16)
+        secret = b"same-input-entropy-bytes"
+        pw_keys = derive_password_keys(secret, salt)
+        rec_keys = derive_recovery_keys(secret, salt)
+
+        assert rec_keys.master == pw_keys.master
+        assert rec_keys.recovery_auth_secret != pw_keys.auth_secret
+        assert rec_keys.recovery_vault_key != pw_keys.vault_key
+        assert rec_keys.recovery_auth_secret != rec_keys.recovery_vault_key
+
+        stored = hash_auth_secret(rec_keys.recovery_auth_secret)
+        assert verify_auth_secret(stored, rec_keys.recovery_auth_secret) is True
+        assert verify_auth_secret(stored, rec_keys.recovery_vault_key) is False
+
+    def test_cek_envelope_aad_and_recovery_reset_message_validation(self) -> None:
+        aad = build_cek_envelope_aad("ch-1", 3, "dev-a", "dev-b")
+        assert aad == b"campfire-cek-env-aad-v1|ch-1|3|dev-a|dev-b"
+        with pytest.raises(ValueError):
+            build_cek_envelope_aad("ch-1", 0, "dev-a", "dev-b")
+        with pytest.raises(ValueError):
+            build_cek_envelope_aad("ch|1", 1, "dev-a", "dev-b")
+        with pytest.raises(ValueError):
+            build_cek_envelope_aad("ch-1", 1, "", "dev-b")
+
+        msg = build_recovery_reset_message("cid", "nonce==", "salt==", "secret==")
+        assert msg == b"cid|nonce==|salt==|secret=="
+        with pytest.raises(ValueError):
+            build_recovery_reset_message("c|id", "nonce==", "salt==", "secret==")
+        with pytest.raises(ValueError):
+            build_recovery_reset_message("cid", "", "salt==", "secret==")
+
 
 class TestCrossLanguageVectors:
     def test_pqc_v1_vectors_file_verifies_completely(self) -> None:
@@ -413,3 +453,59 @@ class TestCrossLanguageVectors:
         assert derived_pw.master.hex() == pw["master_hex"]
         assert derived_pw.auth_secret.hex() == pw["auth_secret_hex"]
         assert derived_pw.vault_key.hex() == pw["vault_key_hex"]
+
+        # 6. Deterministic Argon2id + HKDF-SHA384 recovery KDF vector
+        rec = vec["recovery_kdf"]
+        assert rec["recovery_auth_info_utf8"].encode("ascii") == RECOVERY_AUTH_INFO
+        assert rec["recovery_vault_info_utf8"].encode("ascii") == RECOVERY_VAULT_INFO
+        assert rec["recovery_reset_sig_domain_utf8"].encode("ascii") == RECOVERY_RESET_SIG_DOMAIN
+        derived_rec = derive_recovery_keys(
+            rec["recovery_key_utf8"].encode("utf-8"),
+            bytes.fromhex(rec["salt_hex"]),
+            memory_kib=rec["argon2id_params"]["memory_kib"],
+            time_cost=rec["argon2id_params"]["time_cost"],
+            parallelism=rec["argon2id_params"]["parallelism"],
+        )
+        assert derived_rec.master.hex() == rec["master_hex"]
+        assert derived_rec.recovery_auth_secret.hex() == rec["recovery_auth_secret_hex"]
+        assert derived_rec.recovery_vault_key.hex() == rec["recovery_vault_key_hex"]
+        sample = rec["reset_challenge_sample"]
+        assert (
+            build_recovery_reset_message(
+                sample["challenge_id"],
+                sample["challenge_nonce_b64"],
+                sample["new_auth_salt_b64"],
+                sample["new_auth_secret_b64"],
+            ).decode("utf-8")
+            == sample["message_utf8"]
+        )
+
+        # 7. Deterministic Hybrid-KEM wrapped CEK envelope vector
+        env = vec["cek_envelope"]
+        assert env["aad_prefix_utf8"].encode("ascii") == CEK_ENVELOPE_AAD_PREFIX
+        assert env["sig_domain_prefix_utf8"].encode("ascii") == CEK_ENVELOPE_SIG_DOMAIN
+        env_aad = build_cek_envelope_aad(
+            env["channel_id"],
+            env["epoch"],
+            env["sender_device_id"],
+            env["recipient_device_id"],
+        )
+        assert env_aad.hex() == env["aad_hex"]
+        env_ct = bytes.fromhex(env["kem_ciphertext_hex"])
+        env_ss = kem_decapsulate(dk_priv, env_ct, dk_pub)
+        assert env_ss.hex() == env["shared_secret_hex"]
+        wrapped_cek = bytes.fromhex(env["wrapped_cek_hex"])
+        wrap_nonce = wrapped_cek[:AES256GCM_NONCE_LEN]
+        assert wrap_nonce.hex() == env["wrap_nonce_hex"]
+        unwrapped_cek = aead_decrypt(env_ss, wrap_nonce, wrapped_cek[AES256GCM_NONCE_LEN:], env_aad)
+        assert unwrapped_cek.hex() == env["cek_hex"]
+        env_sig_payload = env_aad + b"|" + env_ct + wrapped_cek
+        assert (
+            sig_verify(
+                ik_pub,
+                env_sig_payload,
+                bytes.fromhex(env["sender_sig_hex"]),
+                domain_prefix=CEK_ENVELOPE_SIG_DOMAIN,
+            )
+            is True
+        )

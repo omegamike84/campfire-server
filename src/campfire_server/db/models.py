@@ -1,0 +1,504 @@
+"""SQLAlchemy 2.x zero-knowledge schema models (Phase 1 + Day-1 seams).
+
+ZERO-PLAINTEXT INVARIANT:
+- ``messages`` contains NO plaintext body column — only ``nonce``, ``ciphertext``,
+  and ``sender_sig``.
+- ``user_key_backups`` stores only opaque client-encrypted vault blobs.
+- ``user_identity_keys.device_label_ciphertext`` stores only ciphertext labels.
+- ``users.email_ciphertext`` and ``moderation_logs.notes_encrypted`` store only ciphertext.
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from typing import Any
+from uuid import UUID, uuid4
+
+from sqlalchemy import (
+    JSON,
+    BigInteger,
+    Boolean,
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    ForeignKeyConstraint,
+    Index,
+    Integer,
+    LargeBinary,
+    String,
+    func,
+    text,
+)
+from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import UUID as PG_UUID
+from sqlalchemy.orm import Mapped, mapped_column
+
+from campfire_server.db.base import Base
+
+_UUID = PG_UUID(as_uuid=True)
+_JSONB = JSONB().with_variant(JSON(), "sqlite")
+
+
+def _utcnow() -> datetime:
+    return datetime.now(UTC)
+
+
+class ServerSettings(Base):
+    """Singleton server configuration row (``id = 1``)."""
+
+    __tablename__ = "server_settings"
+    __table_args__ = (CheckConstraint("id = 1", name="singleton_id"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
+    community_name: Mapped[str] = mapped_column(String(120), nullable=False)
+    max_upload_bytes: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=50 * 1024 * 1024
+    )
+    user_quota_bytes: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=2 * 1024 * 1024 * 1024
+    )
+    max_stream_bitrate_kbps: Mapped[int] = mapped_column(Integer, nullable=False, default=6000)
+    max_concurrent_streams: Mapped[int] = mapped_column(Integer, nullable=False, default=4)
+    require_invite: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=text("true")
+    )
+    require_mfa_for_staff: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    server_password_hash: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    server_sig_public_key: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    encrypted_server_secrets: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+
+    # Day-1 default-off Phase 9 seams
+    nexus_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    nexus_list_publicly: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    telemetry_opt_in: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=_utcnow,
+        onupdate=_utcnow,
+        server_default=func.now(),
+    )
+
+
+class User(Base):
+    """User account table preserving ``home_domain`` and ``is_bot`` from Day 1."""
+
+    __tablename__ = "users"
+    __table_args__ = (
+        CheckConstraint(
+            "role IN ('owner','admin','moderator','member')",
+            name="role_valid",
+        ),
+        CheckConstraint(
+            "status IN ('pending_claim','active','banned')",
+            name="status_valid",
+        ),
+        CheckConstraint(
+            "status = 'pending_claim' OR password_hash IS NOT NULL",
+            name="password_hash_required_when_active",
+        ),
+        CheckConstraint(
+            "status = 'pending_claim' OR recovery_salt IS NOT NULL",
+            name="recovery_salt_required_when_active",
+        ),
+        CheckConstraint(
+            "status = 'pending_claim' OR recovery_auth_hash IS NOT NULL",
+            name="recovery_auth_hash_required_when_active",
+        ),
+        CheckConstraint("username = lower(username)", name="username_lowercase"),
+    )
+
+    id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
+    username: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    home_domain: Mapped[str] = mapped_column(String(255), nullable=False)
+    auth_salt: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    password_hash: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    recovery_salt: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    recovery_auth_hash: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    display_name: Mapped[str] = mapped_column(String(64), nullable=False)
+    role: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="member", server_default=text("'member'")
+    )
+    status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="active", server_default=text("'active'")
+    )
+    is_bot: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    mfa_enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    totp_secret_enc: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    mfa_last_used_step: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    email_ciphertext: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    email_lookup_hmac: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    default_avatar_preset_id: Mapped[UUID | None] = mapped_column(_UUID, nullable=True)
+    is_banned: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+
+
+class UserMfaBackupCode(Base):
+    """Single-use hashed TOTP MFA recovery codes."""
+
+    __tablename__ = "user_mfa_backup_codes"
+
+    id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
+    user_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    code_hash: Mapped[str] = mapped_column(String(255), nullable=False)
+    used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+
+
+class UserIdentityKey(Base):
+    """Per-device Hybrid Post-Quantum public key directory entries."""
+
+    __tablename__ = "user_identity_keys"
+
+    id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
+    user_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    device_id: Mapped[UUID] = mapped_column(_UUID, nullable=False, unique=True, index=True)
+    device_label_ciphertext: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    ik_sig_pub: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    dk_kem_pub: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    device_self_sig: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    fingerprint_sha384: Mapped[str] = mapped_column(String(96), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class UserKeyBackup(Base):
+    """Opaque client-encrypted password- and recovery-wrapped PQ key vaults."""
+
+    __tablename__ = "user_key_backups"
+
+    user_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    kdf_params_json: Mapped[dict[str, Any]] = mapped_column(_JSONB, nullable=False)
+    password_wrapped_vault: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    recovery_wrapped_vault: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    vault_version: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default=text("1")
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=_utcnow,
+        onupdate=_utcnow,
+        server_default=func.now(),
+    )
+
+
+class Session(Base):
+    """Active/rotated refresh-token sessions with family-level reuse detection."""
+
+    __tablename__ = "sessions"
+
+    id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
+    user_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    device_id: Mapped[UUID] = mapped_column(_UUID, nullable=False, index=True)
+    refresh_token_hash: Mapped[str] = mapped_column(String(96), nullable=False, unique=True)
+    token_family_id: Mapped[UUID] = mapped_column(_UUID, nullable=False, index=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_seen_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+
+
+class AccountClaimToken(Base):
+    """One-time onboarding claim tokens for admin-provisioned ``pending_claim`` accounts."""
+
+    __tablename__ = "account_claim_tokens"
+
+    id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
+    user_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    token_hash: Mapped[str] = mapped_column(String(96), nullable=False, unique=True)
+    created_by_admin_id: Mapped[UUID | None] = mapped_column(
+        _UUID, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+
+
+class PasswordResetToken(Base):
+    """Single-use password reset tokens issued via CLI/admin or optional SMTP."""
+
+    __tablename__ = "password_reset_tokens"
+    __table_args__ = (CheckConstraint("source IN ('admin','smtp')", name="source_valid"),)
+
+    id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
+    user_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    source: Mapped[str] = mapped_column(String(16), nullable=False)
+    token_hash: Mapped[str] = mapped_column(String(96), nullable=False, unique=True)
+    created_by_admin_id: Mapped[UUID | None] = mapped_column(
+        _UUID, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+
+
+class RecoveryResetChallenge(Base):
+    """Short-lived single-use challenges for zero-SMTP Recovery-Key self-resets."""
+
+    __tablename__ = "recovery_reset_challenges"
+
+    id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
+    user_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    challenge_nonce: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+
+
+class Invite(Base):
+    """High-entropy server invite codes."""
+
+    __tablename__ = "invites"
+    __table_args__ = (
+        CheckConstraint(
+            "grants_role IN ('owner','admin','moderator','member')",
+            name="grants_role_valid",
+        ),
+        CheckConstraint("use_count >= 0", name="use_count_non_negative"),
+        CheckConstraint("max_uses IS NULL OR max_uses >= 1", name="max_uses_positive"),
+    )
+
+    code: Mapped[str] = mapped_column(String(128), primary_key=True)
+    created_by: Mapped[UUID | None] = mapped_column(
+        _UUID, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    grants_role: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="member", server_default=text("'member'")
+    )
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    max_uses: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    use_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    revoked: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+
+
+class Channel(Base):
+    """Text, video, and 3D Campfire channels with Day-1 federation access seam."""
+
+    __tablename__ = "channels"
+    __table_args__ = (
+        CheckConstraint("type IN ('text','video','campfire')", name="type_valid"),
+        CheckConstraint(
+            "federation_access IN ('local_only','federated_public','federated_allowlist')",
+            name="federation_access_valid",
+        ),
+        CheckConstraint("current_key_epoch >= 1", name="current_key_epoch_positive"),
+        CheckConstraint("max_occupants BETWEEN 2 AND 16", name="max_occupants_bounds"),
+    )
+
+    id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
+    name: Mapped[str] = mapped_column(String(100), nullable=False)
+    name_ciphertext: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    type: Mapped[str] = mapped_column(String(16), nullable=False)
+    position: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    is_private: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    federation_access: Mapped[str] = mapped_column(
+        String(24),
+        nullable=False,
+        default="local_only",
+        server_default=text("'local_only'"),
+    )
+    current_key_epoch: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default=text("1")
+    )
+    theme_tag: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    scene_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    max_occupants: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=16, server_default=text("16")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+
+
+class ChannelMember(Base):
+    """Allowlist membership for ``is_private = true`` channels."""
+
+    __tablename__ = "channel_members"
+
+    channel_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("channels.id", ondelete="CASCADE"), primary_key=True
+    )
+    user_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    added_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+
+
+class ChannelKeyEpoch(Base):
+    """Per-channel cryptographic epoch history."""
+
+    __tablename__ = "channel_key_epochs"
+    __table_args__ = (CheckConstraint("epoch >= 1", name="epoch_positive"),)
+
+    channel_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("channels.id", ondelete="CASCADE"), primary_key=True
+    )
+    epoch: Mapped[int] = mapped_column(Integer, primary_key=True)
+    created_by_device_id: Mapped[UUID] = mapped_column(_UUID, nullable=False)
+    rotation_reason: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+
+
+class ChannelKeyEnvelope(Base):
+    """Hybrid KEM (`X25519 + ML-KEM-768`) wrapped `CEK` envelopes per device & epoch."""
+
+    __tablename__ = "channel_key_envelopes"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["channel_id", "epoch"],
+            ["channel_key_epochs.channel_id", "channel_key_epochs.epoch"],
+            ondelete="CASCADE",
+            name="fk_channel_key_envelopes_epoch",
+        ),
+    )
+
+    channel_id: Mapped[UUID] = mapped_column(_UUID, primary_key=True)
+    epoch: Mapped[int] = mapped_column(Integer, primary_key=True)
+    recipient_device_id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, index=True)
+    sender_device_id: Mapped[UUID] = mapped_column(_UUID, nullable=False)
+    kem_ciphertext: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    wrapped_cek: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    sender_sig: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+
+
+class Message(Base):
+    """Zero-plaintext encrypted message envelopes (NO plaintext column)."""
+
+    __tablename__ = "messages"
+    __table_args__ = (
+        CheckConstraint("epoch >= 1", name="epoch_positive"),
+        CheckConstraint("message_type IN ('default','poll','system')", name="message_type_valid"),
+        Index("ix_messages_channel_created_desc", "channel_id", text("created_at DESC")),
+    )
+
+    id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
+    channel_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("channels.id", ondelete="CASCADE"), nullable=False
+    )
+    author_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("users.id", ondelete="RESTRICT"), nullable=False, index=True
+    )
+    sender_device_id: Mapped[UUID] = mapped_column(_UUID, nullable=False)
+    epoch: Mapped[int] = mapped_column(Integer, nullable=False)
+    reply_to_id: Mapped[UUID | None] = mapped_column(_UUID, nullable=True)
+    message_type: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="default", server_default=text("'default'")
+    )
+    nonce: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    ciphertext: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    sender_sig: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    edited_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+
+
+class AvatarPreset(Base):
+    """Saved modular avatar recipe presets per user."""
+
+    __tablename__ = "avatar_presets"
+
+    id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
+    user_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    name: Mapped[str] = mapped_column(String(64), nullable=False)
+    theme_tag: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    recipe_json: Mapped[dict[str, Any]] = mapped_column(_JSONB, nullable=False)
+    is_default: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=_utcnow,
+        onupdate=_utcnow,
+        server_default=func.now(),
+    )
+
+
+class ModerationLog(Base):
+    """Append-only moderation and security audit log (notes encrypted at rest)."""
+
+    __tablename__ = "moderation_logs"
+
+    id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
+    action: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    actor_id: Mapped[UUID | None] = mapped_column(
+        _UUID, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    target_user_id: Mapped[UUID | None] = mapped_column(
+        _UUID, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    channel_id: Mapped[UUID | None] = mapped_column(
+        _UUID, ForeignKey("channels.id", ondelete="SET NULL"), nullable=True
+    )
+    notes_encrypted: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )

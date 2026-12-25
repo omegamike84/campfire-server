@@ -1,0 +1,61 @@
+"""Security helpers: JWT tokens, opaque tokens, rate limiting, and FastAPI dependencies."""
+
+from campfire_server.security.deps import (
+    AuthContext,
+    get_current_auth,
+    get_current_user,
+    get_db,
+    require_role,
+)
+from campfire_server.security.rate_limit import (
+    SlidingWindowRateLimiter,
+    check_rate_limit,
+    get_client_ip,
+    reset_rate_limits,
+)
+from campfire_server.security.tokens import (
+    DEFAULT_KDF_PARAMS,
+    DEVICE_SELF_SIG_DOMAIN,
+    DUMMY_AUTH_SALT_PURPOSE,
+    JWT_ACCESS_PURPOSE,
+    JWT_ALGORITHM,
+    b64_encode,
+    build_device_self_sig_message,
+    compute_dummy_auth_salt,
+    create_access_token,
+    decode_b64_bytes,
+    derive_jwt_signing_key,
+    ensure_utc,
+    generate_opaque_token,
+    hash_opaque_token,
+    validate_kdf_params,
+    verify_access_token,
+)
+
+__all__ = [
+    "DEFAULT_KDF_PARAMS",
+    "DEVICE_SELF_SIG_DOMAIN",
+    "DUMMY_AUTH_SALT_PURPOSE",
+    "JWT_ACCESS_PURPOSE",
+    "JWT_ALGORITHM",
+    "AuthContext",
+    "SlidingWindowRateLimiter",
+    "b64_encode",
+    "build_device_self_sig_message",
+    "check_rate_limit",
+    "compute_dummy_auth_salt",
+    "create_access_token",
+    "decode_b64_bytes",
+    "derive_jwt_signing_key",
+    "ensure_utc",
+    "generate_opaque_token",
+    "get_client_ip",
+    "get_current_auth",
+    "get_current_user",
+    "get_db",
+    "hash_opaque_token",
+    "require_role",
+    "reset_rate_limits",
+    "validate_kdf_params",
+    "verify_access_token",
+]

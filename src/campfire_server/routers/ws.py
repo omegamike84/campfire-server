@@ -1,0 +1,203 @@
+"""Realtime App WebSocket endpoint with strict first-frame JWT authentication.
+
+SECURITY INVARIANT:
+- JWT access tokens are NEVER permitted in WebSocket query strings.
+- Clients must send ``{"type": "auth", "token": "<access_jwt>"}`` within 5 seconds.
+- Unauthenticated, expired, banned, or revoked connections are closed with ``4401``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from datetime import UTC, datetime
+from uuid import UUID
+
+import jwt
+from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from sqlalchemy import select
+
+from campfire_server.config import Settings
+from campfire_server.db.models import Session, User, UserIdentityKey
+from campfire_server.security.tokens import ensure_utc, verify_access_token
+from campfire_server.ws_hub import VALID_PRESENCE_STATES, AppWsHub, WsConnection
+
+router = APIRouter(tags=["ws"])
+
+logger = logging.getLogger("campfire_server.routers.ws")
+
+WS_AUTH_TIMEOUT_SECONDS = 5.0
+WS_CLOSE_UNAUTHORIZED = 4401
+_FORBIDDEN_QUERY_PARAMS = ("token", "access_token", "jwt", "auth")
+
+
+async def _authenticate_ws(
+    websocket: WebSocket,
+) -> tuple[UUID, UUID, str, float] | None:
+    """Wait up to 5s for the first-frame auth message and verify token + session state."""
+    try:
+        raw_text = await asyncio.wait_for(
+            websocket.receive_text(),
+            timeout=WS_AUTH_TIMEOUT_SECONDS,
+        )
+    except (TimeoutError, WebSocketDisconnect, RuntimeError):
+        return None
+
+    try:
+        msg = json.loads(raw_text)
+    except json.JSONDecodeError:
+        return None
+
+    if not isinstance(msg, dict) or msg.get("type") != "auth":
+        return None
+
+    token = msg.get("token")
+    if not isinstance(token, str) or not token.strip():
+        return None
+
+    settings: Settings = websocket.app.state.settings
+    try:
+        claims = verify_access_token(
+            secret_key_bytes=settings.secret_key_bytes,
+            token=token.strip(),
+        )
+        user_id = UUID(str(claims["sub"]))
+        device_id = UUID(str(claims["did"]))
+        session_id = UUID(str(claims["sid"]))
+        jti = str(claims["jti"])
+        exp_ts = float(claims["exp"])
+    except (jwt.PyJWTError, ValueError, KeyError, TypeError):
+        return None
+
+    session_factory = getattr(websocket.app.state, "db_session_factory", None)
+    if session_factory is None:
+        return None
+
+    now = datetime.now(UTC)
+    async with session_factory() as db:
+        user = await db.get(User, user_id)
+        if user is None or user.is_banned or user.status != "active":
+            return None
+
+        session_row = (
+            await db.execute(
+                select(Session.revoked_at, Session.expires_at).where(
+                    Session.id == session_id,
+                    Session.user_id == user.id,
+                    Session.device_id == device_id,
+                )
+            )
+        ).first()
+        if (
+            session_row is None
+            or session_row[0] is not None
+            or ensure_utc(session_row[1]) <= now
+        ):
+            return None
+
+        # Fail closed: require active, registered device key.
+        key_row = (
+            await db.execute(
+                select(UserIdentityKey.revoked_at).where(
+                    UserIdentityKey.user_id == user.id,
+                    UserIdentityKey.device_id == device_id,
+                )
+            )
+        ).first()
+        if key_row is None or key_row[0] is not None:
+            return None
+
+    return user_id, device_id, jti, exp_ts
+
+
+@router.websocket("/api/v1/ws")
+async def app_websocket(websocket: WebSocket) -> None:
+    """Authenticated realtime event channel (ciphertext messages, presence, rooms)."""
+    # Reject query-string tokens immediately before accepting the auth session.
+    for param in _FORBIDDEN_QUERY_PARAMS:
+        if param in websocket.query_params:
+            await websocket.accept()
+            await websocket.close(
+                code=WS_CLOSE_UNAUTHORIZED,
+                reason="Query-string tokens are forbidden; send first-frame auth",
+            )
+            return
+
+    await websocket.accept()
+
+    auth_result = await _authenticate_ws(websocket)
+    if auth_result is None:
+        try:
+            await websocket.close(code=WS_CLOSE_UNAUTHORIZED, reason="Unauthorized")
+        except Exception as exc:
+            logger.debug(
+                "websocket already closed on unauthorized reject",
+                extra={"error": type(exc).__name__},
+            )
+        return
+
+    user_id, device_id, jti, exp_ts = auth_result
+    hub: AppWsHub = websocket.app.state.ws_hub
+    conn: WsConnection
+    conn, became_online = hub.register(websocket, user_id, device_id, jti)
+
+    try:
+        await websocket.send_json(
+            {
+                "type": "auth_ok",
+                "user_id": str(user_id),
+                "device_id": str(device_id),
+                "presence": hub.get_presence(user_id),
+            }
+        )
+        if became_online:
+            await hub.broadcast_all(
+                "presence_update",
+                {"user_id": str(user_id), "status": "online"},
+            )
+
+        while True:
+            remaining = exp_ts - datetime.now(UTC).timestamp()
+            if remaining <= 0:
+                await websocket.close(code=WS_CLOSE_UNAUTHORIZED, reason="Token expired")
+                return
+            try:
+                raw = await asyncio.wait_for(websocket.receive_text(), timeout=remaining)
+            except TimeoutError:
+                await websocket.close(code=WS_CLOSE_UNAUTHORIZED, reason="Token expired")
+                return
+            try:
+                frame = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(frame, dict):
+                continue
+
+            frame_type = frame.get("type")
+            if frame_type == "ping":
+                await websocket.send_json(
+                    {"type": "pong", "ts": datetime.now(UTC).isoformat()}
+                )
+            elif frame_type == "presence":
+                status_val = frame.get("status")
+                if (
+                    isinstance(status_val, str)
+                    and status_val in VALID_PRESENCE_STATES
+                    and hub.set_presence(user_id, status_val)
+                ):
+                    await hub.broadcast_all(
+                        "presence_update",
+                        {"user_id": str(user_id), "status": status_val},
+                    )
+    except WebSocketDisconnect:
+        pass
+    except RuntimeError:
+        pass
+    finally:
+        went_offline = hub.unregister(conn)
+        if went_offline:
+            await hub.broadcast_all(
+                "presence_update",
+                {"user_id": str(user_id), "status": "offline"},
+            )

@@ -21,6 +21,14 @@
 		-Server
 	}
 
+	# LiveKit webhooks are strictly internal to the Docker network.
+	@webhooks {
+		path /api/v1/webhooks /api/v1/webhooks/*
+	}
+	handle @webhooks {
+		respond "Forbidden" 403
+	}
+
 	@api_paths {
 		path /api/* /healthz
 	}

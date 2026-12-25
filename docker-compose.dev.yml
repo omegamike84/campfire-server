@@ -17,6 +17,29 @@ services:
       livekit:
         condition: service_started
     networks:
+      campfire_net:
+        ipv4_address: 172.28.0.10
+
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-campfire}
+      POSTGRES_USER: ${POSTGRES_USER:-campfire}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-campfire}
+    volumes:
+      - campfire_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U ${POSTGRES_USER:-campfire} -d ${POSTGRES_DB:-campfire}",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    networks:
       - campfire_net
 
   api:
@@ -30,15 +53,20 @@ services:
       CAMPFIRE_SECRET_KEY: ${CAMPFIRE_SECRET_KEY:-00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff}
       CAMPFIRE_DEV_MODE: ${CAMPFIRE_DEV_MODE:-true}
       CAMPFIRE_SERVER_KEY_PATH: /data/server_identity.key.enc
+      CAMPFIRE_DATABASE_URL: ${CAMPFIRE_DATABASE_URL:-postgresql+psycopg://campfire:campfire@postgres:5432/campfire}
       CAMPFIRE_LIVEKIT_INTERNAL_URL: http://livekit:7880
       CAMPFIRE_LIVEKIT_PUBLIC_URL: ${CAMPFIRE_LIVEKIT_PUBLIC_URL:-wss://localhost/livekit}
       CAMPFIRE_LIVEKIT_API_KEY: ${CAMPFIRE_LIVEKIT_API_KEY:-devkey}
       CAMPFIRE_LIVEKIT_API_SECRET: ${CAMPFIRE_LIVEKIT_API_SECRET:-devsecret-campfire-phase0-change-me-32chars}
+      FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-172.28.0.10}
       CAMPFIRE_LOG_LEVEL: ${CAMPFIRE_LOG_LEVEL:-INFO}
     volumes:
       - campfire_api_data:/data
     depends_on:
-      - livekit
+      postgres:
+        condition: service_healthy
+      livekit:
+        condition: service_started
     healthcheck:
       test:
         [
@@ -69,8 +97,12 @@ services:
 networks:
   campfire_net:
     driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24
 
 volumes:
   caddy_data:
   caddy_config:
   campfire_api_data:
+  campfire_pg_data:

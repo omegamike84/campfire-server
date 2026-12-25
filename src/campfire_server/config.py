@@ -47,6 +47,7 @@ class Settings(BaseSettings):
     min_client_version: str = Field(default=MIN_CLIENT_VERSION)
 
     community_name: str = Field(default="Campfire Community", min_length=1, max_length=120)
+    home_domain: str = Field(default="campfire.local", min_length=1, max_length=255)
     require_invite: bool = Field(default=True)
     scene_ids: list[str] = Field(default_factory=lambda: list(DEFAULT_SCENE_IDS))
     capabilities: list[str] = Field(default_factory=lambda: list(DEFAULT_CAPABILITIES))
@@ -60,6 +61,15 @@ class Settings(BaseSettings):
 
     # Phase 0 development-only LiveKit token endpoint; MUST stay False in production.
     dev_mode: bool = Field(default=False)
+
+    # Database & Auth Token TTLs (Phase 1)
+    database_url: str = Field(
+        default="postgresql+psycopg://campfire:campfire@postgres:5432/campfire"
+    )
+    jwt_access_ttl_seconds: int = Field(default=900, ge=60, le=3600)
+    jwt_refresh_ttl_days: int = Field(default=30, ge=1, le=365)
+    recovery_challenge_ttl_seconds: int = Field(default=600, ge=60, le=3600)
+    room_manifests_dir: Path | None = Field(default=None)
 
     # LiveKit SFU settings
     livekit_internal_url: str | None = Field(default=None)

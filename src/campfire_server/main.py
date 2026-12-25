@@ -1,10 +1,16 @@
-"""Phase 0 Minimal FastAPI Spike for campfire-server.
+"""FastAPI application factory for campfire-server (Phase 0 + Phase 1).
 
-Exposes:
+Core endpoints:
 - ``GET /api/v1/info`` — pre-auth server discovery & Hybrid Ed25519+ML-DSA-65 identity key
 - ``GET /healthz`` — service & LiveKit reachability probe (zero secret leakage)
 - ``POST /api/v1/dev/livekit-token`` — Phase 0 dev-only 10-minute LiveKit JWT minter
   (registered ONLY when ``CAMPFIRE_DEV_MODE=true``)
+- ``/api/v1/auth/*`` — registration, login-challenge, login, refresh rotation, recovery, admin-reset
+- ``/api/v1/keys/*``, ``/api/v1/users/{id}/keys``, ``/api/v1/channels/{id}/keys`` — PQ key directory
+- ``/api/v1/channels/*`` — channels, monotonic epochs, and PQ-wrapped CEK envelopes
+- ``/api/v1/channels/{id}/messages`` — zero-plaintext ciphertext-only messages
+- ``/api/v1/avatars/presets`` — strict allowlisted modular avatar recipes
+- ``/api/v1/invites`` — owner/admin invite management
 """
 
 from __future__ import annotations
@@ -16,15 +22,19 @@ import re
 from contextlib import asynccontextmanager
 from datetime import timedelta
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
 import httpx
 from fastapi import FastAPI, HTTPException, Response, status
 from livekit import api as livekit_api
 from pydantic import BaseModel, Field
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncEngine
 
 from campfire_server.config import Settings
+from campfire_server.db.bootstrap import ensure_server_initialized
+from campfire_server.db.session import create_engine_and_sessionmaker
 from campfire_server.logging_config import configure_logging
 from campfire_server.pqc import (
     HYBRID_SIG_PRIV_LEN,
@@ -37,6 +47,25 @@ from campfire_server.pqc import (
     sig_keygen,
     sig_public_from_private,
 )
+from campfire_server.rooms import (
+    LiveKitService,
+    LiveKitServiceProtocol,
+    RoomManifestRegistry,
+    RoomStateManager,
+)
+from campfire_server.routers import (
+    auth,
+    avatars,
+    channels,
+    invites,
+    keys,
+    messages,
+    rooms,
+    webhooks,
+    ws,
+)
+from campfire_server.security.rate_limit import SlidingWindowRateLimiter
+from campfire_server.ws_hub import AppWsHub
 
 logger = logging.getLogger("campfire_server")
 
@@ -142,8 +171,16 @@ async def _probe_livekit_health(
         return "unreachable"
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
-    """Construct the Phase 0 FastAPI application."""
+def create_app(
+    settings: Settings | None = None,
+    *,
+    session_factory: Any = None,
+    livekit_service: LiveKitServiceProtocol | None = None,
+    room_manifests: RoomManifestRegistry | None = None,
+    room_state: RoomStateManager | None = None,
+    ws_hub: AppWsHub | None = None,
+) -> FastAPI:
+    """Construct the FastAPI application with optional injected services."""
     cfg = settings or Settings()
     configure_logging(cfg.log_level)
 
@@ -153,21 +190,42 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     server_pub_b64 = base64.b64encode(server_identity.public_key).decode("ascii")
     server_fp_hex = sig_fingerprint_sha384(server_identity.public_key).hex()
 
+    db_engine: AsyncEngine | None = None
+    active_session_factory = session_factory
+    if active_session_factory is None and "database_url" in cfg.model_fields_set:
+        db_engine, active_session_factory = create_engine_and_sessionmaker(cfg.database_url)
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        if active_session_factory is not None:
+            try:
+                async with active_session_factory() as db_session:
+                    await ensure_server_initialized(
+                        db_session, cfg, server_identity.public_key
+                    )
+            except (SQLAlchemyError, OSError) as exc:
+                logger.warning(
+                    "database bootstrap skipped at startup; run migrations if pending",
+                    extra={"error": type(exc).__name__},
+                )
+
         async with httpx.AsyncClient() as http_client:
             app.state.http_client = http_client
             logger.info(
-                "campfire-server Phase 0 started",
+                "campfire-server started",
                 extra={
                     "server_version": cfg.server_version,
                     "pqc_suite_version": PQC_SUITE_VERSION,
                     "openssl_version": backend.version,
                     "server_sig_fingerprint_sha384": server_fp_hex,
                     "dev_mode": cfg.dev_mode,
+                    "db_configured": active_session_factory is not None,
                 },
             )
             yield
+
+        if db_engine is not None:
+            await db_engine.dispose()
 
     app = FastAPI(
         title="Campfire Server",
@@ -181,6 +239,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.server_identity = server_identity
     app.state.server_sig_public_key_b64 = server_pub_b64
     app.state.server_sig_fingerprint_sha384 = server_fp_hex
+    app.state.db_engine = db_engine
+    app.state.db_session_factory = active_session_factory
+    app.state.rate_limiter = SlidingWindowRateLimiter()
+    app.state.room_manifests = room_manifests or RoomManifestRegistry(cfg.room_manifests_dir)
+    app.state.room_state = room_state or RoomStateManager()
+    app.state.ws_hub = ws_hub or AppWsHub()
+    app.state.livekit_service = livekit_service or LiveKitService(cfg)
 
     @app.get("/api/v1/info", response_model=ServerInfoResponse, tags=["discovery"])
     async def get_server_info() -> ServerInfoResponse:
@@ -223,6 +288,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             status=overall,
             checks=HealthChecks(app="ok", livekit=lk_status),
         )
+
+    # Register Phase 1 REST & WebSocket routers.
+    app.include_router(auth.router)
+    app.include_router(keys.router)
+    app.include_router(channels.router)
+    app.include_router(messages.router)
+    app.include_router(rooms.router)
+    app.include_router(webhooks.router)
+    app.include_router(ws.router)
+    app.include_router(avatars.router)
+    app.include_router(invites.router)
 
     if cfg.dev_mode:
 

@@ -1,0 +1,124 @@
+# Campfire Self-Hosted Production / Friend-Hostable Docker Compose (V1)
+# Multi-arch: linux/amd64 + linux/arm64
+# Supports VPS (public domain ACME), Tailscale, and LAN deployment modes.
+#
+# Quick start:
+#   1. cp .env.example .env
+#   2. Replace ALL placeholder secrets (CAMPFIRE_SECRET_KEY, POSTGRES_PASSWORD,
+#      CAMPFIRE_LIVEKIT_API_KEY, CAMPFIRE_LIVEKIT_API_SECRET) and set CAMPFIRE_DOMAIN.
+#   3. Ensure livekit.yaml webhook api_key matches CAMPFIRE_LIVEKIT_API_KEY.
+#   4. docker compose up -d --build
+#   5. docker compose exec api alembic upgrade head
+
+services:
+  caddy:
+    image: caddy:2.10.2-alpine
+    restart: unless-stopped
+    environment:
+      CAMPFIRE_DOMAIN: ${CAMPFIRE_DOMAIN:?Set CAMPFIRE_DOMAIN in .env}
+    ports:
+      - "${CAMPFIRE_BIND_ADDR:-0.0.0.0}:${CAMPFIRE_HTTP_PORT:-80}:80/tcp"
+      - "${CAMPFIRE_BIND_ADDR:-0.0.0.0}:${CAMPFIRE_HTTPS_PORT:-443}:443/tcp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      api:
+        condition: service_healthy
+      livekit:
+        condition: service_started
+    networks:
+      campfire_net:
+        ipv4_address: 172.28.0.10
+
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-campfire}
+      POSTGRES_USER: ${POSTGRES_USER:-campfire}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - campfire_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U ${POSTGRES_USER:-campfire} -d ${POSTGRES_DB:-campfire}",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    networks:
+      - campfire_net
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      CAMPFIRE_COMMUNITY_NAME: ${CAMPFIRE_COMMUNITY_NAME:-Campfire Community}
+      CAMPFIRE_REQUIRE_INVITE: ${CAMPFIRE_REQUIRE_INVITE:-true}
+      CAMPFIRE_SECRET_KEY: ${CAMPFIRE_SECRET_KEY:?Set CAMPFIRE_SECRET_KEY in .env (openssl rand -hex 32)}
+      CAMPFIRE_DEV_MODE: "false"
+      CAMPFIRE_SERVER_KEY_PATH: /data/server_identity.key.enc
+      CAMPFIRE_DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-campfire}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-campfire}
+      CAMPFIRE_JWT_ACCESS_TTL_SECONDS: ${CAMPFIRE_JWT_ACCESS_TTL_SECONDS:-900}
+      CAMPFIRE_JWT_REFRESH_TTL_DAYS: ${CAMPFIRE_JWT_REFRESH_TTL_DAYS:-30}
+      CAMPFIRE_LIVEKIT_INTERNAL_URL: http://livekit:7880
+      CAMPFIRE_LIVEKIT_PUBLIC_URL: ${CAMPFIRE_LIVEKIT_PUBLIC_URL:-wss://${CAMPFIRE_DOMAIN}/livekit}
+      CAMPFIRE_LIVEKIT_API_KEY: ${CAMPFIRE_LIVEKIT_API_KEY:?Set CAMPFIRE_LIVEKIT_API_KEY in .env}
+      CAMPFIRE_LIVEKIT_API_SECRET: ${CAMPFIRE_LIVEKIT_API_SECRET:?Set CAMPFIRE_LIVEKIT_API_SECRET in .env}
+      FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-172.28.0.10}
+      CAMPFIRE_LOG_LEVEL: ${CAMPFIRE_LOG_LEVEL:-INFO}
+    volumes:
+      - campfire_api_data:/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+      livekit:
+        condition: service_started
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python3",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2)",
+        ]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+    networks:
+      - campfire_net
+
+  livekit:
+    image: livekit/livekit-server:v1.14.0
+    restart: unless-stopped
+    command: --config /etc/livekit.yaml
+    environment:
+      LIVEKIT_KEYS: "${CAMPFIRE_LIVEKIT_API_KEY:?Set CAMPFIRE_LIVEKIT_API_KEY in .env}: ${CAMPFIRE_LIVEKIT_API_SECRET:?Set CAMPFIRE_LIVEKIT_API_SECRET in .env}"
+    ports:
+      - "${CAMPFIRE_LIVEKIT_TCP_PORT:-7881}:7881/tcp"
+      - "${CAMPFIRE_LIVEKIT_UDP_PORT:-7882}:7882/udp"
+    volumes:
+      - ./livekit.yaml:/etc/livekit.yaml:ro
+    networks:
+      - campfire_net
+
+networks:
+  campfire_net:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24
+
+volumes:
+  caddy_data:
+  caddy_config:
+  campfire_api_data:
+  campfire_pg_data:

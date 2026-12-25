@@ -15,11 +15,13 @@ No custom cryptographic primitives are implemented here.
 
 from __future__ import annotations
 
+import asyncio
 import ctypes
 import ctypes.util
 import hashlib
 import os
 import threading
+import weakref
 from dataclasses import dataclass
 from typing import Final
 
@@ -102,6 +104,9 @@ MSG_SIG_DOMAIN: Final[bytes] = b"campfire-msg-sig-v1|"
 MEK_INFO_PREFIX: Final[bytes] = b"campfire-livekit-e2ee-v1|"
 AUTH_SECRET_INFO: Final[bytes] = b"campfire-auth-v1"
 VAULT_KEY_INFO: Final[bytes] = b"campfire-vault-v1"
+RECOVERY_AUTH_INFO: Final[bytes] = b"campfire-recovery-auth-v1"
+RECOVERY_VAULT_INFO: Final[bytes] = b"campfire-recovery-vault-v1"
+RECOVERY_RESET_SIG_DOMAIN: Final[bytes] = b"campfire-recovery-reset-v1|"
 CEK_ENVELOPE_AAD_PREFIX: Final[bytes] = b"campfire-cek-env-aad-v1|"
 CEK_ENVELOPE_SIG_DOMAIN: Final[bytes] = b"campfire-cek-env-sig-v1|"
 SERVER_SECRET_INFO_PREFIX: Final[bytes] = b"campfire-server-secret-v1|"
@@ -142,6 +147,15 @@ class PasswordDerivedKeys:
     master: bytes  # 32 B
     auth_secret: bytes  # 32 B (sent over PQ TLS to server, re-hashed with Argon2id)
     vault_key: bytes  # 32 B (never leaves client)
+
+
+@dataclass(frozen=True, slots=True)
+class RecoveryDerivedKeys:
+    """Client-side Argon2id + HKDF-SHA384 separated recovery auth and vault keys."""
+
+    master: bytes  # 32 B
+    recovery_auth_secret: bytes  # 32 B (sent over PQ TLS to server, re-hashed with Argon2id)
+    recovery_vault_key: bytes  # 32 B (never leaves client)
 
 
 @dataclass(frozen=True, slots=True)
@@ -886,6 +900,53 @@ def build_message_aad(
     )
 
 
+def build_cek_envelope_aad(
+    channel_id: str | bytes,
+    epoch: int,
+    sender_device_id: str | bytes,
+    recipient_device_id: str | bytes,
+) -> bytes:
+    """Build canonical AES-256-GCM AAD for a wrapped channel epoch key (CEK) envelope."""
+    if epoch < 1:
+        raise ValueError(f"epoch must be >= 1, got {epoch}")
+    ch = _to_utf8_no_pipe(channel_id, "channel_id")
+    sender = _to_utf8_no_pipe(sender_device_id, "sender_device_id")
+    recipient = _to_utf8_no_pipe(recipient_device_id, "recipient_device_id")
+    if not ch or not sender or not recipient:
+        raise ValueError(
+            "channel_id, sender_device_id, and recipient_device_id must be non-empty"
+        )
+    return (
+        CEK_ENVELOPE_AAD_PREFIX
+        + ch
+        + b"|"
+        + str(epoch).encode("ascii")
+        + b"|"
+        + sender
+        + b"|"
+        + recipient
+    )
+
+
+def build_recovery_reset_message(
+    challenge_id: str | bytes,
+    challenge_nonce_b64: str | bytes,
+    new_auth_salt_b64: str | bytes,
+    new_auth_secret_b64: str | bytes,
+) -> bytes:
+    """Build canonical message signed with ``IK_sig`` (prefix ``RECOVERY_RESET_SIG_DOMAIN``)."""
+    ch_id = _to_utf8_no_pipe(challenge_id, "challenge_id")
+    nonce_b64 = _to_utf8_no_pipe(challenge_nonce_b64, "challenge_nonce_b64")
+    salt_b64 = _to_utf8_no_pipe(new_auth_salt_b64, "new_auth_salt_b64")
+    secret_b64 = _to_utf8_no_pipe(new_auth_secret_b64, "new_auth_secret_b64")
+    if not ch_id or not nonce_b64 or not salt_b64 or not secret_b64:
+        raise ValueError(
+            "challenge_id, challenge_nonce_b64, new_auth_salt_b64, and "
+            "new_auth_secret_b64 must be non-empty"
+        )
+    return ch_id + b"|" + nonce_b64 + b"|" + salt_b64 + b"|" + secret_b64
+
+
 def aead_encrypt(
     key: bytes,
     nonce: bytes,
@@ -986,15 +1047,14 @@ def derive_mek(cek: bytes, channel_id: str | bytes, epoch: int) -> bytes:
 # ---------------------------------------------------------------------------
 
 
-def derive_password_keys(
-    password_bytes: bytes,
+def _derive_argon2id_master(
+    secret_bytes: bytes,
     salt: bytes,
     *,
     memory_kib: int = ARGON2_MEMORY_KIB,
     time_cost: int = ARGON2_TIME_COST,
     parallelism: int = ARGON2_PARALLELISM,
-) -> PasswordDerivedKeys:
-    """Derive separated ``auth_secret`` and ``vault_key`` from a password or recovery key."""
+) -> bytes:
     if len(salt) != ARGON2_SALT_LEN:
         raise ValueError(f"Argon2id salt must be {ARGON2_SALT_LEN} bytes, got {len(salt)}")
     if not (ARGON2_MIN_MEMORY_KIB <= memory_kib <= ARGON2_MAX_MEMORY_KIB):
@@ -1012,14 +1072,32 @@ def derive_password_keys(
             f"Argon2id parallelism must be in "
             f"[{ARGON2_MIN_PARALLELISM}, {ARGON2_MAX_PARALLELISM}], got {parallelism}"
         )
-    master = hash_secret_raw(
-        secret=password_bytes,
+    return hash_secret_raw(
+        secret=secret_bytes,
         salt=salt,
         time_cost=time_cost,
         memory_cost=memory_kib,
         parallelism=parallelism,
         hash_len=ARGON2_HASH_LEN,
         type=Argon2Type.ID,
+    )
+
+
+def derive_password_keys(
+    password_bytes: bytes,
+    salt: bytes,
+    *,
+    memory_kib: int = ARGON2_MEMORY_KIB,
+    time_cost: int = ARGON2_TIME_COST,
+    parallelism: int = ARGON2_PARALLELISM,
+) -> PasswordDerivedKeys:
+    """Derive separated ``auth_secret`` and ``vault_key`` from a password."""
+    master = _derive_argon2id_master(
+        password_bytes,
+        salt,
+        memory_kib=memory_kib,
+        time_cost=time_cost,
+        parallelism=parallelism,
     )
     auth_secret = hkdf_sha384(
         ikm=master, salt=b"", info=AUTH_SECRET_INFO, length=ARGON2_HASH_LEN
@@ -1030,6 +1108,35 @@ def derive_password_keys(
     return PasswordDerivedKeys(master=master, auth_secret=auth_secret, vault_key=vault_key)
 
 
+def derive_recovery_keys(
+    recovery_key_bytes: bytes,
+    salt: bytes,
+    *,
+    memory_kib: int = ARGON2_MEMORY_KIB,
+    time_cost: int = ARGON2_TIME_COST,
+    parallelism: int = ARGON2_PARALLELISM,
+) -> RecoveryDerivedKeys:
+    """Derive separated ``recovery_auth_secret`` and ``recovery_vault_key`` from a Recovery Key."""
+    master = _derive_argon2id_master(
+        recovery_key_bytes,
+        salt,
+        memory_kib=memory_kib,
+        time_cost=time_cost,
+        parallelism=parallelism,
+    )
+    recovery_auth_secret = hkdf_sha384(
+        ikm=master, salt=b"", info=RECOVERY_AUTH_INFO, length=ARGON2_HASH_LEN
+    )
+    recovery_vault_key = hkdf_sha384(
+        ikm=master, salt=b"", info=RECOVERY_VAULT_INFO, length=ARGON2_HASH_LEN
+    )
+    return RecoveryDerivedKeys(
+        master=master,
+        recovery_auth_secret=recovery_auth_secret,
+        recovery_vault_key=recovery_vault_key,
+    )
+
+
 _SERVER_AUTH_HASHER = argon2.PasswordHasher(
     time_cost=ARGON2_TIME_COST,
     memory_cost=ARGON2_MEMORY_KIB,
@@ -1038,6 +1145,22 @@ _SERVER_AUTH_HASHER = argon2.PasswordHasher(
     salt_len=ARGON2_SALT_LEN,
     type=Argon2Type.ID,
 )
+
+
+_MAX_PLAIN_PASSWORD_BYTES: Final[int] = 1024
+_ARGON2_MAX_CONCURRENT: Final[int] = 4
+_ARGON2_SEMAPHORES: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _get_argon2_semaphore() -> asyncio.Semaphore:
+    loop = asyncio.get_running_loop()
+    sem = _ARGON2_SEMAPHORES.get(loop)
+    if sem is None:
+        sem = asyncio.Semaphore(_ARGON2_MAX_CONCURRENT)
+        _ARGON2_SEMAPHORES[loop] = sem
+    return sem
 
 
 def hash_auth_secret(auth_secret: bytes) -> str:
@@ -1061,6 +1184,63 @@ def verify_auth_secret(stored_hash: str, auth_secret: bytes) -> bool:
         argon2.exceptions.VerificationError,
     ):
         return False
+
+
+def hash_plain_password(password: str) -> str:
+    """Server-side Argon2id hash of a variable-length password (e.g. ``server_password``)."""
+    raw = password.encode("utf-8")
+    if not raw or len(raw) > _MAX_PLAIN_PASSWORD_BYTES:
+        raise ValueError(f"password must be 1..{_MAX_PLAIN_PASSWORD_BYTES} UTF-8 bytes")
+    return _SERVER_AUTH_HASHER.hash(raw)
+
+
+def verify_plain_password(stored_hash: str, password: str) -> bool:
+    """Verify a variable-length password (<= 1024 UTF-8 bytes) against an Argon2id PHC hash."""
+    raw = password.encode("utf-8")
+    if not raw or len(raw) > _MAX_PLAIN_PASSWORD_BYTES:
+        return False
+    try:
+        return _SERVER_AUTH_HASHER.verify(stored_hash, raw)
+    except (
+        argon2.exceptions.VerifyMismatchError,
+        argon2.exceptions.InvalidHashError,
+        argon2.exceptions.VerificationError,
+    ):
+        return False
+
+
+async def hash_auth_secret_async(auth_secret: bytes) -> str:
+    """Offload ``hash_auth_secret`` to a worker thread under a bounded Argon2id semaphore."""
+    async with _get_argon2_semaphore():
+        return await asyncio.to_thread(hash_auth_secret, auth_secret)
+
+
+async def verify_auth_secret_async(stored_hash: str, auth_secret: bytes) -> bool:
+    """Offload ``verify_auth_secret`` to a worker thread under a bounded Argon2id semaphore."""
+    async with _get_argon2_semaphore():
+        return await asyncio.to_thread(verify_auth_secret, stored_hash, auth_secret)
+
+
+async def hash_plain_password_async(password: str) -> str:
+    """Offload ``hash_plain_password`` to a worker thread under a bounded Argon2id semaphore."""
+    async with _get_argon2_semaphore():
+        return await asyncio.to_thread(hash_plain_password, password)
+
+
+async def verify_plain_password_async(stored_hash: str, password: str) -> bool:
+    """Offload ``verify_plain_password`` to a worker thread under a bounded Argon2id semaphore."""
+    async with _get_argon2_semaphore():
+        return await asyncio.to_thread(verify_plain_password, stored_hash, password)
+
+
+async def sig_verify_async(
+    ik_sig_pub: bytes,
+    message: bytes,
+    signature: bytes,
+    domain_prefix: bytes = MSG_SIG_DOMAIN,
+) -> bool:
+    """Offload Hybrid ``Ed25519 + ML-DSA-65`` signature verification to a worker thread."""
+    return await asyncio.to_thread(sig_verify, ik_sig_pub, message, signature, domain_prefix)
 
 
 # ---------------------------------------------------------------------------

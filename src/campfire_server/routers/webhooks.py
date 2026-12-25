@@ -1,0 +1,207 @@
+"""Signed LiveKit webhook receiver maintaining authoritative occupancy & seats."""
+
+from __future__ import annotations
+
+import logging
+from typing import Any
+from uuid import UUID
+
+from fastapi import APIRouter, HTTPException, Request, status
+from sqlalchemy import select
+
+from campfire_server.db.models import Channel, ChannelMember
+from campfire_server.rooms.livekit_service import (
+    LiveKitNotConfiguredError,
+    LiveKitServiceProtocol,
+    WebhookVerificationError,
+)
+from campfire_server.rooms.state import RoomStateManager
+from campfire_server.ws_hub import AppWsHub
+
+router = APIRouter(prefix="/api/v1/webhooks", tags=["webhooks"])
+
+logger = logging.getLogger("campfire_server.routers.webhooks")
+
+
+def _parse_channel_id(room_name: str) -> UUID | None:
+    if not room_name.startswith("channel:"):
+        return None
+    raw_uuid = room_name[len("channel:") :].strip()
+    try:
+        return UUID(raw_uuid)
+    except ValueError:
+        return None
+
+
+async def _resolve_channel_scope(
+    request: Request,
+    channel_id: UUID,
+    fallback_max_occupants: int,
+) -> tuple[set[str] | None, int]:
+    """Return ``(member_ids_or_None, max_occupants)`` for private-channel-aware broadcasts."""
+    session_factory = getattr(request.app.state, "db_session_factory", None)
+    if session_factory is None:
+        return None, fallback_max_occupants
+
+    async with session_factory() as db:
+        channel = await db.get(Channel, channel_id)
+        if channel is None:
+            return None, fallback_max_occupants
+        if not channel.is_private:
+            return None, channel.max_occupants
+        rows = (
+            await db.execute(
+                select(ChannelMember.user_id).where(ChannelMember.channel_id == channel.id)
+            )
+        ).scalars().all()
+        return {str(uid).lower() for uid in rows}, channel.max_occupants
+
+
+def _participant_info_dict(participant: Any) -> dict[str, Any]:
+    attrs = dict(getattr(participant, "attributes", {}) or {})
+    return {
+        "device_id": attrs.get("device_id", ""),
+        "display_name": attrs.get("display_name") or getattr(participant, "name", "") or "",
+        "role": attrs.get("role", "member"),
+        "avatar_recipe": attrs.get("avatar_recipe", ""),
+    }
+
+
+@router.post("/livekit")
+async def receive_livekit_webhook(request: Request) -> dict[str, str]:
+    """Verify LiveKit webhook JWT signature + SHA-256 body hash and update room state."""
+    lk_service: LiveKitServiceProtocol = request.app.state.livekit_service
+    raw_body = await request.body()
+    auth_header = request.headers.get("authorization", "")
+
+    try:
+        event = lk_service.verify_webhook(raw_body, auth_header)
+    except LiveKitNotConfiguredError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="LiveKit webhook verification is not configured",
+        ) from exc
+    except WebhookVerificationError as exc:
+        logger.warning("rejected invalid LiveKit webhook", extra={"reason": str(exc)})
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid webhook signature",
+        ) from exc
+
+    event_name = getattr(event, "event", "")
+    room = getattr(event, "room", None)
+    room_name = getattr(room, "name", "") if room is not None else ""
+    channel_id = _parse_channel_id(room_name)
+    if channel_id is None:
+        return {"status": "ignored", "event": str(event_name)}
+
+    room_state: RoomStateManager = request.app.state.room_state
+    ws_hub: AppWsHub = request.app.state.ws_hub
+    fallback_max = room_state.get_max_occupants(channel_id)
+    member_ids, max_occupants = await _resolve_channel_scope(request, channel_id, fallback_max)
+
+    if event_name == "participant_joined":
+        participant = getattr(event, "participant", None)
+        identity = getattr(participant, "identity", "") if participant is not None else ""
+        if not identity:
+            return {"status": "ignored", "event": event_name}
+
+        info = _participant_info_dict(participant)
+        _, occupant_count = await room_state.mark_joined(
+            channel_id,
+            identity,
+            info,
+            max_occupants=max_occupants,
+        )
+        await ws_hub.broadcast_channel(
+            channel_id,
+            member_ids,
+            "occupancy_update",
+            {
+                "channel_id": str(channel_id),
+                "occupant_count": occupant_count,
+                "max_occupants": max_occupants,
+            },
+        )
+        return {"status": "ok", "event": event_name}
+
+    if event_name == "participant_left":
+        participant = getattr(event, "participant", None)
+        identity = getattr(participant, "identity", "") if participant is not None else ""
+        if not identity:
+            return {"status": "ignored", "event": event_name}
+
+        result = await room_state.mark_left(channel_id, identity)
+        if result.released_seat_id is not None:
+            await ws_hub.broadcast_channel(
+                channel_id,
+                member_ids,
+                "seat_updated",
+                {
+                    "channel_id": str(channel_id),
+                    "seat_id": result.released_seat_id,
+                    "user_id": None,
+                },
+            )
+        if result.released_toast:
+            await ws_hub.broadcast_channel(
+                channel_id,
+                member_ids,
+                "toast_updated",
+                {
+                    "channel_id": str(channel_id),
+                    "active": False,
+                    "actor_id": str(identity).lower(),
+                    "expires_at": None,
+                },
+            )
+        await ws_hub.broadcast_channel(
+            channel_id,
+            member_ids,
+            "occupancy_update",
+            {
+                "channel_id": str(channel_id),
+                "occupant_count": result.occupant_count,
+                "max_occupants": max_occupants,
+            },
+        )
+        return {"status": "ok", "event": event_name}
+
+    if event_name == "room_finished":
+        result = await room_state.mark_room_finished(channel_id)
+        for seat_id in result.released_seat_ids:
+            await ws_hub.broadcast_channel(
+                channel_id,
+                member_ids,
+                "seat_updated",
+                {
+                    "channel_id": str(channel_id),
+                    "seat_id": seat_id,
+                    "user_id": None,
+                },
+            )
+        if result.released_toast:
+            await ws_hub.broadcast_channel(
+                channel_id,
+                member_ids,
+                "toast_updated",
+                {
+                    "channel_id": str(channel_id),
+                    "active": False,
+                    "actor_id": result.previous_toast_user_id,
+                    "expires_at": None,
+                },
+            )
+        await ws_hub.broadcast_channel(
+            channel_id,
+            member_ids,
+            "occupancy_update",
+            {
+                "channel_id": str(channel_id),
+                "occupant_count": 0,
+                "max_occupants": max_occupants,
+            },
+        )
+        return {"status": "ok", "event": event_name}
+
+    return {"status": "ignored", "event": str(event_name)}

@@ -10,16 +10,22 @@ readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.12"
 dependencies = [
+    "alembic>=1.14.0",
     "argon2-cffi>=23.1.0",
     "cryptography>=44.0.0",
     "fastapi>=0.115.0",
     "httpx>=0.28.0",
     "livekit-api>=1.0.0",
+    "psycopg[binary,pool]>=3.2.0",
     "pydantic>=2.10.0",
     "pydantic-settings>=2.7.0",
     "pyjwt>=2.10.0",
+    "sqlalchemy[asyncio]>=2.0.36",
     "uvicorn[standard]>=0.34.0",
 ]
+
+[project.scripts]
+campfire-admin = "campfire_server.cli:main"
 
 [project.optional-dependencies]
 bot = [
@@ -35,6 +41,9 @@ dev = [
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/campfire_server"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"src/campfire_server/manifests" = "campfire_server/manifests"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

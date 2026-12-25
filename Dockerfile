@@ -12,6 +12,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy \
+    FORWARDED_ALLOW_IPS="127.0.0.1" \
     PATH="/app/.venv/bin:${PATH}"
 
 WORKDIR /app
@@ -23,7 +24,8 @@ RUN groupadd --system --gid 10001 campfire \
     && mkdir -p /data \
     && chown campfire:campfire /data
 
-COPY --chown=root:root pyproject.toml uv.lock* README.md LICENSE ./
+COPY --chown=root:root pyproject.toml uv.lock* README.md LICENSE alembic.ini ./
+COPY --chown=root:root alembic ./alembic
 COPY --chown=root:root src ./src
 
 RUN uv sync --frozen --no-dev --no-editable \
@@ -35,4 +37,4 @@ USER campfire
 EXPOSE 8000
 
 # Single async Uvicorn worker per BLUEPRINT.md V1 architecture
-CMD ["uvicorn", "campfire_server.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1", "--proxy-headers"]
+CMD ["sh", "-c", "exec uvicorn campfire_server.main:app --host 0.0.0.0 --port 8000 --workers 1 --proxy-headers --forwarded-allow-ips \"${FORWARDED_ALLOW_IPS:-127.0.0.1}\""]
