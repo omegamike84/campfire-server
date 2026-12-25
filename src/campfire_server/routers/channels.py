@@ -66,6 +66,7 @@ class ChannelPublic(BaseModel):
     is_private: bool
     federation_access: FederationAccessType
     current_key_epoch: int
+    cek_rotation_pending: bool = False
     theme_tag: str | None = None
     scene_id: str | None = None
     max_occupants: int
@@ -186,6 +187,7 @@ def _channel_to_public(row: Channel, *, occupant_count: int = 0) -> ChannelPubli
         is_private=row.is_private,
         federation_access=row.federation_access,  # type: ignore[arg-type]
         current_key_epoch=row.current_key_epoch,
+        cek_rotation_pending=row.cek_rotation_pending,
         theme_tag=row.theme_tag,
         scene_id=row.scene_id,
         max_occupants=row.max_occupants,
@@ -415,6 +417,7 @@ async def update_channel(
         channel.is_private = payload.is_private
         if not was_private and channel.is_private:
             flipped_to_private = True
+            channel.cek_rotation_pending = True
             existing_member = await db.get(ChannelMember, (channel.id, auth.user.id))
             if existing_member is None:
                 db.add(ChannelMember(channel_id=channel.id, user_id=auth.user.id))
@@ -422,36 +425,142 @@ async def update_channel(
     await db.commit()
     await db.refresh(channel)
 
-    room_state = getattr(request.app.state, "room_state", None)
+    ch_id = channel.id
+    ch_type = channel.type
+    ch_is_private = channel.is_private
+    ch_current_epoch = channel.current_key_epoch
+    ch_max_occupants = channel.max_occupants
+    target_members: set[str] | None = None
+    if ch_is_private:
+        m_rows = (
+            await db.execute(
+                select(ChannelMember.user_id).where(ChannelMember.channel_id == ch_id)
+            )
+        ).scalars().all()
+        target_members = {str(uid).lower() for uid in m_rows}
+
+    room_state: RoomStateManager | None = getattr(request.app.state, "room_state", None)
+    lk_service: LiveKitServiceProtocol | None = getattr(request.app.state, "livekit_service", None)
+    ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
     ch_public = _channel_to_public(
         channel,
-        occupant_count=room_state.occupancy_count(channel.id) if room_state is not None else 0,
+        occupant_count=room_state.occupancy_count(ch_id) if room_state is not None else 0,
     )
-    ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
-    if ws_hub is not None:
-        target_members: set[str] | None = None
-        if channel.is_private:
-            m_rows = (
-                await db.execute(
-                    select(ChannelMember.user_id).where(ChannelMember.channel_id == channel.id)
+    # Release DB connection before LiveKit RPCs and WS broadcasts.
+    await db.close()
+
+    if flipped_to_private and ch_type in ("campfire", "video") and room_state is not None:
+        allowed_members = target_members or set()
+        evicted_ids = [
+            occ_uid
+            for occ_uid in sorted(room_state.occupant_ids(ch_id))
+            if occ_uid not in allowed_members
+        ]
+        room_name = build_room_name(ch_id)
+        for occ_uid in evicted_ids:
+            if lk_service is not None:
+                try:
+                    await lk_service.remove_participant(room_name, occ_uid)
+                except Exception as exc:
+                    logger.warning(
+                        "failed removing non-member from channel flipped to private",
+                        extra={
+                            "room_name": room_name,
+                            "target_user_id": occ_uid,
+                            "error": type(exc).__name__,
+                        },
+                    )
+            leave_result = await room_state.mark_left(ch_id, occ_uid)
+            if ws_hub is not None:
+                await ws_hub.broadcast_channel(
+                    ch_id,
+                    target_members,
+                    "member_kicked",
+                    {
+                        "channel_id": str(ch_id),
+                        "target_user_id": occ_uid,
+                        "banned": False,
+                    },
                 )
-            ).scalars().all()
-            target_members = {str(uid).lower() for uid in m_rows}
+                if leave_result.released_surface_id is not None:
+                    await ws_hub.broadcast_channel(
+                        ch_id,
+                        target_members,
+                        "stream_surface_unbound",
+                        {
+                            "channel_id": str(ch_id),
+                            "surface_id": leave_result.released_surface_id,
+                            "user_id": occ_uid,
+                        },
+                        exclude_user_id=occ_uid,
+                    )
+                if leave_result.stopped_stream:
+                    await ws_hub.broadcast_channel(
+                        ch_id,
+                        target_members,
+                        "stream_stopped",
+                        {
+                            "channel_id": str(ch_id),
+                            "user_id": occ_uid,
+                            "released_surface_id": leave_result.released_surface_id,
+                        },
+                        exclude_user_id=occ_uid,
+                    )
+                if leave_result.released_seat_id is not None:
+                    await ws_hub.broadcast_channel(
+                        ch_id,
+                        target_members,
+                        "seat_updated",
+                        {
+                            "channel_id": str(ch_id),
+                            "seat_id": leave_result.released_seat_id,
+                            "user_id": None,
+                        },
+                        exclude_user_id=occ_uid,
+                    )
+                if leave_result.released_toast:
+                    await ws_hub.broadcast_channel(
+                        ch_id,
+                        target_members,
+                        "toast_updated",
+                        {
+                            "channel_id": str(ch_id),
+                            "active": False,
+                            "actor_id": occ_uid,
+                            "expires_at": None,
+                        },
+                        exclude_user_id=occ_uid,
+                    )
+                if leave_result.removed:
+                    await ws_hub.broadcast_channel(
+                        ch_id,
+                        target_members,
+                        "occupancy_update",
+                        {
+                            "channel_id": str(ch_id),
+                            "occupant_count": leave_result.occupant_count,
+                            "max_occupants": ch_max_occupants,
+                        },
+                        exclude_user_id=occ_uid,
+                    )
+        ch_public.occupant_count = room_state.occupancy_count(ch_id)
+
+    if ws_hub is not None:
         await ws_hub.broadcast_channel(
-            channel.id,
+            ch_id,
             target_members,
             "channel_updated",
             {"channel": ch_public.model_dump(mode="json")},
         )
         if flipped_to_private:
             await ws_hub.broadcast_channel(
-                channel.id,
+                ch_id,
                 target_members,
                 "cek_rotation_required",
                 {
-                    "channel_id": str(channel.id),
-                    "current_epoch": channel.current_key_epoch,
-                    "next_epoch": channel.current_key_epoch + 1,
+                    "channel_id": str(ch_id),
+                    "current_epoch": ch_current_epoch,
+                    "next_epoch": ch_current_epoch + 1,
                     "reason": "visibility_changed",
                     "excluded_user_id": None,
                     "excluded_device_id": None,
@@ -695,23 +804,126 @@ async def remove_channel_member(
             detail="User is not a member of this channel",
         )
 
+    ch_id = channel.id
+    ch_type = channel.type
+    ch_max_occupants = channel.max_occupants
     current_epoch = channel.current_key_epoch
+    target_role = target.role
+    target_status = target.status
+    target_is_banned = target.is_banned
+    channel.cek_rotation_pending = True
+
     remaining_rows = (
         await db.execute(
-            select(ChannelMember.user_id).where(ChannelMember.channel_id == channel.id)
+            select(ChannelMember.user_id).where(ChannelMember.channel_id == ch_id)
         )
     ).scalars().all()
     remaining_members = {str(uid).lower() for uid in remaining_rows}
     await db.commit()
+    # Release DB connection before LiveKit RPCs and WS broadcasts.
+    await db.close()
 
+    room_state: RoomStateManager | None = getattr(request.app.state, "room_state", None)
+    lk_service: LiveKitServiceProtocol | None = getattr(request.app.state, "livekit_service", None)
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
+
+    if ch_type in ("campfire", "video"):
+        if lk_service is not None:
+            room_name = build_room_name(ch_id)
+            try:
+                await lk_service.remove_participant(room_name, str(user_id).lower())
+            except Exception as exc:
+                logger.warning(
+                    "failed removing participant after private channel removal",
+                    extra={
+                        "room_name": room_name,
+                        "target_user_id": str(user_id),
+                        "error": type(exc).__name__,
+                    },
+                )
+        leave_result = (
+            await room_state.mark_left(ch_id, user_id) if room_state is not None else None
+        )
+        if ws_hub is not None:
+            await ws_hub.broadcast_channel(
+                ch_id,
+                remaining_members,
+                "member_kicked",
+                {
+                    "channel_id": str(ch_id),
+                    "target_user_id": str(user_id),
+                    "banned": False,
+                },
+            )
+            if leave_result is not None and leave_result.released_surface_id is not None:
+                await ws_hub.broadcast_channel(
+                    ch_id,
+                    remaining_members,
+                    "stream_surface_unbound",
+                    {
+                        "channel_id": str(ch_id),
+                        "surface_id": leave_result.released_surface_id,
+                        "user_id": str(user_id),
+                    },
+                    exclude_user_id=user_id,
+                )
+            if leave_result is not None and leave_result.stopped_stream:
+                await ws_hub.broadcast_channel(
+                    ch_id,
+                    remaining_members,
+                    "stream_stopped",
+                    {
+                        "channel_id": str(ch_id),
+                        "user_id": str(user_id),
+                        "released_surface_id": leave_result.released_surface_id,
+                    },
+                    exclude_user_id=user_id,
+                )
+            if leave_result is not None and leave_result.released_seat_id is not None:
+                await ws_hub.broadcast_channel(
+                    ch_id,
+                    remaining_members,
+                    "seat_updated",
+                    {
+                        "channel_id": str(ch_id),
+                        "seat_id": leave_result.released_seat_id,
+                        "user_id": None,
+                    },
+                    exclude_user_id=user_id,
+                )
+            if leave_result is not None and leave_result.released_toast:
+                await ws_hub.broadcast_channel(
+                    ch_id,
+                    remaining_members,
+                    "toast_updated",
+                    {
+                        "channel_id": str(ch_id),
+                        "active": False,
+                        "actor_id": str(user_id),
+                        "expires_at": None,
+                    },
+                    exclude_user_id=user_id,
+                )
+            if leave_result is not None and leave_result.removed:
+                await ws_hub.broadcast_channel(
+                    ch_id,
+                    remaining_members,
+                    "occupancy_update",
+                    {
+                        "channel_id": str(ch_id),
+                        "occupant_count": leave_result.occupant_count,
+                        "max_occupants": ch_max_occupants,
+                    },
+                    exclude_user_id=user_id,
+                )
+
     if ws_hub is not None:
         await ws_hub.broadcast_channel(
-            channel.id,
+            ch_id,
             remaining_members,
             "cek_rotation_required",
             {
-                "channel_id": str(channel.id),
+                "channel_id": str(ch_id),
                 "current_epoch": current_epoch,
                 "next_epoch": current_epoch + 1,
                 "reason": "member_removed",
@@ -721,15 +933,15 @@ async def remove_channel_member(
             exclude_user_id=user_id,
         )
         await ws_hub.broadcast_channel(
-            channel.id,
+            ch_id,
             remaining_members | {str(user_id).lower()},
             "member_updated",
             {
                 "user_id": str(user_id),
-                "role": target.role,
-                "status": target.status,
-                "is_banned": target.is_banned,
-                "channel_id": str(channel.id),
+                "role": target_role,
+                "status": target_status,
+                "is_banned": target_is_banned,
+                "channel_id": str(ch_id),
                 "action": "removed",
             },
         )
@@ -800,6 +1012,7 @@ async def create_channel_epoch(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="Epoch 1 already exists; advance strictly to current_key_epoch + 1",
             )
+        channel.cek_rotation_pending = False
         epoch_row = ChannelKeyEpoch(
             channel_id=channel.id,
             epoch=1,
@@ -830,7 +1043,7 @@ async def create_channel_epoch(
             Channel.id == channel.id,
             Channel.current_key_epoch == channel.current_key_epoch,
         )
-        .values(current_key_epoch=payload.epoch)
+        .values(current_key_epoch=payload.epoch, cek_rotation_pending=False)
     )
     if cas.rowcount != 1:
         await db.rollback()

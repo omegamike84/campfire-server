@@ -196,6 +196,32 @@ async def app_websocket(websocket: WebSocket) -> None:
             except TimeoutError:
                 await websocket.close(code=WS_CLOSE_UNAUTHORIZED, reason="Token expired")
                 return
+            limiter = getattr(websocket.app.state, "rate_limiter", None)
+            if limiter is not None:
+                try:
+                    limiter.check(
+                        f"ws_control:{str(user_id).lower()}",
+                        limit=30,
+                        window_seconds=60,
+                    )
+                except HTTPException:
+                    await websocket.send_json(
+                        {
+                            "type": "error",
+                            "code": "rate_limited",
+                            "detail": "Rate limit exceeded; please retry shortly",
+                        }
+                    )
+                    continue
+            if len(raw.encode("utf-8")) > 4096:
+                await websocket.send_json(
+                    {
+                        "type": "error",
+                        "code": "frame_too_large",
+                        "detail": "Frame exceeds 4096 bytes",
+                    }
+                )
+                continue
             try:
                 frame = json.loads(raw)
             except json.JSONDecodeError:
@@ -204,24 +230,6 @@ async def app_websocket(websocket: WebSocket) -> None:
                 continue
 
             frame_type = frame.get("type")
-            if frame_type in ("ping", "presence"):
-                limiter = getattr(websocket.app.state, "rate_limiter", None)
-                if limiter is not None:
-                    try:
-                        limiter.check(
-                            f"ws_control:{str(user_id).lower()}",
-                            limit=30,
-                            window_seconds=60,
-                        )
-                    except HTTPException:
-                        await websocket.send_json(
-                            {
-                                "type": "error",
-                                "code": "rate_limited",
-                                "detail": "Rate limit exceeded; please retry shortly",
-                            }
-                        )
-                        continue
             if frame_type == "ping":
                 await websocket.send_json(
                     {"type": "pong", "ts": datetime.now(UTC).isoformat()}

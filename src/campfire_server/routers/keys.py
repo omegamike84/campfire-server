@@ -121,6 +121,7 @@ async def register_device(
             detail="device_id is already registered",
         )
 
+    await db.execute(select(User.id).where(User.id == auth.user.id).with_for_update())
     active_count = (
         await db.execute(
             select(func.count(UserIdentityKey.id)).where(
@@ -264,6 +265,23 @@ async def _revoke_device_row(
         if admin_action
         else None
     )
+    member_channel_ids = select(ChannelMember.channel_id).where(
+        ChannelMember.user_id == target_user_id
+    )
+    channels = (
+        await db.execute(
+            select(Channel).where(
+                (Channel.is_private.is_(False)) | (Channel.id.in_(member_channel_ids))
+            )
+        )
+    ).scalars().all()
+    if channels:
+        await db.execute(
+            update(Channel)
+            .where(Channel.id.in_([ch.id for ch in channels]))
+            .values(cek_rotation_pending=True)
+        )
+
     db.add(
         ModerationLog(
             id=uuid4(),
@@ -278,16 +296,6 @@ async def _revoke_device_row(
     ws_hub = getattr(request.app.state, "ws_hub", None)
     channels_notified = 0
     if ws_hub is not None:
-        member_channel_ids = select(ChannelMember.channel_id).where(
-            ChannelMember.user_id == target_user_id
-        )
-        channels = (
-            await db.execute(
-                select(Channel).where(
-                    (Channel.is_private.is_(False)) | (Channel.id.in_(member_channel_ids))
-                )
-            )
-        ).scalars().all()
         private_ids = [ch.id for ch in channels if ch.is_private]
         private_member_map: dict[UUID, set[str]] = {cid: set() for cid in private_ids}
         if private_ids:

@@ -676,6 +676,12 @@ async def ban_user(
             )
         )
     ).all()
+    if accessible_channels:
+        await db.execute(
+            update(Channel)
+            .where(Channel.id.in_([cid for cid, _, _ in accessible_channels]))
+            .values(cek_rotation_pending=True)
+        )
 
     await db.execute(delete(ChannelMember).where(ChannelMember.user_id == target.id))
     await db.flush()

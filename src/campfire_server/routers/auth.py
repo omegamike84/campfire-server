@@ -56,6 +56,7 @@ from campfire_server.pqc import (
     verify_auth_secret_async,
     verify_plain_password_async,
 )
+from campfire_server.routers.keys import MAX_ACTIVE_DEVICES_PER_USER
 from campfire_server.routers.schemas import (
     KeyBackupInput,
     KeyBackupPublic,
@@ -963,6 +964,23 @@ async def login(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail="Unregistered device_id requires a valid device key bundle",
             )
+        await db.execute(select(User.id).where(User.id == user.id).with_for_update())
+        active_count = (
+            await db.execute(
+                select(func.count(UserIdentityKey.id)).where(
+                    UserIdentityKey.user_id == user.id,
+                    UserIdentityKey.revoked_at.is_(None),
+                )
+            )
+        ).scalar_one()
+        if active_count >= MAX_ACTIVE_DEVICES_PER_USER:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f"Maximum active devices ({MAX_ACTIVE_DEVICES_PER_USER}) reached; "
+                    "revoke an old device first"
+                ),
+            )
         label_ct, ik_sig_pub, dk_kem_pub, device_self_sig, fp_hex = (
             await _validate_and_verify_device_bundle(
                 device_id=payload.device_id,
@@ -1557,6 +1575,12 @@ async def _complete_token_reset(
             )
         )
     ).all()
+    if accessible_channels:
+        await db.execute(
+            update(Channel)
+            .where(Channel.id.in_([cid for cid, _, _ in accessible_channels]))
+            .values(cek_rotation_pending=True)
+        )
     private_ch_ids = [cid for cid, is_priv, _ in accessible_channels if is_priv]
     rot_member_map: dict[UUID, set[str]] = {cid: set() for cid in private_ch_ids}
     if private_ch_ids:

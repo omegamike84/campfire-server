@@ -65,6 +65,14 @@ class NotJoinedError(Exception):
         super().__init__("You must join this channel before starting a stream")
 
 
+class NotInRoomError(Exception):
+    """Raised when attempting to claim a seat without being an occupant or holding a reservation."""
+
+    def __init__(self, user_id: str) -> None:
+        self.user_id = user_id
+        super().__init__("You must join this channel before claiming a seat")
+
+
 @dataclass(slots=True)
 class StreamSlotState:
     """Server-authoritative state for one active screen/webcam stream."""
@@ -242,6 +250,9 @@ class RoomStateManager:
         expired = [uid for uid, exp in room.reservations.items() if exp <= now]
         for uid in expired:
             del room.reservations[uid]
+        for seat_id, holder in list(room.seats.items()):
+            if holder not in room.occupants and holder not in room.reservations:
+                del room.seats[seat_id]
 
     def _prune_stale_streams(self, room: _ChannelRoom) -> list[tuple[str, str | None]]:
         """Drop streams and surface bindings whose user is neither joined nor reserved."""
@@ -343,6 +354,14 @@ class RoomStateManager:
         if room is None:
             return 0
         return len(room.occupants)
+
+    def occupant_ids(self, channel_id: str | UUID) -> set[str]:
+        """Return normalized user IDs currently active or holding a live reservation."""
+        room = self._rooms.get(_norm_id(channel_id))
+        if room is None:
+            return set()
+        self._prune_expired_reservations(room, self._clock())
+        return set(room.occupants.keys()) | set(room.reservations.keys())
 
     def get_max_occupants(self, channel_id: str | UUID, default: int = 16) -> int:
         room = self._rooms.get(_norm_id(channel_id))
@@ -585,7 +604,12 @@ class RoomStateManager:
         ckey = _norm_id(channel_id)
         ukey = _norm_id(user_id)
         async with self._lock_for(ckey):
-            room = self._room_for(ckey)
+            room = self._rooms.get(ckey)
+            if room is None:
+                raise NotInRoomError(ukey)
+            self._prune_expired_reservations(room, self._clock())
+            if ukey not in room.occupants and ukey not in room.reservations:
+                raise NotInRoomError(ukey)
             current_holder = room.seats.get(seat_id)
             if current_holder is not None and current_holder != ukey:
                 raise SeatConflictError(seat_id, current_holder)

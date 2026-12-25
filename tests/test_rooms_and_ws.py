@@ -392,6 +392,21 @@ async def test_concurrent_seat_claim_race_and_invalid_seat() -> None:
             alice = _register_user(client, username="alice")
             bob = _register_user(client, username="bob")
 
+            assert (
+                client.post(
+                    f"/api/v1/channels/{channel_id}/join",
+                    headers=alice["headers"],
+                ).status_code
+                == 200
+            )
+            assert (
+                client.post(
+                    f"/api/v1/channels/{channel_id}/join",
+                    headers=bob["headers"],
+                ).status_code
+                == 200
+            )
+
             # Invalid seat ID rejected.
             bad = client.post(
                 f"/api/v1/channels/{channel_id}/seats/claim",

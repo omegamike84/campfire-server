@@ -14,7 +14,7 @@ from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -26,7 +26,9 @@ from campfire_server.db.models import (
     ChannelMember,
     ChannelReadState,
     Message,
+    MessageReaction,
     ModerationLog,
+    Poll,
     User,
 )
 from campfire_server.pqc import (
@@ -656,6 +658,9 @@ async def delete_message(
     msg.nonce = b""
     msg.sender_sig = b""
     msg.deleted_at = now
+
+    await db.execute(delete(Poll).where(Poll.message_id == msg.id))
+    await db.execute(delete(MessageReaction).where(MessageReaction.message_id == msg.id))
 
     attachments = (
         await db.execute(select(Attachment).where(Attachment.message_id == msg.id))

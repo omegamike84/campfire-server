@@ -360,6 +360,9 @@ class Channel(Base):
     current_key_epoch: Mapped[int] = mapped_column(
         Integer, nullable=False, default=1, server_default=text("1")
     )
+    cek_rotation_pending: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
     theme_tag: Mapped[str | None] = mapped_column(String(64), nullable=True)
     scene_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     max_occupants: Mapped[int] = mapped_column(

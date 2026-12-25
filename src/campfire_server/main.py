@@ -318,6 +318,7 @@ def create_app(
             "ETag": etag,
             "Cache-Control": "public, max-age=300",
             "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "default-src 'none'",
         }
         if request.headers.get("if-none-match", "").strip() == etag:
             return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers=headers)

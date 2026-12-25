@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from campfire_server.config import Settings
 from campfire_server.db.models import (
+    AccountClaimToken,
     Channel,
     ChannelMember,
     ModerationLog,
@@ -32,6 +33,7 @@ from campfire_server.rooms.livekit_service import (
 from campfire_server.rooms.manifests import RoomManifestRegistry
 from campfire_server.rooms.state import (
     DEFAULT_RESERVATION_TTL_S,
+    NotInRoomError,
     NotJoinedError,
     RoomStateManager,
     SeatConflictError,
@@ -459,6 +461,11 @@ async def claim_seat(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=f"No seat manifest available for scene '{scene_id}'",
         )
+    if room_state.is_kicked_excluded(ch_id, user_id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You were recently kicked from this channel and cannot claim a seat yet",
+        )
 
     try:
         result = await room_state.claim_seat(
@@ -467,6 +474,11 @@ async def claim_seat(
             payload.seat_id,
             valid_seats,
         )
+    except NotInRoomError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(exc),
+        ) from exc
     except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -693,11 +705,11 @@ async def kick_member(
     room_state: RoomStateManager = request.app.state.room_state
     ws_hub: AppWsHub = request.app.state.ws_hub
     ch_id = channel.id
+    ch_type = channel.type
     ch_is_private = channel.is_private
     ch_current_epoch = channel.current_key_epoch
     ch_max_occupants = channel.max_occupants
     target_id = target.id
-    room_name = build_room_name(ch_id)
 
     # 1. Revoke active sessions (and identity keys + ban flag on ban) & persist audit log first
     #    so DB connections are never held idle across LiveKit RPCs or WS fan-out.
@@ -710,12 +722,29 @@ async def kick_member(
     sessions_revoked = int(sess_res.rowcount or 0)
 
     keys_revoked = 0
-    rotation_channels: list[tuple[UUID, bool, int]] = [
-        (ch_id, ch_is_private, ch_current_epoch)
+    rotation_channels: list[tuple[UUID, bool, int, str, int]] = [
+        (ch_id, ch_is_private, ch_current_epoch, ch_type, ch_max_occupants)
     ]
     if payload.ban:
         target.is_banned = True
-        target.status = "banned"
+        # Preserve status='pending_claim' when credentials are not yet set to satisfy
+        # the users CHECK constraints (password_hash/recovery_* required unless pending_claim).
+        has_credentials = (
+            target.password_hash is not None
+            and target.recovery_salt is not None
+            and target.recovery_auth_hash is not None
+        )
+        if has_credentials:
+            target.status = "banned"
+        else:
+            await db.execute(
+                update(AccountClaimToken)
+                .where(
+                    AccountClaimToken.user_id == target_id,
+                    AccountClaimToken.used_at.is_(None),
+                )
+                .values(used_at=now)
+            )
         key_res = await db.execute(
             update(UserIdentityKey)
             .where(
@@ -732,15 +761,21 @@ async def kick_member(
         )
         all_accessible = (
             await db.execute(
-                select(Channel.id, Channel.is_private, Channel.current_key_epoch).where(
+                select(
+                    Channel.id,
+                    Channel.is_private,
+                    Channel.current_key_epoch,
+                    Channel.type,
+                    Channel.max_occupants,
+                ).where(
                     (Channel.is_private.is_(False)) | (Channel.id.in_(member_ch_ids_subq))
                 )
             )
         ).all()
         seen_ids = {ch_id}
-        for r_id, r_private, r_epoch in all_accessible:
+        for r_id, r_private, r_epoch, r_type, r_max_occ in all_accessible:
             if r_id not in seen_ids:
-                rotation_channels.append((r_id, r_private, r_epoch))
+                rotation_channels.append((r_id, r_private, r_epoch, r_type, r_max_occ))
                 seen_ids.add(r_id)
 
         await db.execute(delete(ChannelMember).where(ChannelMember.user_id == target_id))
@@ -753,9 +788,15 @@ async def kick_member(
             )
         )
 
+    await db.execute(
+        update(Channel)
+        .where(Channel.id.in_([r_id for r_id, *_ in rotation_channels]))
+        .values(cek_rotation_pending=True)
+    )
+
     # Flush membership deletions before loading post-removal member sets in one bulk query.
     await db.flush()
-    private_rot_ids = [r_id for r_id, r_private, _ in rotation_channels if r_private]
+    private_rot_ids = [r_id for r_id, r_private, *_ in rotation_channels if r_private]
     rot_member_map: dict[UUID, set[str]] = {cid: set() for cid in private_rot_ids}
     if private_rot_ids:
         m_rows = (
@@ -787,23 +828,37 @@ async def kick_member(
         # Record timed exclusion for non-ban kicks from public channels (default 900s).
         await room_state.record_kick_exclusion(ch_id, target_id)
 
-    # 2. Remove participant from LiveKit SFU (best-effort if unconfigured/unreachable).
-    try:
-        await lk_service.remove_participant(room_name, str(target_id).lower())
-    except Exception as exc:
-        logger.warning(
-            "failed removing participant from LiveKit",
-            extra={
-                "room_name": room_name,
-                "target_user_id": str(target_id),
-                "error": type(exc).__name__,
-            },
-        )
-
-    # Release any authoritative room state held by the target.
-    leave_result = await room_state.mark_left(ch_id, target_id)
     member_ids = rot_member_map[ch_id] if ch_is_private else None
     next_epoch = ch_current_epoch + 1
+
+    # 2. Remove participant from LiveKit SFU & release room state.
+    #    On global ban, evict across ALL video/campfire channels (mirroring admin.py:ban_user).
+    eviction_channels = (
+        [
+            (r_id, r_private, r_max_occ)
+            for r_id, r_private, _, r_type, r_max_occ in rotation_channels
+            if r_id == ch_id or r_type in ("video", "campfire")
+        ]
+        if payload.ban
+        else [(ch_id, ch_is_private, ch_max_occupants)]
+    )
+    leave_results: dict[UUID, tuple[bool, set[str] | None, int, Any]] = {}
+    for ev_id, ev_private, ev_max_occ in eviction_channels:
+        ev_room_name = build_room_name(ev_id)
+        try:
+            await lk_service.remove_participant(ev_room_name, str(target_id).lower())
+        except Exception as exc:
+            logger.warning(
+                "failed removing participant from LiveKit",
+                extra={
+                    "room_name": ev_room_name,
+                    "target_user_id": str(target_id),
+                    "error": type(exc).__name__,
+                },
+            )
+        ev_leave = await room_state.mark_left(ev_id, target_id)
+        ev_members = rot_member_map[ev_id] if ev_private else None
+        leave_results[ev_id] = (ev_private, ev_members, ev_max_occ, ev_leave)
 
     # 3. Broadcast member_kicked + cek_rotation_required over App WS.
     await ws_hub.broadcast_channel(
@@ -816,7 +871,7 @@ async def kick_member(
             "banned": payload.ban,
         },
     )
-    for r_id, r_private, r_epoch in rotation_channels:
+    for r_id, r_private, r_epoch, _, _ in rotation_channels:
         rot_member_ids = rot_member_map[r_id] if r_private else None
         await ws_hub.broadcast_channel(
             r_id,
@@ -832,67 +887,68 @@ async def kick_member(
             },
             exclude_user_id=target_id,
         )
-    if leave_result.released_surface_id is not None:
-        await ws_hub.broadcast_channel(
-            ch_id,
-            member_ids,
-            "stream_surface_unbound",
-            {
-                "channel_id": str(ch_id),
-                "surface_id": leave_result.released_surface_id,
-                "user_id": str(target_id),
-            },
-            exclude_user_id=target_id,
-        )
-    if leave_result.stopped_stream:
-        await ws_hub.broadcast_channel(
-            ch_id,
-            member_ids,
-            "stream_stopped",
-            {
-                "channel_id": str(ch_id),
-                "user_id": str(target_id),
-                "released_surface_id": leave_result.released_surface_id,
-            },
-            exclude_user_id=target_id,
-        )
-    if leave_result.released_seat_id is not None:
-        await ws_hub.broadcast_channel(
-            ch_id,
-            member_ids,
-            "seat_updated",
-            {
-                "channel_id": str(ch_id),
-                "seat_id": leave_result.released_seat_id,
-                "user_id": None,
-            },
-            exclude_user_id=target_id,
-        )
-    if leave_result.released_toast:
-        await ws_hub.broadcast_channel(
-            ch_id,
-            member_ids,
-            "toast_updated",
-            {
-                "channel_id": str(ch_id),
-                "active": False,
-                "actor_id": str(target_id),
-                "expires_at": None,
-            },
-            exclude_user_id=target_id,
-        )
-    if leave_result.removed:
-        await ws_hub.broadcast_channel(
-            ch_id,
-            member_ids,
-            "occupancy_update",
-            {
-                "channel_id": str(ch_id),
-                "occupant_count": leave_result.occupant_count,
-                "max_occupants": ch_max_occupants,
-            },
-            exclude_user_id=target_id,
-        )
+    for ev_id, (_, ev_members, ev_max_occ, ev_leave) in leave_results.items():
+        if ev_leave.released_surface_id is not None:
+            await ws_hub.broadcast_channel(
+                ev_id,
+                ev_members,
+                "stream_surface_unbound",
+                {
+                    "channel_id": str(ev_id),
+                    "surface_id": ev_leave.released_surface_id,
+                    "user_id": str(target_id),
+                },
+                exclude_user_id=target_id,
+            )
+        if ev_leave.stopped_stream:
+            await ws_hub.broadcast_channel(
+                ev_id,
+                ev_members,
+                "stream_stopped",
+                {
+                    "channel_id": str(ev_id),
+                    "user_id": str(target_id),
+                    "released_surface_id": ev_leave.released_surface_id,
+                },
+                exclude_user_id=target_id,
+            )
+        if ev_leave.released_seat_id is not None:
+            await ws_hub.broadcast_channel(
+                ev_id,
+                ev_members,
+                "seat_updated",
+                {
+                    "channel_id": str(ev_id),
+                    "seat_id": ev_leave.released_seat_id,
+                    "user_id": None,
+                },
+                exclude_user_id=target_id,
+            )
+        if ev_leave.released_toast:
+            await ws_hub.broadcast_channel(
+                ev_id,
+                ev_members,
+                "toast_updated",
+                {
+                    "channel_id": str(ev_id),
+                    "active": False,
+                    "actor_id": str(target_id),
+                    "expires_at": None,
+                },
+                exclude_user_id=target_id,
+            )
+        if ev_leave.removed:
+            await ws_hub.broadcast_channel(
+                ev_id,
+                ev_members,
+                "occupancy_update",
+                {
+                    "channel_id": str(ev_id),
+                    "occupant_count": ev_leave.occupant_count,
+                    "max_occupants": ev_max_occ,
+                },
+                exclude_user_id=target_id,
+            )
 
     # 4. Close target's active App WebSocket connections.
     await ws_hub.disconnect_user(
