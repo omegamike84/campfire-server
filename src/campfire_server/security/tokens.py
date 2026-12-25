@@ -113,6 +113,16 @@ def hash_opaque_token(token: str) -> str:
     return hashlib.sha384(token.encode("utf-8")).hexdigest()
 
 
+def hash_invite_code(code: str) -> str:
+    """Return the lowercase 96-character hex SHA-384 digest of an invite code."""
+    return hash_opaque_token(code)
+
+
+def invite_code_prefix(code: str) -> str:
+    """Return a non-secret display prefix (first 8 chars + '...') for an invite code."""
+    return f"{code[:8]}..."
+
+
 def compute_dummy_auth_salt(secret_key_bytes: bytes, username_lower: str) -> bytes:
     """Derive a deterministic 16-byte dummy salt for unknown usernames.
 

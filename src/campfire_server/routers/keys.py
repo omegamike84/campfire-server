@@ -7,7 +7,7 @@ from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from campfire_server.db.models import (
@@ -27,6 +27,7 @@ from campfire_server.pqc import (
 )
 from campfire_server.routers.schemas import ChannelDeviceKeyPublic, DeviceKeyPublic
 from campfire_server.security.deps import AuthContext, get_current_auth, get_db
+from campfire_server.security.rate_limit import check_rate_limit
 from campfire_server.security.tokens import (
     DEVICE_SELF_SIG_DOMAIN,
     b64_encode,
@@ -37,6 +38,7 @@ from campfire_server.security.tokens import (
 router = APIRouter(prefix="/api/v1", tags=["keys"])
 
 _MAX_DEVICE_LABEL_BYTES = 4096
+MAX_ACTIVE_DEVICES_PER_USER = 32
 
 
 class RegisterDeviceRequest(BaseModel):
@@ -65,9 +67,17 @@ def _key_to_public(row: UserIdentityKey) -> DeviceKeyPublic:
 @router.post("/keys/devices", response_model=DeviceKeyPublic, status_code=status.HTTP_201_CREATED)
 async def register_device(
     payload: RegisterDeviceRequest,
+    request: Request,
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> DeviceKeyPublic:
+    check_rate_limit(
+        request,
+        "keys_register_device",
+        limit=10,
+        window_seconds=60,
+        extra_key=str(auth.user.id),
+    )
     existing = (
         await db.execute(
             select(UserIdentityKey.id).where(
@@ -79,6 +89,20 @@ async def register_device(
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="device_id is already registered",
+        )
+
+    active_count = (
+        await db.execute(
+            select(func.count(UserIdentityKey.id)).where(
+                UserIdentityKey.user_id == auth.user.id,
+                UserIdentityKey.revoked_at.is_(None),
+            )
+        )
+    ).scalar_one()
+    if active_count >= MAX_ACTIVE_DEVICES_PER_USER:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Maximum active devices per user ({MAX_ACTIVE_DEVICES_PER_USER}) reached",
         )
 
     label_ct = decode_b64_bytes(
@@ -249,6 +273,7 @@ async def get_user_keys(
 @router.get("/channels/{channel_id}/keys", response_model=list[ChannelDeviceKeyPublic])
 async def get_channel_keys(
     channel_id: UUID,
+    request: Request,
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> list[ChannelDeviceKeyPublic]:
@@ -257,6 +282,12 @@ async def get_channel_keys(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Channel not found",
+        )
+    room_state = getattr(request.app.state, "room_state", None)
+    if room_state is not None and room_state.is_kicked_excluded(channel.id, auth.user.id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You were recently kicked from this channel and cannot fetch its keys yet",
         )
     if channel.is_private:
         membership = await db.get(ChannelMember, (channel.id, auth.user.id))
@@ -289,6 +320,11 @@ async def get_channel_keys(
             .order_by(User.username.asc(), UserIdentityKey.created_at.asc())
         )
 
+    excluded_ids = (
+        room_state.excluded_user_ids(channel.id)
+        if room_state is not None and not channel.is_private
+        else set()
+    )
     rows = (await db.execute(stmt)).all()
     return [
         ChannelDeviceKeyPublic(
@@ -301,4 +337,5 @@ async def get_channel_keys(
             fingerprint_sha384=key.fingerprint_sha384,
         )
         for key, username in rows
+        if str(key.user_id).lower() not in excluded_ids
     ]

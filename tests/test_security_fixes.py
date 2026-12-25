@@ -35,10 +35,10 @@ from campfire_server.main import create_app
 from campfire_server.pqc import (
     CEK_ENVELOPE_SIG_DOMAIN,
     MSG_SIG_DOMAIN,
-    RECOVERY_RESET_SIG_DOMAIN,
+    RECOVERY_RESET_SIG_DOMAIN_V2,
     aead_encrypt,
     build_cek_envelope_aad,
-    build_recovery_reset_message,
+    build_recovery_reset_message_v2,
     derive_password_keys,
     derive_recovery_keys,
     encrypt_message,
@@ -56,6 +56,8 @@ from campfire_server.security.tokens import (
     DEVICE_SELF_SIG_DOMAIN,
     build_device_self_sig_message,
     create_access_token,
+    hash_invite_code,
+    invite_code_prefix,
 )
 from campfire_server.ws_hub import AppWsHub
 
@@ -605,16 +607,18 @@ def test_h3_immediate_jwt_and_ws_revocation_on_kick_logout_and_recovery() -> Non
                 new_vault_blob = new_nonce + aead_encrypt(
                     new_pw.vault_key, new_nonce, carol["vault"], b""
                 )
-                msg = build_recovery_reset_message(
+                msg = build_recovery_reset_message_v2(
                     cd["challenge_id"],
                     cd["challenge_nonce_b64"],
                     _b64(new_salt),
                     _b64(new_pw.auth_secret),
+                    new_vault_blob,
+                    dict(DEFAULT_KDF_PARAMS),
                 )
                 rsig = sig_sign(
                     carol["sig_kp"].private_key,
                     msg,
-                    domain_prefix=RECOVERY_RESET_SIG_DOMAIN,
+                    domain_prefix=RECOVERY_RESET_SIG_DOMAIN_V2,
                 )
                 comp = client.post(
                     "/api/v1/auth/recovery/complete",
@@ -711,7 +715,16 @@ def test_m2_register_blocks_username_enumeration_without_invite() -> None:
     db, _settings, app = _build_env(require_invite=True)
     try:
         with SyncSession(db.engine) as s:
-            s.add(Invite(code="valid-inv-1", grants_role="member", max_uses=1, use_count=0))
+            s.add(
+                Invite(
+                    id=uuid4(),
+                    code_hash=hash_invite_code("valid-inv-1"),
+                    code_prefix=invite_code_prefix("valid-inv-1"),
+                    grants_role="member",
+                    max_uses=1,
+                    use_count=0,
+                )
+            )
             s.commit()
 
         with TestClient(app) as client:

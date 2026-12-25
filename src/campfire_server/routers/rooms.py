@@ -37,6 +37,7 @@ from campfire_server.rooms.state import (
 from campfire_server.routers.avatars import AvatarRecipe
 from campfire_server.routers.channels import ensure_channel_access, require_active_device
 from campfire_server.security.deps import AuthContext, get_current_auth, get_db, require_role
+from campfire_server.security.rate_limit import check_rate_limit
 from campfire_server.security.tokens import decode_b64_bytes
 from campfire_server.ws_hub import AppWsHub
 
@@ -189,14 +190,26 @@ async def join_channel(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> JoinChannelResponse:
     """Reserve a room slot (30s TTL) and mint a 10-minute LiveKit JWT."""
+    check_rate_limit(
+        request,
+        "room_join",
+        limit=30,
+        window_seconds=60,
+        extra_key=str(auth.user.id),
+    )
     channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    room_state: RoomStateManager = request.app.state.room_state
+    if room_state.is_kicked_excluded(channel.id, auth.user.id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You were recently kicked from this channel and cannot rejoin yet",
+        )
     device_key = await require_active_device(db, auth.user.id, auth.device_id)
     avatar_recipe_str = _compact_avatar_recipe_json(
         payload.avatar_recipe if payload is not None else None
     )
 
     cfg: Settings = request.app.state.settings
-    room_state: RoomStateManager = request.app.state.room_state
     lk_service: LiveKitServiceProtocol = request.app.state.livekit_service
 
     reserved = await room_state.reserve_slot(
@@ -624,6 +637,9 @@ async def kick_member(
                 ChannelMember.user_id == target.id,
             )
         )
+    else:
+        # Record timed exclusion for non-ban kicks from public channels (default 900s).
+        await room_state.record_kick_exclusion(channel.id, target.id)
 
     # 5. Append moderation audit log before commit so DB state is atomic.
     action = "ban" if payload.ban else "kick"

@@ -40,11 +40,11 @@ from campfire_server.main import create_app
 from campfire_server.pqc import (
     CEK_ENVELOPE_SIG_DOMAIN,
     MSG_SIG_DOMAIN,
-    RECOVERY_RESET_SIG_DOMAIN,
+    RECOVERY_RESET_SIG_DOMAIN_V2,
     aead_decrypt,
     aead_encrypt,
     build_cek_envelope_aad,
-    build_recovery_reset_message,
+    build_recovery_reset_message_v2,
     derive_password_keys,
     derive_recovery_keys,
     derive_server_subkey,
@@ -60,7 +60,9 @@ from campfire_server.security.tokens import (
     DEVICE_SELF_SIG_DOMAIN,
     build_device_self_sig_message,
     derive_jwt_signing_key,
+    hash_invite_code,
     hash_opaque_token,
+    invite_code_prefix,
 )
 
 TEST_LK_KEY = "campfire-pytest-lk-key"
@@ -267,7 +269,9 @@ def _seed_invite(db: _SqliteTestDb, *, role: str = "owner", max_uses: int = 1) -
     with db.sync_session() as s:
         s.add(
             Invite(
-                code=code,
+                id=uuid4(),
+                code_hash=hash_invite_code(code),
+                code_prefix=invite_code_prefix(code),
                 grants_role=role,
                 max_uses=max_uses,
                 use_count=0,
@@ -490,16 +494,18 @@ def test_zero_smtp_recovery_key_self_reset(test_env: Any) -> None:
     new_pw_wrapped = new_pw_nonce + aead_encrypt(
         new_pw_keys.vault_key, new_pw_nonce, b'{"secret":"rewrapped"}'
     )
-    reset_msg = build_recovery_reset_message(
+    reset_msg = build_recovery_reset_message_v2(
         ch_body["challenge_id"],
         ch_body["challenge_nonce_b64"],
         _b64(new_salt),
         _b64(new_pw_keys.auth_secret),
+        new_pw_wrapped,
+        dict(DEFAULT_KDF_PARAMS),
     )
     valid_sig = sig_sign(
         meta["identity"]["ik"].private_key,
         reset_msg,
-        domain_prefix=RECOVERY_RESET_SIG_DOMAIN,
+        domain_prefix=RECOVERY_RESET_SIG_DOMAIN_V2,
     )
 
     # Forged signature MUST be rejected.

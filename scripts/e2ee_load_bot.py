@@ -75,6 +75,8 @@ from campfire_server.security.tokens import (
     DEFAULT_KDF_PARAMS,
     DEVICE_SELF_SIG_DOMAIN,
     build_device_self_sig_message,
+    hash_invite_code,
+    invite_code_prefix,
 )
 
 # Reuse canonical v1 transient packet helpers from scripts/e2ee_smoke_bot.py
@@ -912,7 +914,9 @@ async def run_load_bot(args: argparse.Namespace) -> dict[str, Any]:
             with db.sync_session() as s:
                 s.add(
                     Invite(
-                        code=owner_code,
+                        id=uuid4(),
+                        code_hash=hash_invite_code(owner_code),
+                        code_prefix=invite_code_prefix(owner_code),
                         grants_role="owner",
                         expires_at=datetime.now(UTC) + timedelta(hours=1),
                         max_uses=1,
@@ -920,7 +924,9 @@ async def run_load_bot(args: argparse.Namespace) -> dict[str, Any]:
                 )
                 s.add(
                     Invite(
-                        code=bot_code,
+                        id=uuid4(),
+                        code_hash=hash_invite_code(bot_code),
+                        code_prefix=invite_code_prefix(bot_code),
                         grants_role="member",
                         expires_at=datetime.now(UTC) + timedelta(hours=1),
                         max_uses=args.bots + 1,

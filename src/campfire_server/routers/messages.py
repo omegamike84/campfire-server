@@ -109,12 +109,26 @@ async def post_message(
             detail="Only staff may send system messages",
         )
     channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    room_state = getattr(request.app.state, "room_state", None)
+    if room_state is not None and room_state.is_kicked_excluded(channel.id, auth.user.id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You were recently kicked from this channel and cannot post yet",
+        )
     sender_key = await require_active_device(db, auth.user.id, payload.sender_device_id)
 
     if payload.epoch > channel.current_key_epoch:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Invalid message epoch {payload.epoch} (> current {channel.current_key_epoch})",
+        )
+    if payload.epoch < channel.current_key_epoch:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"Stale message epoch {payload.epoch} "
+                f"(current is {channel.current_key_epoch}); rotate/refresh CEK and retry"
+            ),
         )
     epoch_row = await db.get(ChannelKeyEpoch, (channel.id, payload.epoch))
     if epoch_row is None:

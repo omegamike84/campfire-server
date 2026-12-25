@@ -15,13 +15,18 @@ from datetime import UTC, datetime
 from uuid import UUID
 
 import jwt
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
 from sqlalchemy import select
 
 from campfire_server.config import Settings
 from campfire_server.db.models import Session, User, UserIdentityKey
 from campfire_server.security.tokens import ensure_utc, verify_access_token
-from campfire_server.ws_hub import VALID_PRESENCE_STATES, AppWsHub, WsConnection
+from campfire_server.ws_hub import (
+    VALID_PRESENCE_STATES,
+    AppWsHub,
+    WsConnection,
+    WsConnectionLimitError,
+)
 
 router = APIRouter(tags=["ws"])
 
@@ -29,6 +34,7 @@ logger = logging.getLogger("campfire_server.routers.ws")
 
 WS_AUTH_TIMEOUT_SECONDS = 5.0
 WS_CLOSE_UNAUTHORIZED = 4401
+WS_CLOSE_TOO_MANY_CONNECTIONS = 4429
 _FORBIDDEN_QUERY_PARAMS = ("token", "access_token", "jwt", "auth")
 
 
@@ -140,7 +146,14 @@ async def app_websocket(websocket: WebSocket) -> None:
     user_id, device_id, jti, exp_ts = auth_result
     hub: AppWsHub = websocket.app.state.ws_hub
     conn: WsConnection
-    conn, became_online = hub.register(websocket, user_id, device_id, jti)
+    try:
+        conn, became_online = hub.register(websocket, user_id, device_id, jti)
+    except WsConnectionLimitError:
+        await websocket.close(
+            code=WS_CLOSE_TOO_MANY_CONNECTIONS,
+            reason="Too many concurrent connections",
+        )
+        return
 
     try:
         await websocket.send_json(
@@ -175,6 +188,24 @@ async def app_websocket(websocket: WebSocket) -> None:
                 continue
 
             frame_type = frame.get("type")
+            if frame_type in ("ping", "presence"):
+                limiter = getattr(websocket.app.state, "rate_limiter", None)
+                if limiter is not None:
+                    try:
+                        limiter.check(
+                            f"ws_control:{str(user_id).lower()}",
+                            limit=30,
+                            window_seconds=60,
+                        )
+                    except HTTPException:
+                        await websocket.send_json(
+                            {
+                                "type": "error",
+                                "code": "rate_limited",
+                                "detail": "Rate limit exceeded; please retry shortly",
+                            }
+                        )
+                        continue
             if frame_type == "ping":
                 await websocket.send_json(
                     {"type": "pong", "ts": datetime.now(UTC).isoformat()}

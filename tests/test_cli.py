@@ -10,7 +10,11 @@ from sqlalchemy.orm import Session as SyncSession
 
 from campfire_server.cli import main as cli_main
 from campfire_server.db import Base, Channel, Invite, PasswordResetToken, ServerSettings, User
-from campfire_server.security.tokens import hash_opaque_token
+from campfire_server.security.tokens import (
+    hash_invite_code,
+    hash_opaque_token,
+    invite_code_prefix,
+)
 
 
 def _init_sqlite_file(tmp_path: Path) -> str:
@@ -75,14 +79,20 @@ def test_cli_create_owner_and_create_invite(tmp_path: Path, capsys) -> None:
             channels = s.execute(select(Channel)).scalars().all()
             assert len(channels) == 2
 
-            owner_inv = s.get(Invite, owner_code)
+            owner_inv = s.execute(
+                select(Invite).where(Invite.code_hash == hash_invite_code(owner_code))
+            ).scalar_one_or_none()
             assert owner_inv is not None
+            assert owner_inv.code_prefix == invite_code_prefix(owner_code)
             assert owner_inv.grants_role == "owner"
             assert owner_inv.max_uses == 1
             assert owner_inv.use_count == 0
 
-            mod_inv = s.get(Invite, mod_code)
+            mod_inv = s.execute(
+                select(Invite).where(Invite.code_hash == hash_invite_code(mod_code))
+            ).scalar_one_or_none()
             assert mod_inv is not None
+            assert mod_inv.code_prefix == invite_code_prefix(mod_code)
             assert mod_inv.grants_role == "moderator"
             assert mod_inv.max_uses == 3
     finally:

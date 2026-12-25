@@ -32,8 +32,8 @@ from campfire_server.pqc import (
     HYBRID_KEM_PUB_LEN,
     HYBRID_SIG_LEN,
     HYBRID_SIG_PUB_LEN,
-    RECOVERY_RESET_SIG_DOMAIN,
-    build_recovery_reset_message,
+    RECOVERY_RESET_SIG_DOMAIN_V2,
+    build_recovery_reset_message_v2,
     hash_auth_secret,
     hash_auth_secret_async,
     sig_fingerprint_sha384,
@@ -58,6 +58,7 @@ from campfire_server.security.tokens import (
     decode_b64_bytes,
     ensure_utc,
     generate_opaque_token,
+    hash_invite_code,
     hash_opaque_token,
     validate_kdf_params,
 )
@@ -399,7 +400,10 @@ async def register(
     grants_role = "member"
     invite: Invite | None = None
     if payload.invite_code is not None:
-        invite = await db.get(Invite, payload.invite_code)
+        invite_hash = hash_invite_code(payload.invite_code)
+        invite = (
+            await db.execute(select(Invite).where(Invite.code_hash == invite_hash))
+        ).scalar_one_or_none()
         if (
             invite is None
             or invite.revoked
@@ -438,12 +442,12 @@ async def register(
             detail="device_id is already registered",
         )
 
-    if invite is not None and payload.invite_code is not None:
+    if invite is not None:
         # Atomic conditional increment prevents single-use invite race conditions.
         inc_stmt = (
             update(Invite)
             .where(
-                Invite.code == payload.invite_code,
+                Invite.id == invite.id,
                 Invite.revoked.is_(False),
                 (Invite.expires_at.is_(None)) | (Invite.expires_at > now),
                 (Invite.max_uses.is_(None)) | (Invite.use_count < Invite.max_uses),
@@ -569,6 +573,21 @@ async def login(
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Account is banned or inactive",
+        )
+    if user.mfa_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_501_NOT_IMPLEMENTED,
+            detail="MFA is enabled on this account but TOTP verification is not yet implemented",
+        )
+    server_cfg = await db.get(ServerSettings, 1)
+    if (
+        server_cfg is not None
+        and server_cfg.require_mfa_for_staff
+        and user.role in ("owner", "admin", "moderator")
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="MFA is required for staff accounts",
         )
 
     # Check device registration or optional new-device onboarding bundle.
@@ -877,6 +896,11 @@ async def recovery_challenge(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid recovery credentials",
         )
+    if user.mfa_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_501_NOT_IMPLEMENTED,
+            detail="MFA is enabled on this account but TOTP verification is not yet implemented",
+        )
 
     backup = await db.get(UserKeyBackup, user.id)
     if backup is None:
@@ -975,17 +999,19 @@ async def recovery_complete(
         )
 
     challenge_nonce_b64 = b64_encode(challenge.challenge_nonce)
-    reset_message = build_recovery_reset_message(
+    reset_message = build_recovery_reset_message_v2(
         str(challenge.id),
         challenge_nonce_b64,
         payload.new_auth_salt_b64,
         payload.new_auth_secret_b64,
+        new_pw_vault,
+        kdf_params,
     )
     if not await sig_verify_async(
         device_key.ik_sig_pub,
         reset_message,
         signature,
-        domain_prefix=RECOVERY_RESET_SIG_DOMAIN,
+        domain_prefix=RECOVERY_RESET_SIG_DOMAIN_V2,
     ):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -1123,6 +1149,11 @@ async def admin_reset(
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Account is banned or inactive",
+        )
+    if user.mfa_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_501_NOT_IMPLEMENTED,
+            detail="MFA is enabled on this account but TOTP verification is not yet implemented",
         )
 
     existing_same_device = (

@@ -13,6 +13,11 @@ from fastapi import WebSocket
 logger = logging.getLogger("campfire_server.ws_hub")
 
 VALID_PRESENCE_STATES = frozenset({"online", "idle", "dnd"})
+MAX_CONNECTIONS_PER_USER = 8
+
+
+class WsConnectionLimitError(Exception):
+    """Raised when a user exceeds the maximum concurrent WebSocket connections."""
 
 
 def _norm_id(value: str | UUID) -> str:
@@ -45,9 +50,14 @@ class WsConnection:
 class AppWsHub:
     """Tracks active WebSocket connections and fans out scoped JSON events."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, max_connections_per_user: int = MAX_CONNECTIONS_PER_USER) -> None:
         self._connections: dict[str, set[WsConnection]] = {}
         self._presence: dict[str, str] = {}
+        self._max_connections_per_user = max_connections_per_user
+
+    def connection_count(self, user_id: str | UUID) -> int:
+        bucket = self._connections.get(_norm_id(user_id))
+        return len(bucket) if bucket is not None else 0
 
     def register(
         self,
@@ -59,13 +69,18 @@ class AppWsHub:
         """Register an authenticated socket. Returns ``(connection, became_online)``."""
         ukey = _norm_id(user_id)
         dkey = _norm_id(device_id)
+        bucket = self._connections.get(ukey)
+        if bucket is not None and len(bucket) >= self._max_connections_per_user:
+            raise WsConnectionLimitError(
+                f"Maximum concurrent WebSocket connections ({self._max_connections_per_user}) "
+                "reached for user"
+            )
         conn = WsConnection(
             websocket=websocket,
             user_id=ukey,
             device_id=dkey,
             session_jti=session_jti,
         )
-        bucket = self._connections.get(ukey)
         became_online = False
         if bucket is None:
             bucket = set()

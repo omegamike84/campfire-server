@@ -18,6 +18,7 @@ from typing import Any
 from uuid import UUID
 
 DEFAULT_RESERVATION_TTL_S = 30.0
+DEFAULT_KICK_EXCLUSION_TTL_S = 900.0
 
 
 class SeatConflictError(Exception):
@@ -103,6 +104,7 @@ class _ChannelRoom:
     seats: dict[str, str] = field(default_factory=dict)
     toast_user_id: str | None = None
     toast_expires_at: datetime | None = None
+    kick_exclusions: dict[str, float] = field(default_factory=dict)
 
 
 def _norm_id(value: str | UUID) -> str:
@@ -135,6 +137,62 @@ class RoomStateManager:
         expired = [uid for uid, exp in room.reservations.items() if exp <= now]
         for uid in expired:
             del room.reservations[uid]
+
+    def _prune_expired_exclusions(self, room: _ChannelRoom, now: float) -> None:
+        expired = [uid for uid, exp in room.kick_exclusions.items() if exp <= now]
+        for uid in expired:
+            del room.kick_exclusions[uid]
+
+    async def record_kick_exclusion(
+        self,
+        channel_id: str | UUID,
+        user_id: str | UUID,
+        ttl_s: float = DEFAULT_KICK_EXCLUSION_TTL_S,
+    ) -> None:
+        """Record a timed non-ban kick exclusion for ``user_id`` in ``channel_id``."""
+        ckey = _norm_id(channel_id)
+        ukey = _norm_id(user_id)
+        async with self._lock_for(ckey):
+            room = self._room_for(ckey)
+            now = self._clock()
+            self._prune_expired_exclusions(room, now)
+            room.kick_exclusions[ukey] = now + ttl_s
+
+    async def clear_kick_exclusion(
+        self,
+        channel_id: str | UUID,
+        user_id: str | UUID,
+    ) -> bool:
+        """Clear an active kick exclusion for ``user_id`` in ``channel_id``."""
+        ckey = _norm_id(channel_id)
+        ukey = _norm_id(user_id)
+        async with self._lock_for(ckey):
+            room = self._rooms.get(ckey)
+            if room is None:
+                return False
+            return room.kick_exclusions.pop(ukey, None) is not None
+
+    def is_kicked_excluded(
+        self,
+        channel_id: str | UUID,
+        user_id: str | UUID,
+    ) -> bool:
+        """Return ``True`` if ``user_id`` is currently within a kick-exclusion TTL."""
+        room = self._rooms.get(_norm_id(channel_id))
+        if room is None:
+            return False
+        now = self._clock()
+        self._prune_expired_exclusions(room, now)
+        return _norm_id(user_id) in room.kick_exclusions
+
+    def excluded_user_ids(self, channel_id: str | UUID) -> set[str]:
+        """Return the set of normalized user IDs currently kick-excluded from ``channel_id``."""
+        room = self._rooms.get(_norm_id(channel_id))
+        if room is None:
+            return set()
+        now = self._clock()
+        self._prune_expired_exclusions(room, now)
+        return set(room.kick_exclusions.keys())
 
     def occupancy_count(self, channel_id: str | UUID) -> int:
         """Return active LiveKit occupant count (webhook-driven)."""

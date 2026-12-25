@@ -121,6 +121,7 @@ class UploadEnvelopesResponse(BaseModel):
 class EnvelopePublic(BaseModel):
     channel_id: UUID
     epoch: int
+    sender_user_id: UUID
     sender_device_id: UUID
     sender_ik_sig_pub: str
     recipient_device_id: UUID
@@ -320,6 +321,11 @@ async def create_channel_epoch(
         window_seconds=60,
         extra_key=f"{auth.user.id}:{channel_id}",
     )
+    if payload.sender_device_id != auth.device_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="sender_device_id must match the authenticated device",
+        )
     channel = await ensure_channel_access(db, channel_id, auth.user.id)
     await require_active_device(db, auth.user.id, payload.sender_device_id)
 
@@ -395,22 +401,49 @@ async def create_channel_epoch(
 async def upload_cek_envelopes(
     channel_id: UUID,
     payload: UploadEnvelopesRequest,
+    request: Request,
     auth: AuthContext = Depends(require_role("owner", "admin", "moderator")),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> UploadEnvelopesResponse:
+    check_rate_limit(
+        request,
+        "cek_envelopes_upload",
+        limit=30,
+        window_seconds=60,
+        extra_key=f"{auth.user.id}:{channel_id}",
+    )
     if payload.sender_device_id != auth.device_id:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="sender_device_id must match the authenticated device",
         )
     channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    room_state = getattr(request.app.state, "room_state", None)
+    if room_state is not None and room_state.is_kicked_excluded(channel.id, auth.user.id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You were recently kicked from this channel and cannot upload envelopes yet",
+        )
     sender_key = await require_active_device(db, auth.user.id, payload.sender_device_id)
 
+    if payload.epoch != channel.current_key_epoch:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"Envelopes may only be uploaded for current epoch {channel.current_key_epoch} "
+                f"(got {payload.epoch})"
+            ),
+        )
     epoch_row = await db.get(ChannelKeyEpoch, (channel.id, payload.epoch))
     if epoch_row is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Channel epoch {payload.epoch} does not exist; create epoch first",
+        )
+    if epoch_row.created_by_device_id != auth.device_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only the device that created this epoch may upload its envelopes",
         )
 
     seen_recipients: set[UUID] = set()
@@ -543,7 +576,11 @@ async def get_my_envelopes(
         )
 
     stmt = (
-        select(ChannelKeyEnvelope, UserIdentityKey.ik_sig_pub)
+        select(
+            ChannelKeyEnvelope,
+            UserIdentityKey.ik_sig_pub,
+            UserIdentityKey.user_id,
+        )
         .join(
             UserIdentityKey,
             UserIdentityKey.device_id == ChannelKeyEnvelope.sender_device_id,
@@ -564,6 +601,7 @@ async def get_my_envelopes(
         EnvelopePublic(
             channel_id=env.channel_id,
             epoch=env.epoch,
+            sender_user_id=sender_user_id,
             sender_device_id=env.sender_device_id,
             sender_ik_sig_pub=b64_encode(sender_ik_pub),
             recipient_device_id=env.recipient_device_id,
@@ -572,5 +610,5 @@ async def get_my_envelopes(
             sender_sig=b64_encode(env.sender_sig),
             created_at=env.created_at,
         )
-        for env, sender_ik_pub in rows
+        for env, sender_ik_pub, sender_user_id in rows
     ]

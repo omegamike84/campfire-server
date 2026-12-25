@@ -19,6 +19,7 @@ import asyncio
 import ctypes
 import ctypes.util
 import hashlib
+import json
 import os
 import threading
 import weakref
@@ -107,6 +108,7 @@ VAULT_KEY_INFO: Final[bytes] = b"campfire-vault-v1"
 RECOVERY_AUTH_INFO: Final[bytes] = b"campfire-recovery-auth-v1"
 RECOVERY_VAULT_INFO: Final[bytes] = b"campfire-recovery-vault-v1"
 RECOVERY_RESET_SIG_DOMAIN: Final[bytes] = b"campfire-recovery-reset-v1|"
+RECOVERY_RESET_SIG_DOMAIN_V2: Final[bytes] = b"campfire-recovery-reset-v2|"
 CEK_ENVELOPE_AAD_PREFIX: Final[bytes] = b"campfire-cek-env-aad-v1|"
 CEK_ENVELOPE_SIG_DOMAIN: Final[bytes] = b"campfire-cek-env-sig-v1|"
 SERVER_SECRET_INFO_PREFIX: Final[bytes] = b"campfire-server-secret-v1|"
@@ -934,7 +936,7 @@ def build_recovery_reset_message(
     new_auth_salt_b64: str | bytes,
     new_auth_secret_b64: str | bytes,
 ) -> bytes:
-    """Build canonical message signed with ``IK_sig`` (prefix ``RECOVERY_RESET_SIG_DOMAIN``)."""
+    """Build canonical v1 message signed with ``IK_sig`` (prefix ``RECOVERY_RESET_SIG_DOMAIN``)."""
     ch_id = _to_utf8_no_pipe(challenge_id, "challenge_id")
     nonce_b64 = _to_utf8_no_pipe(challenge_nonce_b64, "challenge_nonce_b64")
     salt_b64 = _to_utf8_no_pipe(new_auth_salt_b64, "new_auth_salt_b64")
@@ -945,6 +947,67 @@ def build_recovery_reset_message(
             "new_auth_secret_b64 must be non-empty"
         )
     return ch_id + b"|" + nonce_b64 + b"|" + salt_b64 + b"|" + secret_b64
+
+
+def build_recovery_reset_message_v2(
+    challenge_id: str | bytes,
+    challenge_nonce_b64: str | bytes,
+    new_auth_salt_b64: str | bytes,
+    new_auth_secret_b64: str | bytes,
+    new_password_wrapped_vault: bytes,
+    kdf_params: dict[str, object],
+) -> bytes:
+    """Build canonical v2 message signed with ``IK_sig`` (prefix ``RECOVERY_RESET_SIG_DOMAIN_V2``).
+
+    Binds the recovery reset signature to the SHA-384 digest of the new wrapped vault blob
+    and canonical compact sorted-key KDF parameters JSON.
+    """
+    ch_id = _to_utf8_no_pipe(challenge_id, "challenge_id")
+    nonce_b64 = _to_utf8_no_pipe(challenge_nonce_b64, "challenge_nonce_b64")
+    salt_b64 = _to_utf8_no_pipe(new_auth_salt_b64, "new_auth_salt_b64")
+    secret_b64 = _to_utf8_no_pipe(new_auth_secret_b64, "new_auth_secret_b64")
+    if not ch_id or not nonce_b64 or not salt_b64 or not secret_b64:
+        raise ValueError(
+            "challenge_id, challenge_nonce_b64, new_auth_salt_b64, and "
+            "new_auth_secret_b64 must be non-empty"
+        )
+    if not new_password_wrapped_vault:
+        raise ValueError("new_password_wrapped_vault must be non-empty")
+
+    memory_kib = kdf_params.get("memory_kib")
+    parallelism = kdf_params.get("parallelism")
+    time_cost = kdf_params.get("time_cost")
+    for field_name, val in (
+        ("memory_kib", memory_kib),
+        ("parallelism", parallelism),
+        ("time_cost", time_cost),
+    ):
+        if isinstance(val, bool) or not isinstance(val, int):
+            raise ValueError(f"kdf_params[{field_name!r}] must be an integer")
+
+    vault_sha384_hex = hashlib.sha384(new_password_wrapped_vault).hexdigest().encode("ascii")
+    canonical_kdf_json = json.dumps(
+        {
+            "memory_kib": memory_kib,
+            "parallelism": parallelism,
+            "time_cost": time_cost,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return (
+        ch_id
+        + b"|"
+        + nonce_b64
+        + b"|"
+        + salt_b64
+        + b"|"
+        + secret_b64
+        + b"|"
+        + vault_sha384_hex
+        + b"|"
+        + canonical_kdf_json
+    )
 
 
 def aead_encrypt(

@@ -30,11 +30,13 @@ _SENSITIVE_SUBSTRINGS = (
     "recovery",
     "cek",
     "mek",
+    "totp",
+    "invite",
 )
 
 _BEARER_RE = re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9\-._~+/]+=*")
 _JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*")
-_QUERY_TOKEN_RE = re.compile(r"(?i)([?&](?:access_)?token=)[^&\s\"'<>]+")
+_QUERY_TOKEN_RE = re.compile(r"(?i)([?&](?:access_token|token|jwt|auth)=)[^&\s\"'<>]+")
 
 _UVICORN_LOGGERS = ("uvicorn", "uvicorn.error", "uvicorn.access")
 

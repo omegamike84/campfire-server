@@ -289,7 +289,7 @@ class RecoveryResetChallenge(Base):
 
 
 class Invite(Base):
-    """High-entropy server invite codes."""
+    """High-entropy server invite codes stored strictly as SHA-384 hashes."""
 
     __tablename__ = "invites"
     __table_args__ = (
@@ -301,7 +301,9 @@ class Invite(Base):
         CheckConstraint("max_uses IS NULL OR max_uses >= 1", name="max_uses_positive"),
     )
 
-    code: Mapped[str] = mapped_column(String(128), primary_key=True)
+    id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
+    code_hash: Mapped[str] = mapped_column(String(96), nullable=False, unique=True, index=True)
+    code_prefix: Mapped[str] = mapped_column(String(12), nullable=False)
     created_by: Mapped[UUID | None] = mapped_column(
         _UUID, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )

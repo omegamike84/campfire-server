@@ -32,7 +32,12 @@ from campfire_server.pqc import (
     sig_keygen,
     sig_public_from_private,
 )
-from campfire_server.security.tokens import generate_opaque_token, hash_opaque_token
+from campfire_server.security.tokens import (
+    generate_opaque_token,
+    hash_invite_code,
+    hash_opaque_token,
+    invite_code_prefix,
+)
 
 _SERVER_IDENTITY_PURPOSE = "server_sig_private_key"
 _VALID_ROLES = ("owner", "admin", "moderator", "member")
@@ -97,7 +102,9 @@ def _cmd_create_owner(args: argparse.Namespace, cfg: Settings, database_url: str
             code = secrets.token_urlsafe(24)
             expires_at = datetime.now(UTC) + timedelta(hours=args.expires_hours)
             invite = Invite(
-                code=code,
+                id=uuid4(),
+                code_hash=hash_invite_code(code),
+                code_prefix=invite_code_prefix(code),
                 created_by=None,
                 grants_role="owner",
                 expires_at=expires_at,
@@ -138,7 +145,9 @@ def _cmd_create_invite(args: argparse.Namespace, _cfg: Settings, database_url: s
                 else None
             )
             invite = Invite(
-                code=code,
+                id=uuid4(),
+                code_hash=hash_invite_code(code),
+                code_prefix=invite_code_prefix(code),
                 created_by=None,
                 grants_role=args.role,
                 expires_at=expires_at,
