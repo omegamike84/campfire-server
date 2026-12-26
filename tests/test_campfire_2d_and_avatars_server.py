@@ -19,7 +19,7 @@ from sqlalchemy import create_engine, inspect, select
 from sqlalchemy.orm import Session as SyncSession
 
 from campfire_server.config import Settings
-from campfire_server.db.models import Channel, ServerSettings, UserCampfireAvatar
+from campfire_server.db.models import Channel, ServerSettings, User, UserCampfireAvatar
 from campfire_server.main import create_app
 from campfire_server.rooms.manifests import RoomManifestRegistry
 from tests.test_phase2_rbac_admin import (
@@ -63,11 +63,13 @@ def _preset_payload(name: str = "Ranger", *, is_default: bool = False) -> dict[s
     }
 
 
-def test_all_five_manifests_load_and_sort_stably() -> None:
+def test_all_seven_manifests_load_and_sort_stably() -> None:
     registry = RoomManifestRegistry()
     manifests = registry.list_manifests()
     assert [m.scene_id for m in manifests] == [
         "forest_camp_v1",
+        "scifi_outpost_v1",
+        "wild_west_saloon_v1",
         "dark_hearth_2d_v1",
         "retro_forest_camp_2d_v1",
         "starship_bridge_2d_v1",
@@ -76,6 +78,8 @@ def test_all_five_manifests_load_and_sort_stably() -> None:
 
     expected_meta = {
         "forest_camp_v1": ("3d", "Forest Camp", "fantasy", None, None, 12),
+        "scifi_outpost_v1": ("3d", "Sci-Fi Outpost", "scifi", None, None, 12),
+        "wild_west_saloon_v1": ("3d", "Wild West Saloon", "western", None, None, 12),
         "retro_forest_camp_2d_v1": ("2d", "Retro Woodland Camp", "fantasy", 16, "cozy_dusk", 12),
         "dark_hearth_2d_v1": ("2d", "Dark Hearth Encampment", "dark", 16, "dark_hearth", 10),
         "starship_bridge_2d_v1": ("2d", "Starship Deck", "scifi", 16, "starship_deck", 10),
@@ -122,6 +126,14 @@ def test_all_five_manifests_load_and_sort_stably() -> None:
         if renderer == "2d":
             assert manifest.raw.get("pixels_per_meter") == 16
 
+    assert (
+        registry.get("scifi_outpost_v1").raw["audio"]["ambient_emitters"][0]["sfx_id"]  # type: ignore[union-attr]
+        == "scifi_hum"
+    )
+    assert (
+        registry.get("wild_west_saloon_v1").raw["audio"]["ambient_emitters"][0]["sfx_id"]  # type: ignore[union-attr]
+        == "saloon_ambience"
+    )
     assert (
         registry.get("retro_forest_camp_2d_v1").raw["audio"]["ambient_emitters"][0]["sfx_id"]  # type: ignore[union-attr]
         == "campfire"
@@ -203,7 +215,7 @@ def test_info_returns_scenes_and_2d_bootstrap_policy() -> None:
             body = info.json()
             assert "campfire_2d" in body["capabilities"]
             assert body["default_campfire_scene_id"] == "retro_forest_camp_2d_v1"
-            assert len(body["scenes"]) == 5
+            assert len(body["scenes"]) == 7
             assert body["scenes"][0]["scene_id"] == "forest_camp_v1"
             assert body["scenes"][0]["renderer"] == "3d"
             assert body["scene_ids"] == [s["scene_id"] for s in body["scenes"]]
@@ -445,6 +457,84 @@ def test_per_channel_avatar_overrides_crud_and_idor_guards() -> None:
             with SyncSession(db.engine) as s:
                 rows = s.execute(select(UserCampfireAvatar)).scalars().all()
                 assert rows == []
+    finally:
+        db.dispose()
+
+
+def test_delete_avatar_preset_crud_idor_and_default_clear() -> None:
+    db = _SqliteTestDb()
+    cfg = _make_settings()
+    app = create_app(cfg, session_factory=db.session_factory, livekit_service=_FakeLiveKitService())
+    try:
+        with TestClient(app) as client:
+            owner = _register_user(client, db, username="owner", role="owner")
+            alice = _register_user(client, db, username="alice", role="member")
+            bob = _register_user(client, db, username="bob", role="member")
+
+            pub_ch = client.post(
+                "/api/v1/channels",
+                headers=owner["headers"],
+                json={
+                    "name": "Saloon",
+                    "type": "campfire",
+                    "scene_id": "wild_west_saloon_2d_v1",
+                },
+            ).json()
+
+            alice_p1 = client.post(
+                "/api/v1/avatars/presets",
+                headers=alice["headers"],
+                json=_preset_payload("DefaultRanger", is_default=True),
+            )
+            assert alice_p1.status_code == 201, alice_p1.text
+            preset_id = alice_p1.json()["id"]
+
+            # Assign override referencing this preset
+            ov = client.put(
+                f"/api/v1/avatars/channel-overrides/{pub_ch['id']}",
+                headers=alice["headers"],
+                json={"preset_id": preset_id},
+            )
+            assert ov.status_code == 200
+
+            # Bob cannot delete Alice's preset -> 403
+            denied = client.delete(
+                f"/api/v1/avatars/presets/{preset_id}",
+                headers=bob["headers"],
+            )
+            assert denied.status_code == 403
+
+            # Missing preset -> 404
+            missing = client.delete(
+                f"/api/v1/avatars/presets/{uuid4()}",
+                headers=alice["headers"],
+            )
+            assert missing.status_code == 404
+
+            # Alice deletes her own default preset -> 204
+            deleted = client.delete(
+                f"/api/v1/avatars/presets/{preset_id}",
+                headers=alice["headers"],
+            )
+            assert deleted.status_code == 204
+
+            # Second delete returns 404
+            deleted_again = client.delete(
+                f"/api/v1/avatars/presets/{preset_id}",
+                headers=alice["headers"],
+            )
+            assert deleted_again.status_code == 404
+
+            # Confirm preset, override, and default_avatar_preset_id are all cleared
+            assert client.get("/api/v1/avatars/presets", headers=alice["headers"]).json() == []
+            assert (
+                client.get("/api/v1/avatars/channel-overrides", headers=alice["headers"]).json()
+                == []
+            )
+            with SyncSession(db.engine) as s:
+                user_row = s.execute(select(User).where(User.username == "alice")).scalar_one()
+                assert user_row.default_avatar_preset_id is None
+                assert s.execute(select(UserCampfireAvatar)).scalars().all() == []
     finally:
         db.dispose()
 

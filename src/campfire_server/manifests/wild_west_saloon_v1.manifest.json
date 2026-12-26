@@ -1,0 +1,406 @@
+{
+	"schema_version": 1,
+	"scene_id": "wild_west_saloon_v1",
+	"theme_tag": "western",
+	"max_occupants": 16,
+	"triangle_count": 21792,
+	"bounds": {
+		"min": [
+			-10.0,
+			-0.3,
+			-8.5
+		],
+		"max": [
+			10.0,
+			5.375,
+			8.5
+		],
+		"size": [
+			20.0,
+			5.675,
+			17.0
+		]
+	},
+	"spawns": [
+		{
+			"id": "Spawn_01",
+			"position": [
+				-0.35,
+				0.05,
+				4.85
+			],
+			"rotation_y": -3.1416
+		},
+		{
+			"id": "Spawn_02",
+			"position": [
+				1.123,
+				0.05,
+				4.511
+			],
+			"rotation_y": -2.7975
+		},
+		{
+			"id": "Spawn_03",
+			"position": [
+				2.372,
+				0.05,
+				3.547
+			],
+			"rotation_y": -2.4284
+		},
+		{
+			"id": "Spawn_04",
+			"position": [
+				3.1,
+				0.05,
+				2.103
+			],
+			"rotation_y": -2.0293
+		},
+		{
+			"id": "Spawn_05",
+			"position": [
+				3.1,
+				0.05,
+				0.4
+			],
+			"rotation_y": -1.5708
+		},
+		{
+			"id": "Spawn_06",
+			"position": [
+				3.1,
+				0.05,
+				-1.303
+			],
+			"rotation_y": -1.1123
+		},
+		{
+			"id": "Spawn_07",
+			"position": [
+				2.372,
+				0.05,
+				-2.747
+			],
+			"rotation_y": -0.7132
+		},
+		{
+			"id": "Spawn_08",
+			"position": [
+				1.123,
+				0.05,
+				-3.711
+			],
+			"rotation_y": -0.3441
+		},
+		{
+			"id": "Spawn_09",
+			"position": [
+				-0.35,
+				0.05,
+				-4.05
+			],
+			"rotation_y": 0.0
+		},
+		{
+			"id": "Spawn_10",
+			"position": [
+				-1.823,
+				0.05,
+				-3.711
+			],
+			"rotation_y": 0.3441
+		},
+		{
+			"id": "Spawn_11",
+			"position": [
+				-3.072,
+				0.05,
+				-2.747
+			],
+			"rotation_y": 0.7132
+		},
+		{
+			"id": "Spawn_12",
+			"position": [
+				-3.907,
+				0.05,
+				-1.303
+			],
+			"rotation_y": 1.1243
+		},
+		{
+			"id": "Spawn_13",
+			"position": [
+				-4.2,
+				0.05,
+				0.4
+			],
+			"rotation_y": 1.5708
+		},
+		{
+			"id": "Spawn_14",
+			"position": [
+				-3.907,
+				0.05,
+				2.103
+			],
+			"rotation_y": 2.0173
+		},
+		{
+			"id": "Spawn_15",
+			"position": [
+				-3.072,
+				0.05,
+				3.547
+			],
+			"rotation_y": 2.4284
+		},
+		{
+			"id": "Spawn_16",
+			"position": [
+				-1.823,
+				0.05,
+				4.511
+			],
+			"rotation_y": 2.7975
+		}
+	],
+	"seats": [
+		{
+			"id": "Seat_chair_01",
+			"seat_type": "chair",
+			"position": [
+				-0.35,
+				0.46,
+				1.68
+			],
+			"rotation_y": -3.1416
+		},
+		{
+			"id": "Seat_chair_02",
+			"seat_type": "chair",
+			"position": [
+				-0.35,
+				0.46,
+				-0.88
+			],
+			"rotation_y": 0.0
+		},
+		{
+			"id": "Seat_chair_03",
+			"seat_type": "chair",
+			"position": [
+				0.93,
+				0.46,
+				0.4
+			],
+			"rotation_y": -1.5708
+		},
+		{
+			"id": "Seat_chair_04",
+			"seat_type": "chair",
+			"position": [
+				-1.63,
+				0.46,
+				0.4
+			],
+			"rotation_y": 1.5708
+		},
+		{
+			"id": "Seat_chair_05",
+			"seat_type": "chair",
+			"position": [
+				-6.65,
+				0.46,
+				2.3
+			],
+			"rotation_y": 1.5708
+		},
+		{
+			"id": "Seat_chair_06",
+			"seat_type": "chair",
+			"position": [
+				-4.35,
+				0.46,
+				2.3
+			],
+			"rotation_y": -1.5708
+		},
+		{
+			"id": "Seat_chair_07",
+			"seat_type": "chair",
+			"position": [
+				-5.4,
+				0.46,
+				-4.5
+			],
+			"rotation_y": 0.6632
+		},
+		{
+			"id": "Seat_chair_08",
+			"seat_type": "chair",
+			"position": [
+				-3.55,
+				0.46,
+				-4.9
+			],
+			"rotation_y": 0.3142
+		},
+		{
+			"id": "Seat_stool_01",
+			"seat_type": "stool",
+			"position": [
+				4.35,
+				0.58,
+				-3.1
+			],
+			"rotation_y": 1.5708
+		},
+		{
+			"id": "Seat_stool_02",
+			"seat_type": "stool",
+			"position": [
+				4.35,
+				0.58,
+				-1.7
+			],
+			"rotation_y": 1.5708
+		},
+		{
+			"id": "Seat_stool_03",
+			"seat_type": "stool",
+			"position": [
+				4.35,
+				0.58,
+				-0.3
+			],
+			"rotation_y": 1.5708
+		},
+		{
+			"id": "Seat_stool_04",
+			"seat_type": "stool",
+			"position": [
+				4.35,
+				0.58,
+				1.1
+			],
+			"rotation_y": 1.5708
+		}
+	],
+	"audio_zones": [
+		{
+			"id": "AudioZone_bar_01",
+			"position": [
+				5.2,
+				1.3,
+				-1.0
+			],
+			"size": [
+				6.4,
+				2.8,
+				6.4
+			],
+			"radius": 3.2,
+			"acoustic_only": true
+		},
+		{
+			"id": "AudioZone_floor_01",
+			"position": [
+				-0.35,
+				1.3,
+				0.4
+			],
+			"size": [
+				9.0,
+				2.8,
+				9.0
+			],
+			"radius": 4.5,
+			"acoustic_only": true
+		}
+	],
+	"screens": [
+		{
+			"id": "Screen_main",
+			"position": [
+				0.0,
+				2.5,
+				-7.47
+			],
+			"rotation_y": 0.0,
+			"size": [
+				3.8,
+				2.138
+			]
+		}
+	],
+	"keepers": [
+		{
+			"id": "Keeper_01",
+			"position": [
+				6.85,
+				0.0,
+				-1.0
+			],
+			"rotation_y": -1.5708
+		}
+	],
+	"colliders": [
+		"BarCounter-col",
+		"Floor-col",
+		"Piano-col",
+		"PokerTable-col",
+		"ScreenFrame-col",
+		"WallEast-col",
+		"WallNorth-col",
+		"WallSouth-col",
+		"WallWest-col"
+	],
+	"audio": {
+		"default_track_id": "saloon_ragtime",
+		"music_bus": "Music",
+		"ambience_bus": "AmbienceSFX",
+		"default_music_volume_db": -16.0,
+		"default_ambience_volume_db": -18.0,
+		"toast_duck_db": -5.0,
+		"crossfade_seconds": 1.5,
+		"playlist": [
+			{
+				"id": "saloon_ragtime",
+				"title": "Saloon Ragtime",
+				"resource_path": "res://assets/audio/music/western/saloon_ragtime.ogg",
+				"loop": true
+			},
+			{
+				"id": "dusty_trail",
+				"title": "Dusty Trail",
+				"resource_path": "res://assets/audio/music/western/dusty_trail.ogg",
+				"loop": true
+			},
+			{
+				"id": "lantern_waltz",
+				"title": "Lantern Waltz",
+				"resource_path": "res://assets/audio/music/western/lantern_waltz.ogg",
+				"loop": true
+			}
+		],
+		"ambient_emitters": [
+			{
+				"id": "Ambient_saloon_ambience_01",
+				"sfx_id": "saloon_ambience",
+				"position": [
+					-0.35,
+					1.2,
+					0.4
+				],
+				"max_distance_m": 8.5,
+				"unit_size_m": 2.5,
+				"bus": "AmbienceSFX"
+			}
+		]
+	},
+	"display_name": "Wild West Saloon",
+	"renderer": "3d"
+}

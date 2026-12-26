@@ -10,7 +10,7 @@ from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from sqlalchemy import func, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -249,6 +249,36 @@ async def upsert_avatar_preset(
         ) from exc
     await db.refresh(preset)
     return _preset_to_public(preset)
+
+
+@router.delete(
+    "/presets/{preset_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+async def delete_avatar_preset(
+    preset_id: UUID,
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> Response:
+    preset = await db.get(AvatarPreset, preset_id)
+    if preset is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Avatar preset not found",
+        )
+    if preset.user_id != auth.user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Cannot delete another user's avatar preset",
+        )
+    await db.execute(
+        delete(UserCampfireAvatar).where(UserCampfireAvatar.preset_id == preset.id)
+    )
+    if auth.user.default_avatar_preset_id == preset.id:
+        auth.user.default_avatar_preset_id = None
+    await db.delete(preset)
+    await db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 def _override_to_public(row: UserCampfireAvatar) -> ChannelAvatarOverridePublic:
