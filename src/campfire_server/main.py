@@ -1,0 +1,740 @@
+"""FastAPI application factory for campfire-server (Phase 0 + Phase 1).
+
+Core endpoints:
+- ``GET /api/v1/info`` — pre-auth server discovery & Hybrid Ed25519+ML-DSA-65 identity key
+- ``GET /healthz`` — service & LiveKit reachability probe (zero secret leakage)
+- ``POST /api/v1/dev/livekit-token`` — Phase 0 dev-only 10-minute LiveKit JWT minter
+  (registered ONLY when ``CAMPFIRE_DEV_MODE=true``)
+- ``/api/v1/auth/*`` — registration, login-challenge, login, refresh rotation, recovery, admin-reset
+- ``/api/v1/keys/*``, ``/api/v1/users/{id}/keys``, ``/api/v1/channels/{id}/keys`` — PQ key directory
+- ``/api/v1/channels/*`` — channels, monotonic epochs, and PQ-wrapped CEK envelopes
+- ``/api/v1/channels/{id}/messages`` — zero-plaintext ciphertext-only messages
+- ``/api/v1/avatars/presets`` — strict allowlisted modular avatar recipes
+- ``/api/v1/invites`` — owner/admin invite management
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import contextlib
+import logging
+import os
+import re
+import time
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Annotated, Any, Literal
+from uuid import UUID
+
+import httpx
+from fastapi import FastAPI, HTTPException, Request, Response, status
+from livekit import api as livekit_api
+from pydantic import BaseModel, Field
+from sqlalchemy import delete, or_, select, text
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncEngine
+
+from campfire_server.config import Settings
+from campfire_server.db.bootstrap import ensure_server_initialized
+from campfire_server.db.models import (
+    AccountClaimToken,
+    Attachment,
+    PasswordResetToken,
+    RecoveryResetChallenge,
+    ServerSettings,
+    Session,
+)
+from campfire_server.db.session import create_engine_and_sessionmaker
+from campfire_server.logging_config import configure_logging
+from campfire_server.pqc import (
+    HYBRID_SIG_PRIV_LEN,
+    PQC_SUITE_VERSION,
+    HybridSigKeypair,
+    decrypt_server_secret,
+    encrypt_server_secret,
+    get_pqc_backend,
+    sig_fingerprint_sha384,
+    sig_keygen,
+    sig_public_from_private,
+)
+from campfire_server.rooms import (
+    LiveKitService,
+    LiveKitServiceProtocol,
+    RoomManifestRegistry,
+    RoomStateManager,
+)
+from campfire_server.routers import (
+    admin,
+    attachments,
+    auth,
+    avatars,
+    bots,
+    channels,
+    dms,
+    emojis,
+    friends,
+    invites,
+    keys,
+    messages,
+    polls,
+    reactions,
+    read_states,
+    rooms,
+    users,
+    webhooks,
+    ws,
+)
+from campfire_server.security.rate_limit import SlidingWindowRateLimiter
+from campfire_server.security.smtp import is_smtp_configured
+from campfire_server.ws_hub import AppWsHub
+
+logger = logging.getLogger("campfire_server")
+
+_SERVER_IDENTITY_PURPOSE = "server_sig_private_key"
+_LIVEKIT_TOKEN_TTL_SECONDS = 600
+_MAINTENANCE_INTERVAL_SECONDS = 900.0
+_HEALTHZ_CACHE_TTL_SECONDS = 3.0
+_HEX_SHA384_RE = re.compile(r"^[0-9a-fA-F]{96}$")
+_ROLE_TYPE = Literal["owner", "admin", "moderator", "member"]
+
+
+class SceneInfo(BaseModel):
+    scene_id: str
+    display_name: str
+    renderer: Literal["3d", "2d"]
+    theme_tag: str
+    max_occupants: int
+    tile_size: int | None = None
+    mood_preset: str | None = None
+
+
+class ServerInfoResponse(BaseModel):
+    server_version: str
+    api_version: str
+    min_client_version: str
+    pqc_suite_version: str
+    server_sig_public_key: str
+    server_sig_fingerprint_sha384: str
+    community_name: str
+    require_invite: bool
+    max_stream_bitrate_kbps: int = 6000
+    max_concurrent_streams: int = 4
+    capabilities: list[str]
+    scene_ids: list[str]
+    scenes: list[SceneInfo] = Field(default_factory=list)
+    default_campfire_scene_id: str = "retro_forest_camp_2d_v1"
+    has_server_icon: bool = False
+    icon_sha256: str | None = None
+
+
+class HealthChecks(BaseModel):
+    app: Literal["ok"]
+    livekit: Literal["ok", "unreachable", "unconfigured"]
+
+
+class HealthResponse(BaseModel):
+    status: Literal["ok", "degraded"]
+    checks: HealthChecks
+
+
+class DevLiveKitTokenRequest(BaseModel):
+    channel_id: UUID
+    user_id: UUID
+    device_id: UUID
+    display_name: Annotated[str, Field(min_length=1, max_length=64)]
+    ik_fingerprint: Annotated[str, Field(min_length=96, max_length=96)]
+    role: _ROLE_TYPE = "member"
+    current_key_epoch: Annotated[int, Field(ge=1)] = 1
+
+
+class DevLiveKitTokenResponse(BaseModel):
+    livekit_url: str
+    token: str
+    room_name: str
+    expires_in_seconds: int
+    current_key_epoch: int
+
+
+def _load_or_create_server_identity(settings: Settings) -> HybridSigKeypair:
+    """Load persistent encrypted Hybrid Ed25519+ML-DSA-65 server identity key, or generate one."""
+    key_path: Path | None = settings.server_key_path
+    if key_path is None:
+        return sig_keygen()
+
+    if key_path.exists():
+        encrypted = key_path.read_bytes()
+        priv_bytes = decrypt_server_secret(
+            settings.secret_key_bytes,
+            _SERVER_IDENTITY_PURPOSE,
+            encrypted,
+        )
+        if len(priv_bytes) != HYBRID_SIG_PRIV_LEN:
+            raise RuntimeError("Corrupted server identity key length")
+        pub_bytes = sig_public_from_private(priv_bytes)
+        return HybridSigKeypair(public_key=pub_bytes, private_key=priv_bytes)
+
+    keypair = sig_keygen()
+    encrypted = encrypt_server_secret(
+        settings.secret_key_bytes,
+        _SERVER_IDENTITY_PURPOSE,
+        keypair.private_key,
+    )
+    key_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = key_path.with_suffix(key_path.suffix + ".tmp")
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(encrypted)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+    os.replace(tmp_path, key_path)
+    return keypair
+
+
+async def _probe_livekit_health(
+    client: httpx.AsyncClient,
+    internal_url: str | None,
+    timeout_s: float,
+) -> Literal["ok", "unreachable", "unconfigured"]:
+    if not internal_url:
+        return "unconfigured"
+    probe_url = internal_url.rstrip("/") + "/"
+    try:
+        resp = await client.get(probe_url, timeout=timeout_s)
+        if resp.status_code < 500:
+            return "ok"
+        return "unreachable"
+    except httpx.HTTPError:
+        return "unreachable"
+
+
+async def _batch_delete_by_pk(
+    session_factory: Any,
+    model: Any,
+    predicate: Any,
+    *,
+    batch_size: int,
+) -> int:
+    total = 0
+    while True:
+        async with session_factory() as db:
+            ids = (
+                await db.execute(select(model.id).where(predicate).limit(batch_size))
+            ).scalars().all()
+            if not ids:
+                break
+            result = await db.execute(delete(model).where(model.id.in_(ids)))
+            await db.commit()
+            deleted = int(result.rowcount or len(ids))
+            total += deleted
+            if len(ids) < batch_size:
+                break
+    return total
+
+
+async def run_maintenance_sweep(
+    session_factory: Any,
+    uploads_dir: Path,
+    room_state: RoomStateManager | None,
+    *,
+    batch_size: int = 5000,
+) -> dict[str, int]:
+    """Purge expired sessions/tokens/orphan uploads and prune idle in-memory rooms."""
+    now = datetime.now(UTC)
+    revoked_cutoff = now - timedelta(days=7)
+    token_used_cutoff = now - timedelta(days=1)
+    orphan_cutoff = now - timedelta(hours=24)
+
+    sessions_deleted = 0
+    recovery_challenges_deleted = 0
+    password_reset_tokens_deleted = 0
+    account_claim_tokens_deleted = 0
+    orphan_attachments_deleted = 0
+
+    if session_factory is not None:
+        sessions_deleted = await _batch_delete_by_pk(
+            session_factory,
+            Session,
+            or_(Session.expires_at < now, Session.revoked_at < revoked_cutoff),
+            batch_size=batch_size,
+        )
+        recovery_challenges_deleted = await _batch_delete_by_pk(
+            session_factory,
+            RecoveryResetChallenge,
+            or_(
+                RecoveryResetChallenge.expires_at < now,
+                RecoveryResetChallenge.used_at < token_used_cutoff,
+            ),
+            batch_size=batch_size,
+        )
+        password_reset_tokens_deleted = await _batch_delete_by_pk(
+            session_factory,
+            PasswordResetToken,
+            or_(
+                PasswordResetToken.expires_at < now,
+                PasswordResetToken.used_at < token_used_cutoff,
+            ),
+            batch_size=batch_size,
+        )
+        account_claim_tokens_deleted = await _batch_delete_by_pk(
+            session_factory,
+            AccountClaimToken,
+            or_(
+                AccountClaimToken.expires_at < now,
+                AccountClaimToken.used_at < token_used_cutoff,
+            ),
+            batch_size=batch_size,
+        )
+
+        while True:
+            async with session_factory() as db:
+                rows = (
+                    await db.execute(
+                        select(
+                            Attachment.id,
+                            Attachment.storage_uuid_path,
+                            Attachment.preview_uuid_path,
+                        )
+                        .where(
+                            Attachment.message_id.is_(None),
+                            Attachment.created_at < orphan_cutoff,
+                        )
+                        .limit(batch_size)
+                    )
+                ).all()
+                if not rows:
+                    break
+                ids = [row[0] for row in rows]
+                paths_to_unlink: list[str] = []
+                for _att_id, storage_path, preview_path in rows:
+                    if storage_path:
+                        paths_to_unlink.append(storage_path)
+                    if preview_path:
+                        paths_to_unlink.append(preview_path)
+                result = await db.execute(delete(Attachment).where(Attachment.id.in_(ids)))
+                await db.commit()
+                orphan_attachments_deleted += int(result.rowcount or len(ids))
+
+            for stored_path in paths_to_unlink:
+                await asyncio.to_thread(
+                    attachments.safe_unlink_upload,
+                    uploads_dir,
+                    stored_path,
+                )
+            if len(rows) < batch_size:
+                break
+
+    rooms_pruned = await room_state.prune_idle_rooms() if room_state is not None else 0
+    return {
+        "sessions_deleted": sessions_deleted,
+        "recovery_challenges_deleted": recovery_challenges_deleted,
+        "password_reset_tokens_deleted": password_reset_tokens_deleted,
+        "account_claim_tokens_deleted": account_claim_tokens_deleted,
+        "orphan_attachments_deleted": orphan_attachments_deleted,
+        "rooms_pruned": rooms_pruned,
+    }
+
+
+def create_app(
+    settings: Settings | None = None,
+    *,
+    session_factory: Any = None,
+    livekit_service: LiveKitServiceProtocol | None = None,
+    room_manifests: RoomManifestRegistry | None = None,
+    room_state: RoomStateManager | None = None,
+    ws_hub: AppWsHub | None = None,
+) -> FastAPI:
+    """Construct the FastAPI application with optional injected services."""
+    cfg = settings or Settings()
+    configure_logging(cfg.log_level)
+
+    # Eagerly verify OpenSSL 3.5+ PQC support at startup.
+    backend = get_pqc_backend()
+    server_identity = _load_or_create_server_identity(cfg)
+    server_pub_b64 = base64.b64encode(server_identity.public_key).decode("ascii")
+    server_fp_hex = sig_fingerprint_sha384(server_identity.public_key).hex()
+
+    db_engine: AsyncEngine | None = None
+    active_session_factory = session_factory
+    if active_session_factory is None and "database_url" in cfg.model_fields_set:
+        db_engine, active_session_factory = create_engine_and_sessionmaker(
+            cfg.database_url,
+            pool_size=cfg.db_pool_size,
+            max_overflow=cfg.db_max_overflow,
+        )
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        app.state.started_at = time.monotonic()
+        if active_session_factory is not None:
+            try:
+                async with active_session_factory() as db_session:
+                    await ensure_server_initialized(
+                        db_session,
+                        cfg,
+                        server_identity.public_key,
+                        room_manifests=app.state.room_manifests,
+                    )
+            except (SQLAlchemyError, OSError) as exc:
+                logger.warning(
+                    "database bootstrap skipped at startup; run migrations if pending",
+                    extra={"error": type(exc).__name__},
+                )
+
+        maintenance_task: asyncio.Task[None] | None = None
+
+        async def _maintenance_loop() -> None:
+            while True:
+                await asyncio.sleep(_MAINTENANCE_INTERVAL_SECONDS)
+                try:
+                    summary = await run_maintenance_sweep(
+                        app.state.db_session_factory,
+                        cfg.uploads_dir,
+                        app.state.room_state,
+                    )
+                    logger.info("maintenance sweep completed", extra=summary)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning(
+                        "maintenance sweep failed",
+                        extra={"error": type(exc).__name__},
+                    )
+
+        async with httpx.AsyncClient() as http_client:
+            app.state.http_client = http_client
+            if active_session_factory is not None:
+                maintenance_task = asyncio.create_task(
+                    _maintenance_loop(),
+                    name="campfire-maintenance-reaper",
+                )
+            logger.info(
+                "campfire-server started",
+                extra={
+                    "server_version": cfg.server_version,
+                    "pqc_suite_version": PQC_SUITE_VERSION,
+                    "openssl_version": backend.version,
+                    "server_sig_fingerprint_sha384": server_fp_hex,
+                    "dev_mode": cfg.dev_mode,
+                    "db_configured": active_session_factory is not None,
+                },
+            )
+            try:
+                yield
+            finally:
+                if maintenance_task is not None:
+                    maintenance_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await maintenance_task
+
+        lk_aclose = getattr(app.state.livekit_service, "aclose", None)
+        if callable(lk_aclose):
+            await lk_aclose()
+
+        if db_engine is not None:
+            await db_engine.dispose()
+
+    app = FastAPI(
+        title="Campfire Server",
+        version=cfg.server_version,
+        docs_url="/api/docs" if cfg.dev_mode else None,
+        redoc_url=None,
+        openapi_url="/api/openapi.json" if cfg.dev_mode else None,
+        lifespan=lifespan,
+    )
+    app.state.settings = cfg
+    app.state.started_at = time.monotonic()
+    app.state.server_identity = server_identity
+    app.state.server_sig_public_key_b64 = server_pub_b64
+    app.state.server_sig_fingerprint_sha384 = server_fp_hex
+    app.state.db_engine = db_engine
+    app.state.db_session_factory = active_session_factory
+    app.state.rate_limiter = SlidingWindowRateLimiter()
+    app.state.healthz_cache = None
+    app.state.healthz_lock_by_loop = {}
+    app.state.room_manifests = room_manifests or RoomManifestRegistry(cfg.room_manifests_dir)
+    app.state.room_state = room_state or RoomStateManager()
+    app.state.ws_hub = ws_hub or AppWsHub()
+    app.state.livekit_service = livekit_service or LiveKitService(cfg)
+
+    @app.get("/api/v1/info", response_model=ServerInfoResponse, tags=["discovery"])
+    async def get_server_info() -> ServerInfoResponse:
+        server_cfg: ServerSettings | None = None
+        db_factory = getattr(app.state, "db_session_factory", None)
+        if db_factory is not None:
+            try:
+                async with db_factory() as db_session:
+                    server_cfg = await db_session.get(ServerSettings, 1)
+            except (SQLAlchemyError, OSError):
+                server_cfg = None
+
+        caps = list(cfg.capabilities)
+        for cap in (
+            "mfa_totp",
+            "user_avatars",
+            "friends_local",
+            "dm_e2ee",
+            "bots_e2ee",
+            "slash_commands",
+            "web_lite",
+        ):
+            if cap not in caps:
+                caps.append(cap)
+        if is_smtp_configured(cfg, server_cfg) and "smtp_reset" not in caps:
+            caps.append("smtp_reset")
+
+        manifests = app.state.room_manifests.list_manifests()
+        scene_ids = [m.scene_id for m in manifests]
+        seen_scene_ids = set(scene_ids)
+        for sid in cfg.scene_ids:
+            if sid not in seen_scene_ids:
+                seen_scene_ids.add(sid)
+                scene_ids.append(sid)
+        scenes = [
+            SceneInfo(
+                scene_id=m.scene_id,
+                display_name=m.display_name,
+                renderer=m.renderer,  # type: ignore[arg-type]
+                theme_tag=m.theme_tag,
+                max_occupants=m.max_occupants,
+                tile_size=m.tile_size,
+                mood_preset=m.mood_preset,
+            )
+            for m in manifests
+        ]
+        default_scene_id = (
+            server_cfg.default_campfire_scene_id
+            if server_cfg is not None
+            else cfg.default_campfire_scene_id
+        )
+
+        has_icon = bool(server_cfg and server_cfg.icon_sha256)
+        return ServerInfoResponse(
+            server_version=cfg.server_version,
+            api_version=cfg.api_version,
+            min_client_version=cfg.min_client_version,
+            pqc_suite_version=PQC_SUITE_VERSION,
+            server_sig_public_key=server_pub_b64,
+            server_sig_fingerprint_sha384=server_fp_hex,
+            community_name=server_cfg.community_name if server_cfg else cfg.community_name,
+            require_invite=server_cfg.require_invite if server_cfg else cfg.require_invite,
+            max_stream_bitrate_kbps=server_cfg.max_stream_bitrate_kbps if server_cfg else 6000,
+            max_concurrent_streams=server_cfg.max_concurrent_streams if server_cfg else 4,
+            capabilities=caps,
+            scene_ids=scene_ids,
+            scenes=scenes,
+            default_campfire_scene_id=default_scene_id,
+            has_server_icon=has_icon,
+            icon_sha256=server_cfg.icon_sha256 if (server_cfg and has_icon) else None,
+        )
+
+    @app.get("/api/v1/server-icon", tags=["discovery"])
+    async def get_server_icon(request: Request) -> Response:
+        icon_sha256: str | None = None
+        icon_mime: str | None = None
+        db_factory = getattr(app.state, "db_session_factory", None)
+        if db_factory is not None:
+            try:
+                async with db_factory() as db_session:
+                    meta_row = (
+                        await db_session.execute(
+                            select(ServerSettings.icon_sha256, ServerSettings.icon_mime).where(
+                                ServerSettings.id == 1
+                            )
+                        )
+                    ).first()
+                    if meta_row is not None:
+                        icon_sha256, icon_mime = meta_row
+            except (SQLAlchemyError, OSError):
+                icon_sha256 = None
+        if not icon_sha256:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="No server icon configured",
+            )
+        etag = f'"{icon_sha256}"'
+        headers = {
+            "ETag": etag,
+            "Cache-Control": "public, max-age=300",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "default-src 'none'",
+        }
+        if request.headers.get("if-none-match", "").strip() == etag:
+            return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers=headers)
+
+        icon_bytes: bytes | None = None
+        if db_factory is not None:
+            try:
+                async with db_factory() as db_session:
+                    icon_bytes = (
+                        await db_session.execute(
+                            select(ServerSettings.icon_bytes).where(ServerSettings.id == 1)
+                        )
+                    ).scalar_one_or_none()
+            except (SQLAlchemyError, OSError):
+                icon_bytes = None
+        if not icon_bytes:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="No server icon configured",
+            )
+        return Response(
+            content=icon_bytes,
+            media_type=icon_mime or "image/png",
+            headers=headers,
+        )
+
+    @app.get("/healthz", response_model=HealthResponse, tags=["health"])
+    async def get_healthz(response: Response) -> HealthResponse:
+        now = time.monotonic()
+        cached: tuple[float, HealthResponse] | None = getattr(app.state, "healthz_cache", None)
+        if cached is not None and (now - cached[0]) < _HEALTHZ_CACHE_TTL_SECONDS:
+            cached_resp = cached[1]
+            if cached_resp.status != "ok":
+                response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+            return cached_resp
+
+        loop = asyncio.get_running_loop()
+        locks: dict[int, asyncio.Lock] = app.state.healthz_lock_by_loop
+        lock_key = id(loop)
+        lock = locks.get(lock_key)
+        if lock is None:
+            lock = asyncio.Lock()
+            locks[lock_key] = lock
+
+        async with lock:
+            now = time.monotonic()
+            cached = getattr(app.state, "healthz_cache", None)
+            if cached is not None and (now - cached[0]) < _HEALTHZ_CACHE_TTL_SECONDS:
+                cached_resp = cached[1]
+                if cached_resp.status != "ok":
+                    response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+                return cached_resp
+
+            http_client: httpx.AsyncClient | None = getattr(app.state, "http_client", None)
+            if http_client is None:
+                async with httpx.AsyncClient() as ephemeral_client:
+                    lk_status = await _probe_livekit_health(
+                        ephemeral_client,
+                        cfg.livekit_internal_url,
+                        cfg.livekit_health_timeout_s,
+                    )
+            else:
+                lk_status = await _probe_livekit_health(
+                    http_client,
+                    cfg.livekit_internal_url,
+                    cfg.livekit_health_timeout_s,
+                )
+
+            db_ok = True
+            db_factory = getattr(app.state, "db_session_factory", None)
+            if db_factory is not None:
+                try:
+                    async with db_factory() as db_session:
+                        await db_session.execute(text("SELECT 1"))
+                except (SQLAlchemyError, OSError) as exc:
+                    db_ok = False
+                    logger.warning(
+                        "database health probe failed",
+                        extra={"error": type(exc).__name__},
+                    )
+
+            overall: Literal["ok", "degraded"] = (
+                "ok" if (db_ok and lk_status in ("ok", "unconfigured")) else "degraded"
+            )
+            payload = HealthResponse(
+                status=overall,
+                checks=HealthChecks(app="ok", livekit=lk_status),
+            )
+            app.state.healthz_cache = (time.monotonic(), payload)
+            if overall != "ok":
+                response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+            return payload
+
+    # Register Phase 1 REST & WebSocket routers.
+    app.include_router(auth.router)
+    app.include_router(users.router)
+    app.include_router(friends.router)
+    app.include_router(dms.router)
+    app.include_router(keys.router)
+    app.include_router(channels.router)
+    app.include_router(messages.router)
+    app.include_router(attachments.router)
+    app.include_router(reactions.router)
+    app.include_router(polls.router)
+    app.include_router(emojis.router)
+    app.include_router(read_states.router)
+    app.include_router(rooms.router)
+    app.include_router(webhooks.router)
+    app.include_router(ws.router)
+    app.include_router(avatars.router)
+    app.include_router(invites.router)
+    app.include_router(bots.router)
+    app.include_router(admin.router)
+
+    if cfg.dev_mode:
+
+        @app.post(
+            "/api/v1/dev/livekit-token",
+            response_model=DevLiveKitTokenResponse,
+            tags=["dev"],
+        )
+        async def mint_dev_livekit_token(
+            payload: DevLiveKitTokenRequest,
+        ) -> DevLiveKitTokenResponse:
+            if not _HEX_SHA384_RE.fullmatch(payload.ik_fingerprint):
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail="ik_fingerprint must be a 96-character hex SHA-384 digest",
+                )
+            api_secret = cfg.livekit_api_secret.get_secret_value()
+            if not cfg.livekit_api_key or not api_secret:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="LiveKit credentials are not configured",
+                )
+
+            room_name = f"channel:{payload.channel_id}"
+            # Compact Participant Attributes only — never embed multi-KB PQ keys in JWTs.
+            attributes = {
+                "user_id": str(payload.user_id),
+                "device_id": str(payload.device_id),
+                "ik_fingerprint": payload.ik_fingerprint.lower(),
+                "display_name": payload.display_name,
+                "role": payload.role,
+                "seat_id": "",
+                "toast_active": "false",
+            }
+            grants = livekit_api.VideoGrants(
+                room_join=True,
+                room=room_name,
+                can_publish=True,
+                can_subscribe=True,
+                can_publish_data=True,
+                can_update_own_metadata=False,
+            )
+            token = (
+                livekit_api.AccessToken(cfg.livekit_api_key, api_secret)
+                .with_identity(str(payload.user_id))
+                .with_name(payload.display_name)
+                .with_ttl(timedelta(seconds=_LIVEKIT_TOKEN_TTL_SECONDS))
+                .with_attributes(attributes)
+                .with_grants(grants)
+                .to_jwt()
+            )
+            return DevLiveKitTokenResponse(
+                livekit_url=cfg.livekit_public_url,
+                token=token,
+                room_name=room_name,
+                expires_in_seconds=_LIVEKIT_TOKEN_TTL_SECONDS,
+                current_key_epoch=payload.current_key_epoch,
+            )
+
+    return app
+
+
+app = create_app()

@@ -1,0 +1,171 @@
+{
+	"schema_version": 1,
+	"scene_id": "retro_forest_camp_2d_v1",
+	"display_name": "Retro Woodland Camp",
+	"renderer": "2d",
+	"theme_tag": "fantasy",
+	"tile_size": 16,
+	"pixels_per_meter": 16,
+	"mood_preset": "cozy_dusk",
+	"max_occupants": 16,
+	"bounds": {
+		"min": [
+			-14.0,
+			0.0,
+			-10.0
+		],
+		"max": [
+			14.0,
+			2.0,
+			10.0
+		],
+		"size": [
+			28.0,
+			2.0,
+			20.0
+		]
+	},
+	"spawns": [
+		{ "id": "Spawn_01", "position": [0.0, 0.0, 4.5], "rotation_y": 3.1416 },
+		{ "id": "Spawn_02", "position": [1.8, 0.0, 4.1], "rotation_y": -2.7489 },
+		{ "id": "Spawn_03", "position": [3.3, 0.0, 3.1], "rotation_y": -2.3562 },
+		{ "id": "Spawn_04", "position": [4.3, 0.0, 1.6], "rotation_y": -1.9635 },
+		{ "id": "Spawn_05", "position": [4.6, 0.0, 0.0], "rotation_y": -1.5708 },
+		{ "id": "Spawn_06", "position": [4.3, 0.0, -1.6], "rotation_y": -1.1781 },
+		{ "id": "Spawn_07", "position": [3.3, 0.0, -3.1], "rotation_y": -0.7854 },
+		{ "id": "Spawn_08", "position": [1.8, 0.0, -4.1], "rotation_y": -0.3927 },
+		{ "id": "Spawn_09", "position": [0.0, 0.0, -4.5], "rotation_y": 0.0 },
+		{ "id": "Spawn_10", "position": [-1.8, 0.0, -4.1], "rotation_y": 0.3927 },
+		{ "id": "Spawn_11", "position": [-3.3, 0.0, -3.1], "rotation_y": 0.7854 },
+		{ "id": "Spawn_12", "position": [-4.3, 0.0, -1.6], "rotation_y": 1.1781 },
+		{ "id": "Spawn_13", "position": [-4.6, 0.0, 0.0], "rotation_y": 1.5708 },
+		{ "id": "Spawn_14", "position": [-4.3, 0.0, 1.6], "rotation_y": 1.9635 },
+		{ "id": "Spawn_15", "position": [-3.3, 0.0, 3.1], "rotation_y": 2.3562 },
+		{ "id": "Spawn_16", "position": [-1.8, 0.0, 4.1], "rotation_y": 2.7489 }
+	],
+	"seats": [
+		{ "id": "Seat_log_01", "seat_type": "log", "position": [-0.8, 0.0, 2.8], "rotation_y": 3.1416 },
+		{ "id": "Seat_log_02", "seat_type": "log", "position": [0.8, 0.0, 2.8], "rotation_y": 3.1416 },
+		{ "id": "Seat_log_03", "seat_type": "log", "position": [2.8, 0.0, 0.8], "rotation_y": -1.5708 },
+		{ "id": "Seat_log_04", "seat_type": "log", "position": [2.8, 0.0, -0.8], "rotation_y": -1.5708 },
+		{ "id": "Seat_log_05", "seat_type": "log", "position": [-2.8, 0.0, 0.8], "rotation_y": 1.5708 },
+		{ "id": "Seat_log_06", "seat_type": "log", "position": [-2.8, 0.0, -0.8], "rotation_y": 1.5708 },
+		{ "id": "Seat_bench_01", "seat_type": "bench", "position": [6.5, 0.0, -2.5], "rotation_y": 1.5708 },
+		{ "id": "Seat_bench_02", "seat_type": "bench", "position": [9.0, 0.0, -2.5], "rotation_y": -1.5708 },
+		{ "id": "Seat_stool_01", "seat_type": "stool", "position": [1.8, 0.0, -2.2], "rotation_y": -0.7854 },
+		{ "id": "Seat_stool_02", "seat_type": "stool", "position": [-1.8, 0.0, -2.2], "rotation_y": 0.7854 },
+		{ "id": "Seat_stump_01", "seat_type": "stump", "position": [-6.5, 0.0, 2.0], "rotation_y": 1.5708 },
+		{ "id": "Seat_stump_02", "seat_type": "stump", "position": [-6.5, 0.0, 3.6], "rotation_y": 1.5708 }
+	],
+	"audio_zones": [
+		{
+			"id": "AudioZone_hearth_01",
+			"position": [0.0, 0.0, 0.0],
+			"size": [9.0, 2.0, 9.0],
+			"radius": 4.5,
+			"acoustic_only": true
+		},
+		{
+			"id": "AudioZone_table_01",
+			"position": [7.75, 0.0, -2.5],
+			"size": [6.0, 2.0, 6.0],
+			"radius": 3.0,
+			"acoustic_only": true
+		}
+	],
+	"screens": [
+		{
+			"id": "Screen_main",
+			"position": [0.0, 0.0, -6.5],
+			"rotation_y": 0.0,
+			"size": [4.0, 2.25]
+		}
+	],
+	"colliders": [
+		"Firepit-col",
+		"PerimeterTrees-col",
+		"ScreenBoard-col",
+		"Table-col"
+	],
+	"audio": {
+		"default_track_id": "castle_gates",
+		"music_bus": "Music",
+		"ambience_bus": "AmbienceSFX",
+		"default_music_volume_db": -16.0,
+		"default_ambience_volume_db": -18.0,
+		"toast_duck_db": -5.0,
+		"crossfade_seconds": 1.5,
+		"playlist": [
+			{
+				"id": "castle_gates",
+				"title": "Castle Gates",
+				"resource_path": "res://assets/audio/music/fantasy/castle_gates.ogg",
+				"loop": true
+			},
+			{
+				"id": "battle_lines",
+				"title": "Battle Lines",
+				"resource_path": "res://assets/audio/music/fantasy/battle_lines.ogg",
+				"loop": true
+			},
+			{
+				"id": "kingdoms_immemorial",
+				"title": "Kingdoms Immemorial",
+				"resource_path": "res://assets/audio/music/fantasy/kingdoms_immemorial.ogg",
+				"loop": true
+			},
+			{
+				"id": "knights_journey",
+				"title": "Knight's Journey",
+				"resource_path": "res://assets/audio/music/fantasy/knights_journey.ogg",
+				"loop": true
+			},
+			{
+				"id": "noble_heart",
+				"title": "Noble Heart",
+				"resource_path": "res://assets/audio/music/fantasy/noble_heart.ogg",
+				"loop": true
+			},
+			{
+				"id": "path_of_sorrow",
+				"title": "Path of Sorrow",
+				"resource_path": "res://assets/audio/music/fantasy/path_of_sorrow.ogg",
+				"loop": true
+			},
+			{
+				"id": "riders_go_forth",
+				"title": "Riders Go Forth",
+				"resource_path": "res://assets/audio/music/fantasy/riders_go_forth.ogg",
+				"loop": true
+			},
+			{
+				"id": "royal_decree",
+				"title": "Royal Decree",
+				"resource_path": "res://assets/audio/music/fantasy/royal_decree.ogg",
+				"loop": true
+			},
+			{
+				"id": "time_of_kings",
+				"title": "Time of Kings",
+				"resource_path": "res://assets/audio/music/fantasy/time_of_kings.ogg",
+				"loop": true
+			},
+			{
+				"id": "victory_parade",
+				"title": "Victory Parade",
+				"resource_path": "res://assets/audio/music/fantasy/victory_parade.ogg",
+				"loop": true
+			}
+		],
+		"ambient_emitters": [
+			{
+				"id": "Ambient_campfire_01",
+				"sfx_id": "campfire",
+				"position": [0.0, 0.0, 0.0],
+				"max_distance_m": 7.5,
+				"unit_size_m": 2.0,
+				"bus": "AmbienceSFX"
+			}
+		]
+	}
+}

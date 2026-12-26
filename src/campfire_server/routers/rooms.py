@@ -1,0 +1,1644 @@
+"""Campfire room join/leave, authoritative seats, Toast override, and moderation endpoints."""
+
+from __future__ import annotations
+
+import json
+import logging
+from datetime import UTC, datetime, timedelta
+from typing import Annotated, Any, Literal
+from uuid import UUID, uuid4
+
+from fastapi import APIRouter, Depends, HTTPException, Request, status
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import delete, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from campfire_server.config import Settings
+from campfire_server.db.models import (
+    AccountClaimToken,
+    Channel,
+    ChannelMember,
+    ModerationLog,
+    ServerSettings,
+    Session,
+    User,
+    UserIdentityKey,
+)
+from campfire_server.rooms.livekit_service import (
+    LIVEKIT_TOKEN_TTL_SECONDS,
+    LiveKitNotConfiguredError,
+    LiveKitServiceProtocol,
+    build_room_name,
+)
+from campfire_server.rooms.manifests import RoomManifestRegistry
+from campfire_server.rooms.state import (
+    DEFAULT_RESERVATION_TTL_S,
+    NotInRoomError,
+    NotJoinedError,
+    RoomStateManager,
+    SeatConflictError,
+    StreamLimitError,
+    StreamNotActiveError,
+    SurfaceConflictError,
+)
+from campfire_server.routers.avatars import AvatarRecipe
+from campfire_server.routers.channels import ensure_channel_access, require_active_device
+from campfire_server.security.deps import (
+    STAFF_ROLES,
+    AuthContext,
+    check_moderation_hierarchy,
+    ensure_not_bot,
+    ensure_staff_mfa_enrolled,
+    get_current_auth,
+    get_db,
+    require_role,
+)
+from campfire_server.security.rate_limit import check_rate_limit
+from campfire_server.security.tokens import decode_b64_bytes
+from campfire_server.ws_hub import AppWsHub
+
+router = APIRouter(prefix="/api/v1/channels/{channel_id}", tags=["rooms"])
+
+logger = logging.getLogger("campfire_server.routers.rooms")
+
+_MAX_COMPACT_AVATAR_RECIPE_BYTES = 2048
+_MAX_REASON_CIPHERTEXT_BYTES = 4096
+
+StreamType = Literal["screen", "webcam"]
+StreamPreset = Literal["720p30", "1080p60"]
+
+DEFAULT_MAX_STREAM_BITRATE_KBPS = 6000
+DEFAULT_MAX_CONCURRENT_STREAMS = 4
+_PRESET_TARGET_BITRATE_KBPS: dict[str, int] = {
+    "720p30": 2500,
+    "1080p60": 6000,
+}
+_HD60_MIN_SERVER_BITRATE_KBPS = 4000
+
+
+class JoinChannelRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    avatar_recipe: AvatarRecipe | None = None
+
+
+class JoinChannelResponse(BaseModel):
+    livekit_url: str
+    token: str
+    room_name: str
+    expires_in_seconds: int
+    reservation_expires_in_seconds: int
+    current_key_epoch: int
+    room_snapshot: dict[str, Any]
+
+
+class LeaveChannelResponse(BaseModel):
+    left: bool
+    released_seat_id: str | None
+    released_toast: bool
+    occupant_count: int
+
+
+class ClaimSeatRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    seat_id: Annotated[str, Field(min_length=1, max_length=64)]
+
+
+class ClaimSeatResponse(BaseModel):
+    channel_id: UUID
+    seat_id: str
+    user_id: UUID
+    previous_seat_id: str | None = None
+
+
+class ReleaseSeatRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    seat_id: str | None = Field(default=None, max_length=64)
+
+
+class ReleaseSeatResponse(BaseModel):
+    channel_id: UUID
+    seat_id: str | None
+    released: bool
+
+
+class ToastRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    active: bool
+    duration_seconds: int | None = Field(default=None, ge=1, le=300)
+
+
+class ToastResponse(BaseModel):
+    channel_id: UUID
+    active: bool
+    actor_id: UUID
+    expires_at: str | None = None
+
+
+class KickRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    target_user_id: UUID
+    ban: bool = False
+    reason_ciphertext: str | None = None
+
+
+class KickResponse(BaseModel):
+    channel_id: UUID
+    target_user_id: UUID
+    banned: bool
+    sessions_revoked: int
+    keys_revoked: int
+    current_key_epoch: int
+    next_key_epoch: int
+
+
+class MuteRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    target_user_id: UUID
+    muted: bool
+    track_sid: str | None = Field(default=None, max_length=128)
+
+
+class MuteResponse(BaseModel):
+    channel_id: UUID
+    target_user_id: UUID
+    muted: bool
+    muted_track_sids: list[str]
+
+
+class StartStreamRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    stream_type: StreamType = "screen"
+    preset: StreamPreset = "720p30"
+    has_audio: bool = False
+    surface_id: Annotated[str, Field(min_length=1, max_length=64)] | None = None
+
+
+class StartStreamResponse(BaseModel):
+    channel_id: UUID
+    user_id: UUID
+    stream_type: StreamType
+    preset: StreamPreset
+    effective_preset: StreamPreset
+    max_bitrate_kbps: int
+    has_audio: bool
+    surface_id: str | None = None
+    started_at: str
+
+
+class StopStreamResponse(BaseModel):
+    channel_id: UUID
+    stopped: bool
+    released_surface_id: str | None = None
+
+
+class BindSurfaceRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    broadcaster_user_id: UUID | None = None
+
+
+class BindSurfaceResponse(BaseModel):
+    channel_id: UUID
+    surface_id: str
+    user_id: UUID
+    previous_user_id: UUID | None = None
+    previous_surface_id: str | None = None
+
+
+class UnbindSurfaceResponse(BaseModel):
+    channel_id: UUID
+    surface_id: str
+    unbound: bool
+    previous_user_id: UUID | None = None
+
+
+async def get_channel_member_ids(db: AsyncSession, channel: Channel) -> set[str] | None:
+    """Return member user ID strings for private/DM channels, or ``None`` for public channels."""
+    if not channel.is_private and channel.type != "dm":
+        return None
+    rows = (
+        await db.execute(
+            select(ChannelMember.user_id).where(ChannelMember.channel_id == channel.id)
+        )
+    ).scalars().all()
+    return {str(uid).lower() for uid in rows}
+
+
+def _compact_avatar_recipe_json(recipe: AvatarRecipe | None) -> str:
+    if recipe is None:
+        return ""
+    encoded = json.dumps(recipe.model_dump(), separators=(",", ":"), sort_keys=True)
+    if len(encoded.encode("utf-8")) > _MAX_COMPACT_AVATAR_RECIPE_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="avatar_recipe exceeds 2 KiB LiveKit attribute limit",
+        )
+    return encoded
+
+
+@router.post("/join", response_model=JoinChannelResponse)
+async def join_channel(
+    channel_id: UUID,
+    request: Request,
+    payload: JoinChannelRequest | None = None,
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> JoinChannelResponse:
+    """Reserve a room slot (30s TTL) and mint a 10-minute LiveKit JWT."""
+    ensure_not_bot(auth, "Bots cannot join live media rooms")
+    check_rate_limit(
+        request,
+        "room_join",
+        limit=30,
+        window_seconds=60,
+        extra_key=str(auth.user.id),
+    )
+    channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    if channel.type == "dm":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot join a DM channel as a live room",
+        )
+    if channel.type == "text":
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Cannot join a text channel",
+        )
+    room_state: RoomStateManager = request.app.state.room_state
+    if room_state.is_kicked_excluded(channel.id, auth.user.id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You were recently kicked from this channel and cannot rejoin yet",
+        )
+    device_key = await require_active_device(db, auth.user.id, auth.device_id)
+    avatar_recipe_str = _compact_avatar_recipe_json(
+        payload.avatar_recipe if payload is not None else None
+    )
+    member_ids = await get_channel_member_ids(db, channel)
+    ch_id = channel.id
+    max_occupants = channel.max_occupants
+    scene_id = channel.scene_id
+    current_key_epoch = channel.current_key_epoch
+    ik_fingerprint = device_key.fingerprint_sha384
+    user_id = auth.user.id
+    device_id = auth.device_id
+    display_name = auth.user.display_name
+    user_role = auth.user.role
+    # Release DB connection before in-memory lock / LiveKit RPCs.
+    await db.close()
+
+    cfg: Settings = request.app.state.settings
+    lk_service: LiveKitServiceProtocol = request.app.state.livekit_service
+    ws_hub: AppWsHub = request.app.state.ws_hub
+
+    reserved = await room_state.reserve_slot(
+        ch_id,
+        user_id,
+        max_occupants,
+        ttl_s=DEFAULT_RESERVATION_TTL_S,
+    )
+    await _broadcast_pruned_streams(room_state, ws_hub, ch_id, member_ids)
+    if not reserved:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Campfire Full ({max_occupants}/{max_occupants})",
+        )
+
+    room_name = build_room_name(ch_id)
+    try:
+        await lk_service.ensure_room_max_participants(room_name, max_occupants)
+    except Exception as exc:
+        logger.warning(
+            "failed ensuring LiveKit room max_participants",
+            extra={"room_name": room_name, "error": type(exc).__name__},
+        )
+
+    try:
+        token = lk_service.mint_join_token(
+            channel_id=ch_id,
+            user_id=user_id,
+            device_id=device_id,
+            display_name=display_name,
+            ik_fingerprint=ik_fingerprint,
+            role=user_role,
+            avatar_recipe=avatar_recipe_str,
+            seat_id="",
+            toast_active=False,
+            ttl_seconds=LIVEKIT_TOKEN_TTL_SECONDS,
+        )
+    except LiveKitNotConfiguredError as exc:
+        await room_state.release_reservation(ch_id, user_id)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="LiveKit credentials are not configured",
+        ) from exc
+
+    snapshot = await room_state.snapshot(
+        ch_id,
+        max_occupants,
+        scene_id=scene_id,
+    )
+    return JoinChannelResponse(
+        livekit_url=cfg.livekit_public_url,
+        token=token,
+        room_name=room_name,
+        expires_in_seconds=LIVEKIT_TOKEN_TTL_SECONDS,
+        reservation_expires_in_seconds=int(DEFAULT_RESERVATION_TTL_S),
+        current_key_epoch=current_key_epoch,
+        room_snapshot=snapshot,
+    )
+
+
+@router.post("/leave", response_model=LeaveChannelResponse)
+async def leave_channel(
+    channel_id: UUID,
+    request: Request,
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> LeaveChannelResponse:
+    """Explicitly release reservation, seat, toast, stream, and surface state on leave."""
+    ensure_not_bot(auth, "Bots cannot access live media room controls")
+    channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    room_state: RoomStateManager = request.app.state.room_state
+    ws_hub: AppWsHub = request.app.state.ws_hub
+    member_ids = await get_channel_member_ids(db, channel)
+    ch_id = channel.id
+    max_occupants = channel.max_occupants
+    user_id = auth.user.id
+    # Release DB connection before WS fan-out.
+    await db.close()
+
+    result = await room_state.mark_left(ch_id, user_id)
+    if result.released_surface_id is not None:
+        await ws_hub.broadcast_channel(
+            ch_id,
+            member_ids,
+            "stream_surface_unbound",
+            {
+                "channel_id": str(ch_id),
+                "surface_id": result.released_surface_id,
+                "user_id": str(user_id),
+            },
+        )
+    if result.stopped_stream:
+        await ws_hub.broadcast_channel(
+            ch_id,
+            member_ids,
+            "stream_stopped",
+            {
+                "channel_id": str(ch_id),
+                "user_id": str(user_id),
+                "released_surface_id": result.released_surface_id,
+            },
+        )
+    if result.released_seat_id is not None:
+        await ws_hub.broadcast_channel(
+            ch_id,
+            member_ids,
+            "seat_updated",
+            {
+                "channel_id": str(ch_id),
+                "seat_id": result.released_seat_id,
+                "user_id": None,
+            },
+        )
+    if result.released_toast:
+        await ws_hub.broadcast_channel(
+            ch_id,
+            member_ids,
+            "toast_updated",
+            {
+                "channel_id": str(ch_id),
+                "active": False,
+                "actor_id": str(user_id),
+                "expires_at": None,
+            },
+        )
+    if result.removed:
+        await ws_hub.broadcast_channel(
+            ch_id,
+            member_ids,
+            "occupancy_update",
+            {
+                "channel_id": str(ch_id),
+                "occupant_count": result.occupant_count,
+                "max_occupants": max_occupants,
+            },
+        )
+
+    return LeaveChannelResponse(
+        left=True,
+        released_seat_id=result.released_seat_id,
+        released_toast=result.released_toast,
+        occupant_count=result.occupant_count,
+    )
+
+
+@router.post("/seats/claim", response_model=ClaimSeatResponse)
+async def claim_seat(
+    channel_id: UUID,
+    payload: ClaimSeatRequest,
+    request: Request,
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> ClaimSeatResponse:
+    """Atomically claim a manifest-validated seat inside a channel."""
+    ensure_not_bot(auth, "Bots cannot claim room seats")
+    channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    member_ids = await get_channel_member_ids(db, channel)
+    ch_id = channel.id
+    scene_id = channel.scene_id or "retro_forest_camp_2d_v1"
+    user_id = auth.user.id
+    # Release DB connection before LiveKit RPC / WS fan-out.
+    await db.close()
+
+    manifests: RoomManifestRegistry = request.app.state.room_manifests
+    room_state: RoomStateManager = request.app.state.room_state
+    lk_service: LiveKitServiceProtocol = request.app.state.livekit_service
+    ws_hub: AppWsHub = request.app.state.ws_hub
+
+    valid_seats = manifests.valid_seat_ids(scene_id)
+    if not valid_seats:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"No seat manifest available for scene '{scene_id}'",
+        )
+    if room_state.is_kicked_excluded(ch_id, user_id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You were recently kicked from this channel and cannot claim a seat yet",
+        )
+
+    try:
+        result = await room_state.claim_seat(
+            ch_id,
+            user_id,
+            payload.seat_id,
+            valid_seats,
+        )
+    except NotInRoomError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(exc),
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+    except SeatConflictError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+
+    room_name = build_room_name(ch_id)
+    try:
+        await lk_service.update_participant_attributes(
+            room_name,
+            str(user_id).lower(),
+            {"seat_id": result.seat_id},
+        )
+    except Exception as exc:
+        logger.warning(
+            "failed updating LiveKit seat_id attribute",
+            extra={"room_name": room_name, "error": type(exc).__name__},
+        )
+
+    if result.previous_seat_id is not None:
+        await ws_hub.broadcast_channel(
+            ch_id,
+            member_ids,
+            "seat_updated",
+            {
+                "channel_id": str(ch_id),
+                "seat_id": result.previous_seat_id,
+                "user_id": None,
+            },
+        )
+    await ws_hub.broadcast_channel(
+        ch_id,
+        member_ids,
+        "seat_updated",
+        {
+            "channel_id": str(ch_id),
+            "seat_id": result.seat_id,
+            "user_id": str(user_id),
+        },
+    )
+
+    return ClaimSeatResponse(
+        channel_id=ch_id,
+        seat_id=result.seat_id,
+        user_id=user_id,
+        previous_seat_id=result.previous_seat_id,
+    )
+
+
+@router.post("/seats/release", response_model=ReleaseSeatResponse)
+async def release_seat(
+    channel_id: UUID,
+    request: Request,
+    payload: ReleaseSeatRequest | None = None,
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> ReleaseSeatResponse:
+    """Release the caller's currently held seat in a channel."""
+    ensure_not_bot(auth, "Bots cannot release room seats")
+    channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    member_ids = await get_channel_member_ids(db, channel)
+    ch_id = channel.id
+    user_id = auth.user.id
+    # Release DB connection before LiveKit RPC / WS fan-out.
+    await db.close()
+
+    room_state: RoomStateManager = request.app.state.room_state
+    lk_service: LiveKitServiceProtocol = request.app.state.livekit_service
+    ws_hub: AppWsHub = request.app.state.ws_hub
+
+    released = await room_state.release_seat(
+        ch_id,
+        user_id,
+        payload.seat_id if payload is not None else None,
+    )
+    if released is not None:
+        room_name = build_room_name(ch_id)
+        try:
+            await lk_service.update_participant_attributes(
+                room_name,
+                str(user_id).lower(),
+                {"seat_id": ""},
+            )
+        except Exception as exc:
+            logger.warning(
+                "failed clearing LiveKit seat_id attribute",
+                extra={"room_name": room_name, "error": type(exc).__name__},
+            )
+        await ws_hub.broadcast_channel(
+            ch_id,
+            member_ids,
+            "seat_updated",
+            {
+                "channel_id": str(ch_id),
+                "seat_id": released,
+                "user_id": None,
+            },
+        )
+
+    return ReleaseSeatResponse(
+        channel_id=ch_id,
+        seat_id=released,
+        released=released is not None,
+    )
+
+
+@router.post("/toast", response_model=ToastResponse)
+async def set_toast(
+    channel_id: UUID,
+    payload: ToastRequest,
+    request: Request,
+    auth: AuthContext = Depends(require_role("owner", "admin", "moderator")),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> ToastResponse:
+    """Set or clear the authoritative room-wide Toast/Announce state."""
+    ensure_not_bot(auth, "Bots cannot trigger room toast announcements")
+    channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    member_ids = await get_channel_member_ids(db, channel)
+    ch_id = channel.id
+    user_id = auth.user.id
+    # Release DB connection before LiveKit RPC / WS fan-out.
+    await db.close()
+
+    room_state: RoomStateManager = request.app.state.room_state
+    lk_service: LiveKitServiceProtocol = request.app.state.livekit_service
+    ws_hub: AppWsHub = request.app.state.ws_hub
+
+    expires_at: datetime | None = None
+    if payload.active and payload.duration_seconds is not None:
+        expires_at = datetime.now(UTC) + timedelta(seconds=payload.duration_seconds)
+
+    result = await room_state.set_toast(
+        ch_id,
+        user_id,
+        payload.active,
+        expires_at=expires_at,
+    )
+
+    room_name = build_room_name(ch_id)
+    if (
+        result.previous_toast_user_id is not None
+        and result.previous_toast_user_id != str(user_id).lower()
+    ):
+        try:
+            await lk_service.update_participant_attributes(
+                room_name,
+                result.previous_toast_user_id,
+                {"toast_active": "false"},
+            )
+        except Exception as exc:
+            logger.warning(
+                "failed clearing previous LiveKit toast_active attribute",
+                extra={"room_name": room_name, "error": type(exc).__name__},
+            )
+    try:
+        await lk_service.update_participant_attributes(
+            room_name,
+            str(user_id).lower(),
+            {"toast_active": "true" if payload.active else "false"},
+        )
+    except Exception as exc:
+        logger.warning(
+            "failed updating LiveKit toast_active attribute",
+            extra={"room_name": room_name, "error": type(exc).__name__},
+        )
+
+    expires_iso = expires_at.isoformat() if expires_at is not None else None
+    await ws_hub.broadcast_channel(
+        ch_id,
+        member_ids,
+        "toast_updated",
+        {
+            "channel_id": str(ch_id),
+            "active": payload.active,
+            "actor_id": str(user_id),
+            "expires_at": expires_iso,
+        },
+    )
+
+    return ToastResponse(
+        channel_id=ch_id,
+        active=payload.active,
+        actor_id=user_id,
+        expires_at=expires_iso,
+    )
+
+
+@router.post("/moderation/kick", response_model=KickResponse)
+async def kick_member(
+    channel_id: UUID,
+    payload: KickRequest,
+    request: Request,
+    auth: AuthContext = Depends(require_role("owner", "admin", "moderator")),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> KickResponse:
+    """Execute the full kick/ban revocation sequence and emit ``cek_rotation_required``."""
+    channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    target = await db.get(User, payload.target_user_id)
+    if target is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Target user not found",
+        )
+    if target.id == auth.user.id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot kick or ban yourself",
+        )
+    check_moderation_hierarchy(auth.role, target.role, "ban" if payload.ban else "kick")
+
+    reason_bytes: bytes | None = None
+    if payload.reason_ciphertext is not None:
+        reason_bytes = decode_b64_bytes(
+            payload.reason_ciphertext,
+            field_name="reason_ciphertext",
+            min_len=1,
+            max_len=_MAX_REASON_CIPHERTEXT_BYTES,
+        )
+
+    lk_service: LiveKitServiceProtocol = request.app.state.livekit_service
+    room_state: RoomStateManager = request.app.state.room_state
+    ws_hub: AppWsHub = request.app.state.ws_hub
+    ch_id = channel.id
+    ch_type = channel.type
+    ch_is_private = channel.is_private
+    ch_current_epoch = channel.current_key_epoch
+    ch_max_occupants = channel.max_occupants
+    target_id = target.id
+
+    # 1. Revoke active sessions (and identity keys + ban flag on ban) & persist audit log first
+    #    so DB connections are never held idle across LiveKit RPCs or WS fan-out.
+    now = datetime.now(UTC)
+    sess_res = await db.execute(
+        update(Session)
+        .where(Session.user_id == target_id, Session.revoked_at.is_(None))
+        .values(revoked_at=now)
+    )
+    sessions_revoked = int(sess_res.rowcount or 0)
+
+    keys_revoked = 0
+    rotation_channels: list[tuple[UUID, bool, int, str, int]] = [
+        (ch_id, ch_is_private, ch_current_epoch, ch_type, ch_max_occupants)
+    ]
+    if payload.ban:
+        target.is_banned = True
+        # Preserve status='pending_claim' when credentials are not yet set to satisfy
+        # the users CHECK constraints (password_hash/recovery_* required unless pending_claim).
+        has_credentials = (
+            target.password_hash is not None
+            and target.recovery_salt is not None
+            and target.recovery_auth_hash is not None
+        )
+        if has_credentials:
+            target.status = "banned"
+        else:
+            await db.execute(
+                update(AccountClaimToken)
+                .where(
+                    AccountClaimToken.user_id == target_id,
+                    AccountClaimToken.used_at.is_(None),
+                )
+                .values(used_at=now)
+            )
+        key_res = await db.execute(
+            update(UserIdentityKey)
+            .where(
+                UserIdentityKey.user_id == target_id,
+                UserIdentityKey.revoked_at.is_(None),
+            )
+            .values(revoked_at=now)
+        )
+        keys_revoked = int(key_res.rowcount or 0)
+
+        # Gather all channels accessible to target (public + private memberships) before removal.
+        member_ch_ids_subq = select(ChannelMember.channel_id).where(
+            ChannelMember.user_id == target_id
+        )
+        all_accessible = (
+            await db.execute(
+                select(
+                    Channel.id,
+                    Channel.is_private,
+                    Channel.current_key_epoch,
+                    Channel.type,
+                    Channel.max_occupants,
+                ).where(
+                    (Channel.is_private.is_(False)) | (Channel.id.in_(member_ch_ids_subq))
+                )
+            )
+        ).all()
+        seen_ids = {ch_id}
+        for r_id, r_private, r_epoch, r_type, r_max_occ in all_accessible:
+            if r_id not in seen_ids:
+                rotation_channels.append((r_id, r_private, r_epoch, r_type, r_max_occ))
+                seen_ids.add(r_id)
+
+        await db.execute(delete(ChannelMember).where(ChannelMember.user_id == target_id))
+    elif ch_is_private:
+        # Remove kicked user from private channel allowlist so they don't keep access on re-login.
+        await db.execute(
+            delete(ChannelMember).where(
+                ChannelMember.channel_id == ch_id,
+                ChannelMember.user_id == target_id,
+            )
+        )
+
+    await db.execute(
+        update(Channel)
+        .where(Channel.id.in_([r_id for r_id, *_ in rotation_channels]))
+        .values(cek_rotation_pending=True)
+    )
+
+    # Flush membership deletions before loading post-removal member sets in one bulk query.
+    await db.flush()
+    private_rot_ids = [r_id for r_id, r_private, *_ in rotation_channels if r_private]
+    rot_member_map: dict[UUID, set[str]] = {cid: set() for cid in private_rot_ids}
+    if private_rot_ids:
+        m_rows = (
+            await db.execute(
+                select(ChannelMember.channel_id, ChannelMember.user_id).where(
+                    ChannelMember.channel_id.in_(private_rot_ids)
+                )
+            )
+        ).all()
+        for cid, uid in m_rows:
+            rot_member_map[cid].add(str(uid).lower())
+
+    action = "ban" if payload.ban else "kick"
+    db.add(
+        ModerationLog(
+            id=uuid4(),
+            action=action,
+            actor_id=auth.user.id,
+            target_user_id=target_id,
+            channel_id=ch_id,
+            notes_encrypted=reason_bytes,
+        )
+    )
+    await db.commit()
+    # Release DB connection before external LiveKit RPCs and WS broadcasts.
+    await db.close()
+
+    if not payload.ban and not ch_is_private:
+        # Record timed exclusion for non-ban kicks from public channels (default 900s).
+        await room_state.record_kick_exclusion(ch_id, target_id)
+
+    member_ids = rot_member_map[ch_id] if ch_is_private else None
+    next_epoch = ch_current_epoch + 1
+
+    # 2. Remove participant from LiveKit SFU & release room state.
+    #    On global ban, evict across ALL video/campfire channels (mirroring admin.py:ban_user).
+    eviction_channels = (
+        [
+            (r_id, r_private, r_max_occ)
+            for r_id, r_private, _, r_type, r_max_occ in rotation_channels
+            if r_id == ch_id or r_type in ("video", "campfire")
+        ]
+        if payload.ban
+        else [(ch_id, ch_is_private, ch_max_occupants)]
+    )
+    leave_results: dict[UUID, tuple[bool, set[str] | None, int, Any]] = {}
+    for ev_id, ev_private, ev_max_occ in eviction_channels:
+        ev_room_name = build_room_name(ev_id)
+        try:
+            await lk_service.remove_participant(ev_room_name, str(target_id).lower())
+        except Exception as exc:
+            logger.warning(
+                "failed removing participant from LiveKit",
+                extra={
+                    "room_name": ev_room_name,
+                    "target_user_id": str(target_id),
+                    "error": type(exc).__name__,
+                },
+            )
+        ev_leave = await room_state.mark_left(ev_id, target_id)
+        ev_members = rot_member_map[ev_id] if ev_private else None
+        leave_results[ev_id] = (ev_private, ev_members, ev_max_occ, ev_leave)
+
+    # 3. Broadcast member_kicked + cek_rotation_required over App WS.
+    await ws_hub.broadcast_channel(
+        ch_id,
+        member_ids,
+        "member_kicked",
+        {
+            "channel_id": str(ch_id),
+            "target_user_id": str(target_id),
+            "banned": payload.ban,
+        },
+    )
+    for r_id, r_private, r_epoch, _, _ in rotation_channels:
+        rot_member_ids = rot_member_map[r_id] if r_private else None
+        await ws_hub.broadcast_channel(
+            r_id,
+            rot_member_ids,
+            "cek_rotation_required",
+            {
+                "channel_id": str(r_id),
+                "current_epoch": r_epoch,
+                "next_epoch": r_epoch + 1,
+                "reason": action,
+                "excluded_user_id": str(target_id),
+                "excluded_device_id": None,
+            },
+            exclude_user_id=target_id,
+        )
+    for ev_id, (_, ev_members, ev_max_occ, ev_leave) in leave_results.items():
+        if ev_leave.released_surface_id is not None:
+            await ws_hub.broadcast_channel(
+                ev_id,
+                ev_members,
+                "stream_surface_unbound",
+                {
+                    "channel_id": str(ev_id),
+                    "surface_id": ev_leave.released_surface_id,
+                    "user_id": str(target_id),
+                },
+                exclude_user_id=target_id,
+            )
+        if ev_leave.stopped_stream:
+            await ws_hub.broadcast_channel(
+                ev_id,
+                ev_members,
+                "stream_stopped",
+                {
+                    "channel_id": str(ev_id),
+                    "user_id": str(target_id),
+                    "released_surface_id": ev_leave.released_surface_id,
+                },
+                exclude_user_id=target_id,
+            )
+        if ev_leave.released_seat_id is not None:
+            await ws_hub.broadcast_channel(
+                ev_id,
+                ev_members,
+                "seat_updated",
+                {
+                    "channel_id": str(ev_id),
+                    "seat_id": ev_leave.released_seat_id,
+                    "user_id": None,
+                },
+                exclude_user_id=target_id,
+            )
+        if ev_leave.released_toast:
+            await ws_hub.broadcast_channel(
+                ev_id,
+                ev_members,
+                "toast_updated",
+                {
+                    "channel_id": str(ev_id),
+                    "active": False,
+                    "actor_id": str(target_id),
+                    "expires_at": None,
+                },
+                exclude_user_id=target_id,
+            )
+        if ev_leave.removed:
+            await ws_hub.broadcast_channel(
+                ev_id,
+                ev_members,
+                "occupancy_update",
+                {
+                    "channel_id": str(ev_id),
+                    "occupant_count": ev_leave.occupant_count,
+                    "max_occupants": ev_max_occ,
+                },
+                exclude_user_id=target_id,
+            )
+
+    # 4. Close target's active App WebSocket connections.
+    await ws_hub.disconnect_user(
+        target_id,
+        code=4403,
+        reason="banned" if payload.ban else "kicked",
+    )
+
+    return KickResponse(
+        channel_id=ch_id,
+        target_user_id=target_id,
+        banned=payload.ban,
+        sessions_revoked=sessions_revoked,
+        keys_revoked=keys_revoked,
+        current_key_epoch=ch_current_epoch,
+        next_key_epoch=next_epoch,
+    )
+
+
+@router.post("/moderation/mute", response_model=MuteResponse)
+async def mute_member(
+    channel_id: UUID,
+    payload: MuteRequest,
+    request: Request,
+    auth: AuthContext = Depends(require_role("owner", "admin", "moderator")),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> MuteResponse:
+    """Server-arbitrated LiveKit track mute/unmute with moderation audit log."""
+    channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    target = await db.get(User, payload.target_user_id)
+    if target is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Target user not found",
+        )
+    if target.id != auth.user.id:
+        check_moderation_hierarchy(auth.role, target.role, "mute" if payload.muted else "unmute")
+
+    lk_service: LiveKitServiceProtocol = request.app.state.livekit_service
+    room_state: RoomStateManager = request.app.state.room_state
+    ws_hub: AppWsHub = request.app.state.ws_hub
+    ch_id = channel.id
+    target_id = target.id
+    member_ids = await get_channel_member_ids(db, channel)
+
+    db.add(
+        ModerationLog(
+            id=uuid4(),
+            action="mute" if payload.muted else "unmute",
+            actor_id=auth.user.id,
+            target_user_id=target_id,
+            channel_id=ch_id,
+        )
+    )
+    await db.commit()
+    # Release DB connection before LiveKit RPC / WS fan-out.
+    await db.close()
+
+    room_name = build_room_name(ch_id)
+    muted_track_sids: list[str] = []
+    try:
+        muted_track_sids = await lk_service.mute_published_track(
+            room_name,
+            str(target_id).lower(),
+            payload.track_sid,
+            payload.muted,
+        )
+    except Exception as exc:
+        logger.warning(
+            "failed muting LiveKit track",
+            extra={
+                "room_name": room_name,
+                "target_user_id": str(target_id),
+                "error": type(exc).__name__,
+            },
+        )
+
+    await room_state.set_muted(ch_id, target_id, payload.muted)
+
+    await ws_hub.broadcast_channel(
+        ch_id,
+        member_ids,
+        "member_muted",
+        {
+            "channel_id": str(ch_id),
+            "target_user_id": str(target_id),
+            "muted": payload.muted,
+        },
+    )
+
+    return MuteResponse(
+        channel_id=ch_id,
+        target_user_id=target_id,
+        muted=payload.muted,
+        muted_track_sids=muted_track_sids,
+    )
+
+
+def _resolve_stream_preset_and_bitrate(
+    requested_preset: StreamPreset,
+    max_server_bitrate_kbps: int,
+) -> tuple[StreamPreset, int]:
+    effective_preset: StreamPreset = requested_preset
+    if (
+        requested_preset == "1080p60"
+        and max_server_bitrate_kbps < _HD60_MIN_SERVER_BITRATE_KBPS
+    ):
+        effective_preset = "720p30"
+    target_kbps = _PRESET_TARGET_BITRATE_KBPS[effective_preset]
+    return effective_preset, min(target_kbps, max_server_bitrate_kbps)
+
+
+async def _can_use_staff_override(db: AsyncSession, auth: AuthContext) -> tuple[bool, bool]:
+    """Return ``(can_override, mfa_blocked)`` before releasing the DB session."""
+    if auth.role not in STAFF_ROLES:
+        return False, False
+    try:
+        await ensure_staff_mfa_enrolled(db, auth)
+    except HTTPException:
+        return False, True
+    return True, False
+
+
+async def _broadcast_pruned_streams(
+    room_state: RoomStateManager,
+    ws_hub: AppWsHub,
+    channel_id: UUID,
+    member_ids: set[str] | None,
+) -> None:
+    """Broadcast WS cleanup events for any ghost streams pruned by ``room_state``."""
+    pruned = await room_state.drain_pruned_streams(channel_id)
+    for pruned_uid, released_surface_id in pruned:
+        if released_surface_id is not None:
+            await ws_hub.broadcast_channel(
+                channel_id,
+                member_ids,
+                "stream_surface_unbound",
+                {
+                    "channel_id": str(channel_id),
+                    "surface_id": released_surface_id,
+                    "user_id": pruned_uid,
+                },
+            )
+        await ws_hub.broadcast_channel(
+            channel_id,
+            member_ids,
+            "stream_stopped",
+            {
+                "channel_id": str(channel_id),
+                "user_id": pruned_uid,
+                "released_surface_id": released_surface_id,
+            },
+        )
+
+
+@router.post("/streams/start", response_model=StartStreamResponse)
+async def start_stream(
+    channel_id: UUID,
+    request: Request,
+    payload: StartStreamRequest | None = None,
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> StartStreamResponse:
+    """Start or update the caller's screen/webcam stream and optional campfire surface binding."""
+    ensure_not_bot(auth, "Bots cannot start media streams")
+    check_rate_limit(
+        request,
+        "stream_start",
+        limit=30,
+        window_seconds=60,
+        extra_key=str(auth.user.id),
+    )
+    req = payload or StartStreamRequest()
+    channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    if channel.type not in ("video", "campfire"):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Streaming is only supported in video and campfire channels",
+        )
+    member_ids = await get_channel_member_ids(db, channel)
+    server_cfg = await db.get(ServerSettings, 1)
+    max_server_bitrate_kbps = (
+        server_cfg.max_stream_bitrate_kbps
+        if server_cfg is not None
+        else DEFAULT_MAX_STREAM_BITRATE_KBPS
+    )
+    max_concurrent_streams = (
+        server_cfg.max_concurrent_streams
+        if server_cfg is not None
+        else DEFAULT_MAX_CONCURRENT_STREAMS
+    )
+    can_override, mfa_blocked = await _can_use_staff_override(db, auth)
+    ch_id = channel.id
+    ch_type = channel.type
+    scene_id = channel.scene_id
+    user_id = auth.user.id
+    # Release DB connection before in-memory locks, LiveKit RPCs, and WS fan-out.
+    await db.close()
+
+    room_state: RoomStateManager = request.app.state.room_state
+    manifests: RoomManifestRegistry = request.app.state.room_manifests
+    lk_service: LiveKitServiceProtocol = request.app.state.livekit_service
+    ws_hub: AppWsHub = request.app.state.ws_hub
+
+    if req.surface_id is not None:
+        if ch_type != "campfire":
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Stream surfaces are only supported in campfire channels",
+            )
+        valid_screens = manifests.valid_screen_ids(scene_id or "")
+        if req.surface_id not in valid_screens:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Unknown surface_id '{req.surface_id}'",
+            )
+
+    effective_preset, effective_bitrate_kbps = _resolve_stream_preset_and_bitrate(
+        req.preset,
+        max_server_bitrate_kbps,
+    )
+
+    try:
+        result = await room_state.start_stream(
+            ch_id,
+            user_id,
+            stream_type=req.stream_type,
+            preset=effective_preset,
+            max_bitrate_kbps=effective_bitrate_kbps,
+            has_audio=req.has_audio,
+            max_concurrent_streams=max_concurrent_streams,
+            surface_id=req.surface_id,
+            force_surface_override=can_override,
+            require_active_or_reserved=True,
+        )
+    except NotJoinedError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(exc),
+        ) from exc
+    except StreamLimitError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+    except SurfaceConflictError as exc:
+        if mfa_blocked:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="mfa_enrollment_required",
+            ) from exc
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+    finally:
+        await _broadcast_pruned_streams(room_state, ws_hub, ch_id, member_ids)
+
+    room_name = build_room_name(ch_id)
+    if result.replaced_user_id is not None:
+        try:
+            await lk_service.update_participant_attributes(
+                room_name,
+                result.replaced_user_id,
+                {"stream_surface_id": ""},
+            )
+        except Exception as exc:
+            logger.warning(
+                "failed clearing displaced LiveKit stream_surface_id attribute",
+                extra={"room_name": room_name, "error": type(exc).__name__},
+            )
+    try:
+        await lk_service.update_participant_attributes(
+            room_name,
+            str(user_id).lower(),
+            {
+                "stream_active": "true",
+                "stream_preset": effective_preset,
+                "stream_surface_id": result.stream.surface_id or "",
+            },
+        )
+    except Exception as exc:
+        logger.warning(
+            "failed updating LiveKit stream attributes",
+            extra={"room_name": room_name, "error": type(exc).__name__},
+        )
+
+    if result.previous_surface_id is not None:
+        await ws_hub.broadcast_channel(
+            ch_id,
+            member_ids,
+            "stream_surface_unbound",
+            {
+                "channel_id": str(ch_id),
+                "surface_id": result.previous_surface_id,
+                "user_id": str(user_id),
+            },
+        )
+    if result.replaced_user_id is not None and result.bound_surface_id is not None:
+        await ws_hub.broadcast_channel(
+            ch_id,
+            member_ids,
+            "stream_surface_unbound",
+            {
+                "channel_id": str(ch_id),
+                "surface_id": result.bound_surface_id,
+                "user_id": result.replaced_user_id,
+            },
+        )
+
+    started_at_iso = result.stream.started_at.isoformat()
+    await ws_hub.broadcast_channel(
+        ch_id,
+        member_ids,
+        "stream_started",
+        {
+            "channel_id": str(ch_id),
+            "user_id": str(user_id),
+            "stream_type": result.stream.stream_type,
+            "preset": req.preset,
+            "effective_preset": effective_preset,
+            "max_bitrate_kbps": effective_bitrate_kbps,
+            "has_audio": result.stream.has_audio,
+            "surface_id": result.stream.surface_id,
+            "started_at": started_at_iso,
+        },
+    )
+    if result.bound_surface_id is not None:
+        await ws_hub.broadcast_channel(
+            ch_id,
+            member_ids,
+            "stream_surface_bound",
+            {
+                "channel_id": str(ch_id),
+                "surface_id": result.bound_surface_id,
+                "user_id": str(user_id),
+                "previous_user_id": result.replaced_user_id,
+            },
+        )
+
+    return StartStreamResponse(
+        channel_id=ch_id,
+        user_id=user_id,
+        stream_type=req.stream_type,
+        preset=req.preset,
+        effective_preset=effective_preset,
+        max_bitrate_kbps=effective_bitrate_kbps,
+        has_audio=result.stream.has_audio,
+        surface_id=result.stream.surface_id,
+        started_at=started_at_iso,
+    )
+
+
+@router.post("/streams/stop", response_model=StopStreamResponse)
+async def stop_stream(
+    channel_id: UUID,
+    request: Request,
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> StopStreamResponse:
+    """Stop the caller's active stream and release any surface binding."""
+    ensure_not_bot(auth, "Bots cannot stop media streams")
+    check_rate_limit(
+        request,
+        "stream_stop",
+        limit=30,
+        window_seconds=60,
+        extra_key=str(auth.user.id),
+    )
+    channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    if channel.type not in ("video", "campfire"):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Streaming is only supported in video and campfire channels",
+        )
+    member_ids = await get_channel_member_ids(db, channel)
+    ch_id = channel.id
+    user_id = auth.user.id
+    # Release DB connection before locks, LiveKit RPCs, and WS fan-out.
+    await db.close()
+
+    room_state: RoomStateManager = request.app.state.room_state
+    lk_service: LiveKitServiceProtocol = request.app.state.livekit_service
+    ws_hub: AppWsHub = request.app.state.ws_hub
+
+    result = await room_state.stop_stream(ch_id, user_id)
+    await _broadcast_pruned_streams(room_state, ws_hub, ch_id, member_ids)
+    if result.stopped or result.released_surface_id is not None:
+        room_name = build_room_name(ch_id)
+        try:
+            await lk_service.update_participant_attributes(
+                room_name,
+                str(user_id).lower(),
+                {
+                    "stream_active": "false",
+                    "stream_surface_id": "",
+                    "stream_preset": "",
+                },
+            )
+        except Exception as exc:
+            logger.warning(
+                "failed clearing LiveKit stream attributes",
+                extra={"room_name": room_name, "error": type(exc).__name__},
+            )
+
+    if result.released_surface_id is not None:
+        await ws_hub.broadcast_channel(
+            ch_id,
+            member_ids,
+            "stream_surface_unbound",
+            {
+                "channel_id": str(ch_id),
+                "surface_id": result.released_surface_id,
+                "user_id": str(user_id),
+            },
+        )
+    if result.stopped:
+        await ws_hub.broadcast_channel(
+            ch_id,
+            member_ids,
+            "stream_stopped",
+            {
+                "channel_id": str(ch_id),
+                "user_id": str(user_id),
+                "released_surface_id": result.released_surface_id,
+            },
+        )
+
+    return StopStreamResponse(
+        channel_id=ch_id,
+        stopped=result.stopped,
+        released_surface_id=result.released_surface_id,
+    )
+
+
+@router.put("/surfaces/{surface_id}", response_model=BindSurfaceResponse)
+async def bind_surface(
+    channel_id: UUID,
+    surface_id: str,
+    request: Request,
+    payload: BindSurfaceRequest | None = None,
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> BindSurfaceResponse:
+    """Bind an active broadcaster's stream to a manifest-validated campfire surface."""
+    ensure_not_bot(auth, "Bots cannot bind stream surfaces")
+    check_rate_limit(
+        request,
+        "surface_bind",
+        limit=30,
+        window_seconds=60,
+        extra_key=str(auth.user.id),
+    )
+    channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    if channel.type != "campfire":
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Stream surfaces are only supported in campfire channels",
+        )
+    member_ids = await get_channel_member_ids(db, channel)
+    can_override, mfa_blocked = await _can_use_staff_override(db, auth)
+    ch_id = channel.id
+    scene_id = channel.scene_id
+    caller_id = auth.user.id
+    # Release DB connection before locks, LiveKit RPCs, and WS fan-out.
+    await db.close()
+
+    manifests: RoomManifestRegistry = request.app.state.room_manifests
+    valid_screens = manifests.valid_screen_ids(scene_id or "")
+    if surface_id not in valid_screens:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"Unknown surface_id '{surface_id}'",
+        )
+
+    target_user_id = (
+        payload.broadcaster_user_id
+        if payload is not None and payload.broadcaster_user_id is not None
+        else caller_id
+    )
+    if target_user_id != caller_id and not can_override:
+        if mfa_blocked:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="mfa_enrollment_required",
+            )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only staff may bind another user's stream to a surface",
+        )
+
+    room_state: RoomStateManager = request.app.state.room_state
+    lk_service: LiveKitServiceProtocol = request.app.state.livekit_service
+    ws_hub: AppWsHub = request.app.state.ws_hub
+
+    try:
+        result = await room_state.bind_surface(
+            ch_id,
+            surface_id,
+            target_user_id,
+            force_override=can_override,
+        )
+    except StreamNotActiveError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+    except SurfaceConflictError as exc:
+        if mfa_blocked:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="mfa_enrollment_required",
+            ) from exc
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+    finally:
+        await _broadcast_pruned_streams(room_state, ws_hub, ch_id, member_ids)
+
+    room_name = build_room_name(ch_id)
+    if result.previous_user_id is not None:
+        try:
+            await lk_service.update_participant_attributes(
+                room_name,
+                result.previous_user_id,
+                {"stream_surface_id": ""},
+            )
+        except Exception as exc:
+            logger.warning(
+                "failed clearing displaced LiveKit stream_surface_id attribute",
+                extra={"room_name": room_name, "error": type(exc).__name__},
+            )
+    try:
+        await lk_service.update_participant_attributes(
+            room_name,
+            str(target_user_id).lower(),
+            {"stream_surface_id": surface_id},
+        )
+    except Exception as exc:
+        logger.warning(
+            "failed updating LiveKit stream_surface_id attribute",
+            extra={"room_name": room_name, "error": type(exc).__name__},
+        )
+
+    if result.previous_surface_id is not None:
+        await ws_hub.broadcast_channel(
+            ch_id,
+            member_ids,
+            "stream_surface_unbound",
+            {
+                "channel_id": str(ch_id),
+                "surface_id": result.previous_surface_id,
+                "user_id": str(target_user_id),
+            },
+        )
+    if result.previous_user_id is not None:
+        await ws_hub.broadcast_channel(
+            ch_id,
+            member_ids,
+            "stream_surface_unbound",
+            {
+                "channel_id": str(ch_id),
+                "surface_id": surface_id,
+                "user_id": result.previous_user_id,
+            },
+        )
+    await ws_hub.broadcast_channel(
+        ch_id,
+        member_ids,
+        "stream_surface_bound",
+        {
+            "channel_id": str(ch_id),
+            "surface_id": surface_id,
+            "user_id": str(target_user_id),
+            "previous_user_id": result.previous_user_id,
+        },
+    )
+
+    return BindSurfaceResponse(
+        channel_id=ch_id,
+        surface_id=surface_id,
+        user_id=target_user_id,
+        previous_user_id=UUID(result.previous_user_id) if result.previous_user_id else None,
+        previous_surface_id=result.previous_surface_id,
+    )
+
+
+@router.delete("/surfaces/{surface_id}", response_model=UnbindSurfaceResponse)
+async def unbind_surface(
+    channel_id: UUID,
+    surface_id: str,
+    request: Request,
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> UnbindSurfaceResponse:
+    """Unbind a campfire screen surface (holder or staff only)."""
+    ensure_not_bot(auth, "Bots cannot unbind stream surfaces")
+    check_rate_limit(
+        request,
+        "surface_unbind",
+        limit=30,
+        window_seconds=60,
+        extra_key=str(auth.user.id),
+    )
+    channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    if channel.type != "campfire":
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Stream surfaces are only supported in campfire channels",
+        )
+    member_ids = await get_channel_member_ids(db, channel)
+    can_override, mfa_blocked = await _can_use_staff_override(db, auth)
+    ch_id = channel.id
+    scene_id = channel.scene_id
+    caller_id = auth.user.id
+    # Release DB connection before locks, LiveKit RPCs, and WS fan-out.
+    await db.close()
+
+    manifests: RoomManifestRegistry = request.app.state.room_manifests
+    valid_screens = manifests.valid_screen_ids(scene_id or "")
+    if surface_id not in valid_screens:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"Unknown surface_id '{surface_id}'",
+        )
+
+    room_state: RoomStateManager = request.app.state.room_state
+    lk_service: LiveKitServiceProtocol = request.app.state.livekit_service
+    ws_hub: AppWsHub = request.app.state.ws_hub
+
+    try:
+        result = await room_state.unbind_surface(
+            ch_id,
+            surface_id,
+            caller_id,
+            is_staff=can_override,
+        )
+    except PermissionError as exc:
+        if mfa_blocked:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="mfa_enrollment_required",
+            ) from exc
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(exc),
+        ) from exc
+    finally:
+        await _broadcast_pruned_streams(room_state, ws_hub, ch_id, member_ids)
+
+    if result.unbound:
+        if result.previous_user_id is not None:
+            room_name = build_room_name(ch_id)
+            try:
+                await lk_service.update_participant_attributes(
+                    room_name,
+                    result.previous_user_id,
+                    {"stream_surface_id": ""},
+                )
+            except Exception as exc:
+                logger.warning(
+                    "failed clearing LiveKit stream_surface_id attribute",
+                    extra={"room_name": room_name, "error": type(exc).__name__},
+                )
+        await ws_hub.broadcast_channel(
+            ch_id,
+            member_ids,
+            "stream_surface_unbound",
+            {
+                "channel_id": str(ch_id),
+                "surface_id": surface_id,
+                "user_id": result.previous_user_id,
+            },
+        )
+
+    return UnbindSurfaceResponse(
+        channel_id=ch_id,
+        surface_id=surface_id,
+        unbound=result.unbound,
+        previous_user_id=UUID(result.previous_user_id) if result.previous_user_id else None,
+    )

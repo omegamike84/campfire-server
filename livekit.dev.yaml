@@ -1,0 +1,30 @@
+# Campfire Phase 0 Development LiveKit SFU Configuration
+# Single-port UDP mux (7882/udp) + TCP fallback (7881/tcp) per BLUEPRINT.md.
+# LiveKit operates strictly as a zero-knowledge SFU forwarding SFrame E2EE media & data.
+
+port: 7880
+bind_addresses:
+  - "0.0.0.0"
+
+rtc:
+  udp_port: 7882
+  tcp_port: 7881
+  use_external_ip: false
+
+# Development credentials matching .env.example — MUST be replaced in production.
+keys:
+  devkey: devsecret-campfire-phase0-change-me-32chars
+
+room:
+  # Hard V1 Campfire occupancy cap (2..16 occupants); per-room limits also enforced via API.
+  max_participants: 16
+  empty_timeout: 300
+
+webhook:
+  api_key: devkey
+  urls:
+    - http://api:8000/api/v1/webhooks/livekit
+
+logging:
+  level: info
+  json: true

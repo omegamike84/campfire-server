@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+    branches: [dev, main]
+  pull_request:
+    branches: [dev, main]
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    # Debian Trixie provides OpenSSL 3.5+ natively with ML-KEM-768 (FIPS 203) & ML-DSA-65 (FIPS 204).
+    container:
+      image: python:3.12-slim-trixie
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: campfire_test
+          POSTGRES_USER: campfire
+          POSTGRES_PASSWORD: campfire_ci_password
+        options: >-
+          --health-cmd="pg_isready -U campfire -d campfire_test"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=10
+
+    env:
+      CAMPFIRE_DATABASE_URL: postgresql+psycopg://campfire:campfire_ci_password@postgres:5432/campfire_test
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.13.15"
+
+      - name: Verify OpenSSL 3.5+ PQC availability
+        run: openssl version -a
+
+      - name: Sync dependencies
+        run: uv sync --frozen
+
+      - name: Lint (ruff check)
+        run: uv run ruff check src tests scripts alembic
+
+      - name: Verify Alembic migration round-trip on PostgreSQL 16
+        run: |
+          uv run alembic upgrade head
+          uv run alembic downgrade base
+          uv run alembic upgrade head
+
+      - name: Run pytest suite (SQLite unit/integration, load bot & PQC vectors)
+        run: uv run python -m pytest -v
+
+      - name: Run Phase 1 API & zero-plaintext tests against PostgreSQL 16
+        env:
+          CAMPFIRE_TEST_DATABASE_URL: postgresql+psycopg://campfire:campfire_ci_password@postgres:5432/campfire_test
+        run: uv run python -m pytest tests/test_api_phase1.py -v

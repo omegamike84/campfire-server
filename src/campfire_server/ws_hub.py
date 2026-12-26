@@ -1,0 +1,446 @@
+"""Realtime App WebSocket hub with bounded per-socket writer queues."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import logging
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from typing import Any
+from uuid import UUID
+
+from fastapi import WebSocket
+
+logger = logging.getLogger("campfire_server.ws_hub")
+
+VALID_PRESENCE_STATES = frozenset({"online", "idle", "dnd"})
+MAX_CONNECTIONS_PER_USER = 8
+WS_SEND_TIMEOUT_SECONDS = 5.0
+WS_QUEUE_MAXSIZE = 256
+_DRAIN_SENTINEL: object = object()
+
+
+class WsConnectionLimitError(Exception):
+    """Raised when a user exceeds the maximum concurrent WebSocket connections."""
+
+
+def _norm_id(value: str | UUID) -> str:
+    return str(value).lower()
+
+
+def _utc_iso() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+def build_event_envelope(event_type: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """Build canonical WebSocket envelope ``{type, ts, payload}`` per PROTOCOL.md §8.2."""
+    return {
+        "type": event_type,
+        "ts": _utc_iso(),
+        "payload": payload,
+    }
+
+
+@dataclass(eq=False, slots=True)
+class WsConnection:
+    """One authenticated App WebSocket connection with a serialized outbound queue."""
+
+    websocket: WebSocket
+    user_id: str
+    device_id: str
+    session_jti: str
+    is_bot: bool = False
+    send_queue: asyncio.Queue[object] = field(
+        default_factory=lambda: asyncio.Queue(maxsize=WS_QUEUE_MAXSIZE)
+    )
+    writer_task: asyncio.Task[None] | None = None
+    closed: bool = False
+
+
+class AppWsHub:
+    """Tracks active WebSocket connections and fans out scoped JSON events non-blockingly."""
+
+    def __init__(
+        self,
+        *,
+        max_connections_per_user: int = MAX_CONNECTIONS_PER_USER,
+        send_timeout_seconds: float = WS_SEND_TIMEOUT_SECONDS,
+        queue_maxsize: int = WS_QUEUE_MAXSIZE,
+    ) -> None:
+        self._connections: dict[str, set[WsConnection]] = {}
+        self._presence: dict[str, str] = {}
+        self._bot_channel_grants: dict[str, set[str]] = {}
+        self._bot_users: set[str] = set()
+        self._max_connections_per_user = max_connections_per_user
+        self._send_timeout_seconds = send_timeout_seconds
+        self._queue_maxsize = queue_maxsize
+
+    def set_bot_channels(
+        self,
+        bot_user_id: str | UUID,
+        channel_ids: set[str] | set[UUID],
+    ) -> None:
+        """Replace cached granted channel IDs used to strictly isolate bot WS fanout."""
+        bkey = _norm_id(bot_user_id)
+        self._bot_users.add(bkey)
+        self._bot_channel_grants[bkey] = {_norm_id(cid) for cid in channel_ids}
+
+    def grant_bot_channel(self, bot_user_id: str | UUID, channel_id: str | UUID) -> None:
+        """Add ``channel_id`` to ``bot_user_id``'s WS delivery allowlist."""
+        bkey = _norm_id(bot_user_id)
+        self._bot_users.add(bkey)
+        self._bot_channel_grants.setdefault(bkey, set()).add(_norm_id(channel_id))
+
+    def revoke_bot_channel(self, bot_user_id: str | UUID, channel_id: str | UUID) -> None:
+        """Remove ``channel_id`` from ``bot_user_id``'s WS delivery allowlist."""
+        bkey = _norm_id(bot_user_id)
+        grants = self._bot_channel_grants.get(bkey)
+        if grants is not None:
+            grants.discard(_norm_id(channel_id))
+
+    def clear_bot_channels(self, bot_user_id: str | UUID) -> None:
+        """Clear all cached WS channel grants for a deleted/revoked bot."""
+        bkey = _norm_id(bot_user_id)
+        self._bot_channel_grants.pop(bkey, None)
+
+    def connection_count(self, user_id: str | UUID) -> int:
+        bucket = self._connections.get(_norm_id(user_id))
+        return len(bucket) if bucket is not None else 0
+
+    def total_connections(self) -> int:
+        """Return total number of active WebSocket connections across all users."""
+        return sum(len(bucket) for bucket in self._connections.values())
+
+    def _ensure_writer(self, conn: WsConnection) -> None:
+        if conn.closed or (conn.writer_task is not None and not conn.writer_task.done()):
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        conn.writer_task = loop.create_task(self._writer_loop(conn))
+
+    async def _writer_loop(self, conn: WsConnection) -> None:
+        try:
+            while True:
+                item = await conn.send_queue.get()
+                if item is _DRAIN_SENTINEL:
+                    break
+                if not isinstance(item, str):
+                    continue
+                await asyncio.wait_for(
+                    conn.websocket.send_text(item),
+                    timeout=self._send_timeout_seconds,
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.debug(
+                "pruning stale websocket connection",
+                extra={"user_id": conn.user_id, "device_id": conn.device_id},
+            )
+            self.unregister(conn)
+            with contextlib.suppress(Exception):
+                await conn.websocket.close(code=1011, reason="Send failed or timed out")
+
+    def register(
+        self,
+        websocket: WebSocket,
+        user_id: str | UUID,
+        device_id: str | UUID,
+        session_jti: str,
+        *,
+        is_bot: bool = False,
+    ) -> tuple[WsConnection, bool]:
+        """Register an authenticated socket. Returns ``(connection, became_online)``."""
+        ukey = _norm_id(user_id)
+        dkey = _norm_id(device_id)
+        if is_bot:
+            self._bot_users.add(ukey)
+        bucket = self._connections.get(ukey)
+        if bucket is not None and len(bucket) >= self._max_connections_per_user:
+            raise WsConnectionLimitError(
+                f"Maximum concurrent WebSocket connections ({self._max_connections_per_user}) "
+                "reached for user"
+            )
+        conn = WsConnection(
+            websocket=websocket,
+            user_id=ukey,
+            device_id=dkey,
+            session_jti=session_jti,
+            is_bot=is_bot,
+            send_queue=asyncio.Queue(maxsize=self._queue_maxsize),
+        )
+        became_online = False
+        if bucket is None:
+            bucket = set()
+            self._connections[ukey] = bucket
+            self._presence[ukey] = "online"
+            became_online = True
+        bucket.add(conn)
+        self._ensure_writer(conn)
+        return conn, became_online
+
+    def unregister(self, conn: WsConnection) -> bool:
+        """Remove a closed socket and cancel its writer task.
+
+        Returns ``True`` if user has no remaining connections.
+        """
+        conn.closed = True
+        writer = conn.writer_task
+        if writer is not None and not writer.done():
+            current: asyncio.Task[Any] | None = None
+            with contextlib.suppress(RuntimeError):
+                current = asyncio.current_task()
+            if current is not writer:
+                writer.cancel()
+
+        bucket = self._connections.get(conn.user_id)
+        if bucket is None:
+            return False
+        bucket.discard(conn)
+        if not bucket:
+            del self._connections[conn.user_id]
+            self._presence.pop(conn.user_id, None)
+            return True
+        return False
+
+    async def close_connection(
+        self,
+        conn: WsConnection,
+        *,
+        drain: bool = False,
+        drain_timeout: float = 1.0,
+    ) -> None:
+        """Cleanly stop and await ``conn.writer_task`` without leaking background tasks."""
+        writer = conn.writer_task
+        if writer is None:
+            conn.closed = True
+            return
+        if writer.done():
+            conn.closed = True
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await writer
+            return
+
+        if drain:
+            try:
+                conn.send_queue.put_nowait(_DRAIN_SENTINEL)
+                await asyncio.wait_for(asyncio.shield(writer), timeout=drain_timeout)
+                conn.closed = True
+                return
+            except (asyncio.QueueFull, TimeoutError):
+                pass
+            except (asyncio.CancelledError, Exception):
+                conn.closed = True
+                return
+
+        conn.closed = True
+        writer.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await writer
+
+    def set_presence(self, user_id: str | UUID, status: str) -> bool:
+        """Update user presence if valid and connected. Returns ``True`` if changed."""
+        if status not in VALID_PRESENCE_STATES:
+            return False
+        ukey = _norm_id(user_id)
+        if ukey not in self._connections:
+            return False
+        previous = self._presence.get(ukey)
+        self._presence[ukey] = status
+        return previous != status
+
+    def get_presence(self, user_id: str | UUID) -> str:
+        """Return ``online | idle | dnd | offline`` for ``user_id``."""
+        return self._presence.get(_norm_id(user_id), "offline")
+
+    def online_user_ids(self) -> list[str]:
+        return list(self._connections.keys())
+
+    def _serialize_envelope(self, event_type: str, payload: dict[str, Any]) -> str:
+        return json.dumps(build_event_envelope(event_type, payload), separators=(",", ":"))
+
+    def enqueue_raw(self, conn: WsConnection, raw_frame: str) -> bool:
+        """Non-blockingly enqueue a pre-serialized frame; evict connection if queue is full."""
+        if conn.closed:
+            return False
+        self._ensure_writer(conn)
+        try:
+            conn.send_queue.put_nowait(raw_frame)
+            return True
+        except asyncio.QueueFull:
+            logger.debug(
+                "evicting slow websocket connection due to full send queue",
+                extra={"user_id": conn.user_id, "device_id": conn.device_id},
+            )
+            self.unregister(conn)
+            with contextlib.suppress(RuntimeError):
+                loop = asyncio.get_running_loop()
+                loop.create_task(self._safe_close_socket(conn.websocket, 1008, "Slow consumer"))
+            return False
+
+    def enqueue_json(self, conn: WsConnection, data: dict[str, Any]) -> bool:
+        """Serialize ``data`` compactly and enqueue it on ``conn``'s single writer queue."""
+        raw = json.dumps(data, separators=(",", ":"))
+        return self.enqueue_raw(conn, raw)
+
+    @staticmethod
+    async def _safe_close_socket(websocket: WebSocket, code: int, reason: str) -> None:
+        with contextlib.suppress(Exception):
+            await websocket.close(code=code, reason=reason)
+
+    async def _fanout(self, targets: list[WsConnection], raw_frame: str) -> int:
+        if not targets:
+            return 0
+        sent = 0
+        for conn in targets:
+            if self.enqueue_raw(conn, raw_frame):
+                sent += 1
+        return sent
+
+    async def send_to_user(
+        self,
+        user_id: str | UUID,
+        event_type: str,
+        payload: dict[str, Any],
+    ) -> int:
+        """Enqueue an event envelope non-blockingly to all active connections for ``user_id``."""
+        ukey = _norm_id(user_id)
+        bucket = self._connections.get(ukey)
+        if not bucket:
+            return 0
+        raw_frame = self._serialize_envelope(event_type, payload)
+        return await self._fanout(list(bucket), raw_frame)
+
+    async def broadcast_all(
+        self,
+        event_type: str,
+        payload: dict[str, Any],
+        *,
+        exclude_user_id: str | UUID | None = None,
+        exclude_user_ids: set[str] | set[UUID] | None = None,
+        include_bots: bool = False,
+    ) -> int:
+        """Broadcast a pre-serialized event envelope non-blockingly to connected users.
+
+        By default, bots are excluded so ungranted global channel/server events never leak.
+        """
+        excluded: set[str] = set()
+        if exclude_user_id is not None:
+            excluded.add(_norm_id(exclude_user_id))
+        if exclude_user_ids is not None:
+            excluded.update(_norm_id(uid) for uid in exclude_user_ids)
+        targets: list[WsConnection] = []
+        for ukey, bucket in list(self._connections.items()):
+            if excluded and ukey in excluded:
+                continue
+            if not include_bots and ukey in self._bot_users:
+                continue
+            targets.extend(bucket)
+        if not targets:
+            return 0
+        raw_frame = self._serialize_envelope(event_type, payload)
+        return await self._fanout(targets, raw_frame)
+
+    async def broadcast_channel(
+        self,
+        channel_id: str | UUID,
+        member_user_ids: set[str] | set[UUID] | None,
+        event_type: str,
+        payload: dict[str, Any],
+        *,
+        exclude_user_id: str | UUID | None = None,
+    ) -> int:
+        """Broadcast an event to a channel (strictly isolating bots to granted channels)."""
+        ckey = _norm_id(channel_id)
+        excluded = _norm_id(exclude_user_id) if exclude_user_id is not None else None
+        targets: list[WsConnection] = []
+        if member_user_ids is None:
+            for ukey, bucket in list(self._connections.items()):
+                if excluded is not None and ukey == excluded:
+                    continue
+                if ukey in self._bot_users and ckey not in self._bot_channel_grants.get(ukey, ()):
+                    continue
+                targets.extend(bucket)
+        else:
+            target_ids = {_norm_id(uid) for uid in member_user_ids}
+            if excluded is not None:
+                target_ids.discard(excluded)
+            for ukey in target_ids:
+                bucket = self._connections.get(ukey)
+                if not bucket:
+                    continue
+                if ukey in self._bot_users and ckey not in self._bot_channel_grants.get(ukey, ()):
+                    continue
+                targets.extend(bucket)
+            # Include bots explicitly granted to private channels.
+            for bkey, grants in list(self._bot_channel_grants.items()):
+                if bkey in target_ids or (excluded is not None and bkey == excluded):
+                    continue
+                if ckey in grants:
+                    bucket = self._connections.get(bkey)
+                    if bucket:
+                        targets.extend(bucket)
+        if not targets:
+            return 0
+        raw_frame = self._serialize_envelope(event_type, payload)
+        return await self._fanout(targets, raw_frame)
+
+    async def disconnect_user(
+        self,
+        user_id: str | UUID,
+        *,
+        code: int = 4403,
+        reason: str = "kicked",
+    ) -> int:
+        """Close all WebSocket connections owned by ``user_id``."""
+        ukey = _norm_id(user_id)
+        bucket = self._connections.pop(ukey, None)
+        self._presence.pop(ukey, None)
+        if not bucket:
+            return 0
+        closed = 0
+        for conn in list(bucket):
+            conn.closed = True
+            if conn.writer_task is not None and not conn.writer_task.done():
+                conn.writer_task.cancel()
+            try:
+                await conn.websocket.close(code=code, reason=reason)
+            except Exception as exc:
+                logger.debug(
+                    "failed closing websocket during disconnect_user",
+                    extra={"user_id": ukey, "error": type(exc).__name__},
+                )
+            closed += 1
+        return closed
+
+    async def disconnect_device(
+        self,
+        user_id: str | UUID,
+        device_id: str | UUID,
+        *,
+        code: int = 4401,
+        reason: str = "device_revoked",
+    ) -> int:
+        """Close all WebSocket connections bound to ``(user_id, device_id)``."""
+        ukey = _norm_id(user_id)
+        dkey = _norm_id(device_id)
+        bucket = self._connections.get(ukey)
+        if not bucket:
+            return 0
+        targets = [conn for conn in list(bucket) if conn.device_id == dkey]
+        closed = 0
+        for conn in targets:
+            self.unregister(conn)
+            try:
+                await conn.websocket.close(code=code, reason=reason)
+            except Exception as exc:
+                logger.debug(
+                    "failed closing websocket during disconnect_device",
+                    extra={"user_id": ukey, "device_id": dkey, "error": type(exc).__name__},
+                )
+            closed += 1
+        return closed

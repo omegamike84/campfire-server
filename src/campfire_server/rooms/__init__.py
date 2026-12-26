@@ -1,0 +1,63 @@
+"""Authoritative room manifests, state management, and LiveKit integration."""
+
+from campfire_server.rooms.livekit_service import (
+    LIVEKIT_TOKEN_TTL_SECONDS,
+    LiveKitNotConfiguredError,
+    LiveKitService,
+    LiveKitServiceProtocol,
+    WebhookVerificationError,
+    build_room_name,
+)
+from campfire_server.rooms.manifests import (
+    DEFAULT_MANIFESTS_DIR,
+    RoomManifest,
+    RoomManifestRegistry,
+)
+from campfire_server.rooms.state import (
+    DEFAULT_RESERVATION_TTL_S,
+    NotJoinedError,
+    OccupantState,
+    RoomFinishedResult,
+    RoomLeaveResult,
+    RoomStateManager,
+    SeatClaimResult,
+    SeatConflictError,
+    StreamLimitError,
+    StreamNotActiveError,
+    StreamSlotState,
+    StreamStartResult,
+    StreamStopResult,
+    SurfaceBindResult,
+    SurfaceConflictError,
+    SurfaceUnbindResult,
+    ToastUpdateResult,
+)
+
+__all__ = [
+    "DEFAULT_MANIFESTS_DIR",
+    "DEFAULT_RESERVATION_TTL_S",
+    "LIVEKIT_TOKEN_TTL_SECONDS",
+    "LiveKitNotConfiguredError",
+    "LiveKitService",
+    "LiveKitServiceProtocol",
+    "NotJoinedError",
+    "OccupantState",
+    "RoomFinishedResult",
+    "RoomLeaveResult",
+    "RoomManifest",
+    "RoomManifestRegistry",
+    "RoomStateManager",
+    "SeatClaimResult",
+    "SeatConflictError",
+    "StreamLimitError",
+    "StreamNotActiveError",
+    "StreamSlotState",
+    "StreamStartResult",
+    "StreamStopResult",
+    "SurfaceBindResult",
+    "SurfaceConflictError",
+    "SurfaceUnbindResult",
+    "ToastUpdateResult",
+    "WebhookVerificationError",
+    "build_room_name",
+]

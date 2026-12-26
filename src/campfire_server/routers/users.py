@@ -1,0 +1,307 @@
+"""User directory and profile avatar endpoints (Phase 5.1)."""
+
+from __future__ import annotations
+
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from pydantic import BaseModel, ConfigDict
+from sqlalchemy import or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from campfire_server.db.models import Friendship, User
+from campfire_server.routers.schemas import RoleType
+from campfire_server.security.deps import (
+    AuthContext,
+    get_current_auth,
+    get_current_auth_allow_unregistered_bot,
+    get_db,
+)
+from campfire_server.security.images import validate_image_bytes
+from campfire_server.security.rate_limit import check_rate_limit
+from campfire_server.security.tokens import decode_b64_bytes
+from campfire_server.ws_hub import AppWsHub
+
+router = APIRouter(prefix="/api/v1/users", tags=["users"])
+
+_AVATAR_MAX_BYTES = 262_144
+_AVATAR_MIN_DIM = 16
+_AVATAR_MAX_DIM = 256
+
+
+class UserDirectoryEntry(BaseModel):
+    """Public profile summary returned by ``GET /api/v1/users/me``."""
+
+    id: UUID
+    username: str
+    home_domain: str
+    handle: str
+    display_name: str
+    role: RoleType
+    is_bot: bool = False
+    has_avatar: bool = False
+    avatar_sha256: str | None = None
+
+
+class UserDirectoryWithPresence(UserDirectoryEntry):
+    """Active user directory entry enriched with live WebSocket presence."""
+
+    presence: str | None = "offline"
+
+
+class UpdateAvatarRequest(BaseModel):
+    """Strict avatar upload body (PNG or WebP, max 256x256, max 256 KiB)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    image_b64: str
+
+
+def _user_to_profile(user: User) -> UserDirectoryEntry:
+    has_avatar = bool(user.avatar_sha256)
+    return UserDirectoryEntry(
+        id=user.id,
+        username=user.username,
+        home_domain=user.home_domain,
+        handle=f"{user.username}@{user.home_domain}",
+        display_name=user.display_name,
+        role=user.role,  # type: ignore[arg-type]
+        is_bot=user.is_bot,
+        has_avatar=has_avatar,
+        avatar_sha256=user.avatar_sha256 if has_avatar else None,
+    )
+
+
+async def _broadcast_avatar_updated(
+    ws_hub: AppWsHub | None,
+    *,
+    user_id: UUID,
+    username: str,
+    has_avatar: bool,
+    avatar_sha256: str | None,
+) -> None:
+    if ws_hub is None:
+        return
+    await ws_hub.broadcast_all(
+        "user_avatar_updated",
+        {
+            "user_id": str(user_id),
+            "username": username,
+            "has_avatar": has_avatar,
+            "avatar_sha256": avatar_sha256,
+        },
+    )
+
+
+@router.get("/me", response_model=UserDirectoryEntry)
+async def get_my_profile(
+    auth: AuthContext = Depends(get_current_auth_allow_unregistered_bot),  # noqa: B008
+) -> UserDirectoryEntry:
+    """Return the authenticated caller's profile summary."""
+    return _user_to_profile(auth.user)
+
+
+@router.get("", response_model=list[UserDirectoryWithPresence])
+async def list_users(
+    request: Request,
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> list[UserDirectoryWithPresence]:
+    """List active, non-deleted, non-banned users on this server with live presence."""
+    rows = (
+        await db.execute(
+            select(User)
+            .where(User.status == "active", User.is_banned.is_(False))
+            .order_by(User.username.asc())
+        )
+    ).scalars().all()
+    blocked_rows = (
+        await db.execute(
+            select(Friendship.user_id, Friendship.peer_user_id).where(
+                Friendship.status == "blocked",
+                or_(
+                    Friendship.user_id == auth.user.id,
+                    Friendship.peer_user_id == auth.user.id,
+                ),
+            )
+        )
+    ).all()
+    blocked_peer_ids: set[UUID] = set()
+    for uid, pid in blocked_rows:
+        if uid == auth.user.id and pid is not None:
+            blocked_peer_ids.add(pid)
+        elif pid == auth.user.id:
+            blocked_peer_ids.add(uid)
+    ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
+    result: list[UserDirectoryWithPresence] = []
+    for user in rows:
+        has_avatar = bool(user.avatar_sha256)
+        presence: str | None = (
+            None
+            if user.id in blocked_peer_ids
+            else (ws_hub.get_presence(user.id) if ws_hub is not None else "offline")
+        )
+        result.append(
+            UserDirectoryWithPresence(
+                id=user.id,
+                username=user.username,
+                home_domain=user.home_domain,
+                handle=f"{user.username}@{user.home_domain}",
+                display_name=user.display_name,
+                role=user.role,  # type: ignore[arg-type]
+                is_bot=user.is_bot,
+                has_avatar=has_avatar,
+                avatar_sha256=user.avatar_sha256 if has_avatar else None,
+                presence=presence,
+            )
+        )
+    return result
+
+
+@router.put("/me/avatar", response_model=UserDirectoryEntry)
+async def upload_my_avatar(
+    payload: UpdateAvatarRequest,
+    request: Request,
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> UserDirectoryEntry:
+    """Upload or replace the caller's profile avatar (PNG/WebP, 16..256 px, <= 256 KiB)."""
+    check_rate_limit(
+        request,
+        "user_avatar_update",
+        limit=10,
+        window_seconds=60,
+        extra_key=str(auth.user.id),
+    )
+    raw_bytes = decode_b64_bytes(
+        payload.image_b64,
+        field_name="image_b64",
+        min_len=24,
+        max_len=_AVATAR_MAX_BYTES,
+    )
+    mime, sha256_hex = validate_image_bytes(
+        raw_bytes,
+        min_dim=_AVATAR_MIN_DIM,
+        max_dim=_AVATAR_MAX_DIM,
+        max_bytes=_AVATAR_MAX_BYTES,
+        label="Avatar",
+    )
+
+    user = await db.get(User, auth.user.id)
+    if user is None or user.status != "active" or user.is_banned:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Active user not found",
+        )
+    user.avatar_bytes = raw_bytes
+    user.avatar_mime = mime
+    user.avatar_sha256 = sha256_hex
+    await db.commit()
+    await db.refresh(user)
+    profile = _user_to_profile(user)
+    await db.close()
+
+    ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
+    await _broadcast_avatar_updated(
+        ws_hub,
+        user_id=profile.id,
+        username=profile.username,
+        has_avatar=True,
+        avatar_sha256=sha256_hex,
+    )
+    return profile
+
+
+@router.delete("/me/avatar", response_model=UserDirectoryEntry)
+async def delete_my_avatar(
+    request: Request,
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> UserDirectoryEntry:
+    """Clear the caller's profile avatar."""
+    check_rate_limit(
+        request,
+        "user_avatar_delete",
+        limit=10,
+        window_seconds=60,
+        extra_key=str(auth.user.id),
+    )
+    user = await db.get(User, auth.user.id)
+    if user is None or user.status != "active" or user.is_banned:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Active user not found",
+        )
+    user.avatar_bytes = None
+    user.avatar_mime = None
+    user.avatar_sha256 = None
+    await db.commit()
+    await db.refresh(user)
+    profile = _user_to_profile(user)
+    await db.close()
+
+    ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
+    await _broadcast_avatar_updated(
+        ws_hub,
+        user_id=profile.id,
+        username=profile.username,
+        has_avatar=False,
+        avatar_sha256=None,
+    )
+    return profile
+
+
+@router.get("/{user_id}/avatar")
+async def get_user_avatar(
+    user_id: UUID,
+    request: Request,
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> Response:
+    """Serve a user's avatar with strict CSP/nosniff headers and ETag 304 caching."""
+    check_rate_limit(
+        request,
+        "user_avatar_get",
+        limit=120,
+        window_seconds=60,
+        extra_key=str(auth.user.id),
+    )
+    meta_row = (
+        await db.execute(
+            select(
+                User.avatar_sha256,
+                User.avatar_mime,
+                User.status,
+                User.is_banned,
+            ).where(User.id == user_id)
+        )
+    ).first()
+    if meta_row is None or meta_row[2] != "active" or meta_row[3] or not meta_row[0]:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Avatar not found",
+        )
+    avatar_sha256, avatar_mime, _, _ = meta_row
+    etag = f'"{avatar_sha256}"'
+    headers = {
+        "ETag": etag,
+        "Cache-Control": "private, max-age=300",
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "default-src 'none'",
+    }
+    if request.headers.get("if-none-match", "").strip() == etag:
+        return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers=headers)
+
+    avatar_bytes = (
+        await db.execute(select(User.avatar_bytes).where(User.id == user_id))
+    ).scalar_one_or_none()
+    if not avatar_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Avatar not found",
+        )
+    return Response(
+        content=avatar_bytes,
+        media_type=avatar_mime or "image/png",
+        headers=headers,
+    )

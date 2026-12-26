@@ -1,0 +1,993 @@
+# Campfire Protocol Specification — v0.7 (Phase 5.5)
+
+> **Status:** Draft v0.7 (Phase 5.5: Scoped E2EE Bots, `/command` Manifests & Caddy Web Mount)  
+> **Suite Version:** `mlkem768-mldsa65-aes256gcm-v1`  
+> **Transport Baseline:** TLS 1.3 with Post-Quantum Hybrid Key Exchange (`X25519MLKEM768`)
+
+This document defines the public wire contract between `campfire-server` and native clients (`campfire-client` or compatible third-party clients/bots) for Phase 0, Phase 1, Phase 2, Phase 3 Wave 1, Phase 5, Phase 5.1, and Phase 5.5. All byte layouts, domain-separation labels, and HTTP/WebSocket schemas in this spec are normative and verified by cross-language test vectors in `tests/vectors/pqc_v1_vectors.json`.
+
+---
+
+## 1. Transport Security
+
+* All client-to-server HTTP REST and WebSocket (`/api/*`, `/healthz`, `/livekit/*`) traffic MUST traverse **TLS 1.3** terminated by Caddy 2.10+ (Go 1.24+) with default **`X25519MLKEM768`** post-quantum hybrid key exchange enabled.
+* Deployments MUST NOT restrict TLS key-exchange groups to classical-only curves.
+* Local/LAN deployments using `tls internal` MUST pin the server certificate's SHA-384 fingerprint via Trust-On-First-Use (TOFU) in the client rather than disabling TLS verification in production.
+* LiveKit WebRTC media and transient data channels use **single-port UDP mux (`7882/udp`)** with **TCP fallback (`7881/tcp`)** and application-layer SFrame E2EE keyed by the channel Media Epoch Key (`MEK`).
+  * **SFrame Cipher-Suite Disclosure:** While all persistent data, user vaults, and key envelopes use 256-bit `AES-256-GCM` with Hybrid Post-Quantum cryptography (`X25519+ML-KEM-768` / `Ed25519+ML-DSA-65`) and Campfire derives a full 256-bit `MEK`, upstream LiveKit `libwebrtc` SFrame `ENCRYPTION_GCM` currently negotiates **`AES-128-GCM`** on ephemeral live RTP media and data frames (see `docs/adr/ADR-005-pqc-cryptography.md` §3).
+
+---
+
+## 2. Phase 0 HTTP API
+
+### 2.1 `GET /api/v1/info` (Pre-Auth Discovery)
+
+Returns server version, supported cryptographic suite, and the server's Hybrid Post-Quantum signing public key (`Ed25519 + ML-DSA-65`).
+
+**Response (`200 OK`, `application/json`):**
+
+```json
+{
+  "server_version": "0.1.0-phase0",
+  "api_version": "v1",
+  "min_client_version": "0.1.0",
+  "pqc_suite_version": "mlkem768-mldsa65-aes256gcm-v1",
+  "server_sig_public_key": "<base64 of 1984-byte Ed25519||ML-DSA-65 public key>",
+  "server_sig_fingerprint_sha384": "<96-char lowercase hex SHA-384(server_sig_public_key)>",
+  "community_name": "Campfire Dev Community",
+  "require_invite": true,
+  "max_stream_bitrate_kbps": 6000,
+  "max_concurrent_streams": 4,
+  "capabilities": [
+    "e2ee_pqc_v1",
+    "livekit_sframe_e2ee",
+    "campfire_3d"
+  ],
+  "scene_ids": [
+    "forest_camp_v1"
+  ]
+}
+```
+
+**Client Validation Rules:**
+1. Verify `pqc_suite_version == "mlkem768-mldsa65-aes256gcm-v1"`.
+2. Base64-decode `server_sig_public_key` and verify its exact raw length is `1984` bytes (`32 B Ed25519 || 1952 B ML-DSA-65`).
+3. Verify `SHA-384(raw_server_sig_public_key).hex() == server_sig_fingerprint_sha384`.
+
+---
+
+### 2.2 `GET /healthz` (Liveness & SFU Reachability)
+
+Reports application and LiveKit SFU reachability without exposing API keys, internal hostnames, or secrets.
+
+**Responses:**
+* `200 OK` when application is healthy and LiveKit is reachable (`"ok"`) or intentionally unconfigured (`"unconfigured"`):
+  ```json
+  {
+    "status": "ok",
+    "checks": {
+      "app": "ok",
+      "livekit": "ok"
+    }
+  }
+  ```
+* `503 Service Unavailable` when LiveKit is configured but unreachable:
+  ```json
+  {
+    "status": "degraded",
+    "checks": {
+      "app": "ok",
+      "livekit": "unreachable"
+    }
+  }
+  ```
+
+---
+
+### 2.3 `POST /api/v1/dev/livekit-token` (Phase 0 Development-Only)
+
+> **Security Gate:** This route is ONLY registered when `CAMPFIRE_DEV_MODE=true`. When `CAMPFIRE_DEV_MODE=false` (the default and required production setting), requests return `404 Not Found`. Replaced in Phase 1 by authenticated `POST /api/v1/channels/{id}/join`.
+
+Mints a **10-minute (`600s`)** LiveKit JWT scoped to room `channel:<channel_id>` with `canUpdateOwnMetadata = false` and compact Participant Attributes (no multi-KB PQ keys inside JWTs).
+
+**Request (`application/json`):**
+
+```json
+{
+  "channel_id": "01950000-0000-7000-8000-000000000001",
+  "user_id": "01950000-0000-7000-8000-000000000002",
+  "device_id": "01950000-0000-7000-8000-000000000003",
+  "display_name": "Alice",
+  "ik_fingerprint": "<96-char hex SHA-384 of user's Hybrid Ed25519+ML-DSA-65 public key>",
+  "role": "member",
+  "current_key_epoch": 1
+}
+```
+
+**Response (`200 OK`, `application/json`):**
+
+```json
+{
+  "livekit_url": "wss://localhost/livekit",
+  "token": "<LiveKit HS256 JWT>",
+  "room_name": "channel:01950000-0000-7000-8000-000000000001",
+  "expires_in_seconds": 600,
+  "current_key_epoch": 1
+}
+```
+
+**Issued JWT Invariants:**
+* `sub`: `str(user_id)`
+* `name`: `display_name`
+* `exp - nbf`: `600` seconds
+* `video.roomJoin`: `true`
+* `video.room`: `"channel:<channel_id>"`
+* `video.canPublish`: `true`, `video.canSubscribe`: `true`, `video.canPublishData`: `true`
+* `video.canUpdateOwnMetadata`: `false`
+* `attributes`: `{user_id, device_id, ik_fingerprint, display_name, role, seat_id: "", toast_active: "false"}`
+
+---
+
+## 3. `CampfireCrypto` v1 Wire Format (`mlkem768-mldsa65-aes256gcm-v1`)
+
+All multi-component artifacts use fixed-length raw big-endian/standard byte concatenation (`||`) with zero ASN.1/DER/PEM wrapper overhead on the wire.
+
+### 3.1 Hybrid KEM (`X25519 + ML-KEM-768`)
+
+Uses raw RFC 7748 `X25519` keys and raw NIST FIPS 203 `ML-KEM-768` encapsulation/decapsulation keys and ciphertexts.
+
+| Artifact | Length (Bytes) | Exact Byte Layout |
+| :--- | :---: | :--- |
+| `dk_kem_pub` | `1216` | `x25519_pub (32 B) \|\| mlkem768_pub (1184 B)` |
+| `dk_kem_priv` | `2432` | `x25519_priv (32 B) \|\| mlkem768_priv (2400 B)` |
+| `kem_ciphertext` | `1120` | `x25519_ephem_pub (32 B) \|\| mlkem768_ct (1088 B)` |
+| `shared_secret` | `32` | Combined via `HKDF-SHA384` below |
+
+**Combiner (RFC 5869 `HKDF-SHA384`):**
+
+```text
+ikm  = x25519_ss (32 B) || mlkem768_ss (32 B)
+salt = b"campfire-hybrid-kem-v1"
+info = kem_ciphertext (1120 B) || dk_kem_pub (1216 B)
+ss   = HKDF-SHA384(ikm, salt, info, length=32)
+```
+
+* Implementations MUST reject all-zero `X25519` shared secrets per RFC 7748 Section 6.1.
+* Binding both `kem_ciphertext` and `dk_kem_pub` into `info` provides IND-CCA2 ciphertext/public-key binding across both component KEMs.
+
+### 3.2 Hybrid Digital Signatures (`Ed25519 + ML-DSA-65`)
+
+Uses raw RFC 8032 `Ed25519` and raw NIST FIPS 204 pure `ML-DSA-65` (empty context string `ctx = b""`).
+
+| Artifact | Length (Bytes) | Exact Byte Layout |
+| :--- | :---: | :--- |
+| `ik_sig_pub` | `1984` | `ed25519_pub (32 B) \|\| mldsa65_pub (1952 B)` |
+| `ik_sig_priv` | `4064` | `ed25519_priv (32 B) \|\| mldsa65_priv (4032 B)` |
+| `signature` | `3373` | `ed25519_sig (64 B) \|\| mldsa65_sig (3309 B)` |
+| `fingerprint_sha384` | `48` | `SHA-384(ik_sig_pub)` |
+
+* **Signing input:** `signing_input = domain_prefix || message` (e.g., `domain_prefix = b"campfire-msg-sig-v1|"`).
+* **Verification rule:** Verifiers MUST check **both** `Ed25519` and `ML-DSA-65` over the identical `signing_input`, and MUST reject if either fails or if key/signature byte lengths do not match the table above.
+
+### 3.3 Symmetric AEAD (`AES-256-GCM`) & Canonical Message AAD
+
+* **Cipher:** `AES-256-GCM` (256-bit key, 96-bit / 12-byte nonce, 128-bit / 16-byte authentication tag appended as `ciphertext || tag`). Never 128-bit AES for persisted data.
+* **Per-Object Key Derivation:**
+  ```text
+  K_obj = HKDF-SHA384(
+      ikm    = cek (32 B),
+      salt   = nonce (12 B),
+      info   = b"campfire-obj-key-v1:" || obj_uuid_utf8,
+      length = 32
+  )
+  ```
+* **Canonical Message AAD:**
+  ```text
+  AAD = b"campfire-msg-aad-v1|"
+        || channel_id_utf8 || b"|"
+        || obj_uuid_utf8   || b"|"
+        || author_id_utf8  || b"|"
+        || ascii_decimal(epoch) || b"|"
+        || reply_to_id_utf8     # b"" when reply_to_id is null/absent
+  ```
+  None of `channel_id`, `obj_uuid`, `author_id`, or `reply_to_id` may contain the `|` separator (`0x7C`); `epoch` MUST be an integer `>= 1`.
+
+### 3.4 Password & Recovery Key KDF (`Argon2id` + `HKDF-SHA384`)
+
+Executed strictly on the client for user passwords and 24-word Recovery Keys:
+
+```text
+master      = Argon2id(
+                  password    = password_bytes,
+                  salt        = salt_16b,
+                  memory_kib  = 65536,   # 64 MiB
+                  time_cost   = 3,
+                  parallelism = 4,
+                  hash_len    = 32
+              )
+auth_secret = HKDF-SHA384(ikm=master, salt=b"", info=b"campfire-auth-v1",  length=32)
+vault_key   = HKDF-SHA384(ikm=master, salt=b"", info=b"campfire-vault-v1", length=32)
+```
+
+* Only `auth_secret` is transmitted over PQ TLS 1.3 to `campfire-server`, which re-hashes it with `Argon2id` before storage.
+* `master` and `vault_key` never leave the client.
+* Note on RFC 5869 `salt = b""`: per RFC 5869 Section 2.2, an empty/absent salt is equivalent to `HashLen` (`48`) zero bytes (`0x00 * 48`).
+
+### 3.5 Recovery Key KDF & Reset Challenge Signing
+
+For the printable 24-word (256-bit entropy) Recovery Key generated on the client at account creation:
+
+```text
+recovery_master      = Argon2id(
+                           password    = recovery_key_utf8,
+                           salt        = recovery_salt_16b,
+                           memory_kib  = 65536,   # 64 MiB
+                           time_cost   = 3,
+                           parallelism = 4,
+                           hash_len    = 32
+                       )
+recovery_auth_secret = HKDF-SHA384(ikm=recovery_master, salt=b"", info=b"campfire-recovery-auth-v1",  length=32)
+recovery_vault_key   = HKDF-SHA384(ikm=recovery_master, salt=b"", info=b"campfire-recovery-vault-v1", length=32)
+```
+
+* Only `recovery_auth_secret` is transmitted to `campfire-server`, which re-hashes it with `Argon2id` (`users.recovery_auth_hash`).
+* `recovery_vault_key` never leaves the client; it wraps/unwraps `user_key_backups.recovery_wrapped_vault` via `AES-256-GCM`.
+* **Recovery Reset Challenge Signature Input:**
+  ```text
+  signing_input = b"campfire-recovery-reset-v1|"
+                  || challenge_id_utf8 || b"|"
+                  || challenge_nonce_b64 || b"|"
+                  || new_auth_salt_b64 || b"|"
+                  || new_auth_secret_b64
+  ```
+  Signed with the user's decrypted `IK_sig` (`Ed25519 + ML-DSA-65`). None of the fields may contain `|`.
+
+### 3.6 `CEK` Envelope Wrapping (`X25519 + ML-KEM-768` + `AES-256-GCM` + `Ed25519 + ML-DSA-65`)
+
+To distribute a 256-bit Channel Epoch Key (`CEK`) to a recipient device:
+
+```text
+(kem_ct, ss) = HybridKEM.Encapsulate(recipient_dk_kem_pub)
+AAD          = b"campfire-cek-env-aad-v1|"
+               || channel_id_utf8 || b"|"
+               || ascii_decimal(epoch) || b"|"
+               || sender_device_id_utf8 || b"|"
+               || recipient_device_id_utf8
+wrapped_cek  = nonce_12b || AES-256-GCM(key=ss, nonce=nonce_12b, plaintext=cek, aad=AAD)
+sig_payload  = AAD || b"|" || kem_ct || wrapped_cek
+sender_sig   = HybridSig.Sign(sender_ik_sig_priv, sig_payload, domain_prefix=b"campfire-cek-env-sig-v1|")
+```
+
+### 3.7 Phase 2 Canonical AAD & Signature Domains (Edits, Polls, Reactions, Custom Emojis, Attachments)
+
+All Phase 2 encrypted objects use `AES-256-GCM` with 256-bit per-object keys derived via `HKDF-SHA384` (never plaintext metadata columns on the server). No UUID or ASCII field inside any AAD may contain `|` (`0x7C`).
+
+* **Message Edit (`PATCH /api/v1/channels/{id}/messages/{message_id}`):**
+  ```text
+  AAD         = b"campfire-msg-edit-aad-v1|"
+                || channel_id_utf8 || b"|"
+                || message_id_utf8 || b"|"
+                || author_id_utf8  || b"|"
+                || ascii_decimal(epoch)
+  sig_payload = AAD || b"|" || nonce || ciphertext
+  sender_sig  = HybridSig.Sign(sender_ik_sig_priv, sig_payload, domain_prefix=b"campfire-msg-edit-sig-v1|")
+  ```
+* **Encrypted Attachment Blob & Preview (`POST /api/v1/channels/{id}/attachments`, `POST /api/v1/attachments/{id}/preview`):**
+  * Clients generate a random 256-bit File Encryption Key (`FEK`), encrypt the raw file bytes (and optional thumbnail preview) locally with `AES-256-GCM` using `K_file = HKDF-SHA384(ikm=FEK, salt=nonce, info=b"campfire-att-key-v1:" || attachment_id_utf8, length=32)`, and stream raw ciphertext bytes (`application/octet-stream`, optional `X-Attachment-Id` header or `?attachment_id=` query parameter) to `/data/uploads/<uuid>.enc` and `/data/uploads/<uuid>.preview.enc` (zero filename/MIME type columns on the server). The `FEK`, original filename, MIME type, and `attachment_id` travel strictly inside the message's E2EE ciphertext JSON envelope.
+  ```text
+  AAD         = b"campfire-att-aad-v1|"
+                || channel_id_utf8    || b"|"
+                || attachment_id_utf8 || b"|"
+                || uploader_id_utf8
+  preview_AAD = b"campfire-att-preview-aad-v1|"
+                || channel_id_utf8    || b"|"
+                || attachment_id_utf8 || b"|"
+                || uploader_id_utf8
+  ```
+* **Encrypted Reaction Slot (`POST /api/v1/channels/{id}/messages/{message_id}/reactions`):**
+  * `reaction_slot_id` is the 32..64-char lowercase hex prefix of `HMAC-SHA384(key=HKDF-SHA384(cek, b"", b"campfire-react-slot-v1|" || channel_id_utf8), message_id_utf8 || b"|" || normalized_emoji_utf8)`, providing atomic deduplication per `(message_id, user_id, reaction_slot_id)` without exposing the emoji to the server.
+  ```text
+  K_react = HKDF-SHA384(ikm=cek, salt=nonce, info=b"campfire-react-key-v1:" || message_id_utf8, length=32)
+  AAD     = b"campfire-react-aad-v1|"
+            || channel_id_utf8       || b"|"
+            || message_id_utf8       || b"|"
+            || user_id_utf8          || b"|"
+            || reaction_slot_id_utf8 || b"|"
+            || ascii_decimal(epoch)
+  ```
+* **Encrypted Poll Question & Options (`POST /api/v1/channels/{id}/polls`):**
+  * Poll questions and option labels are encrypted separately with `AES-256-GCM` under `K_poll = HKDF-SHA384(ikm=cek, salt=nonce, info=b"campfire-poll-key-v1:" || poll_id_utf8, length=32)`.
+  * `closes_at_iso` is canonical UTC ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ`) or `""` when `closes_at` is null. `multi_flag` is `b"1"` when `allows_multi_select` is `true`, else `b"0"`.
+  * Options are sorted lexicographically by lowercase UTF-8 `option_id` bytes before computing `options_hash`.
+  ```text
+  question_AAD = b"campfire-poll-q-aad-v1|"
+                 || channel_id_utf8 || b"|"
+                 || poll_id_utf8    || b"|"
+                 || message_id_utf8 || b"|"
+                 || ascii_decimal(epoch)
+  option_AAD   = b"campfire-poll-opt-aad-v1|"
+                 || channel_id_utf8 || b"|"
+                 || poll_id_utf8    || b"|"
+                 || option_id_utf8  || b"|"
+                 || ascii_decimal(position) || b"|"
+                 || ascii_decimal(epoch)
+  options_hash = SHA-384(concat_sorted_by_oid_lower(
+                     oid_lower_utf8 || b"|" || be32(position) || b"|"
+                     || opt_nonce || be32(len(opt_ct)) || opt_ct
+                 ))
+  sig_payload  = question_AAD || b"|" || multi_flag || b"|" || closes_at_iso_utf8
+                 || b"|" || question_nonce || be32(len(question_ciphertext)) || question_ciphertext
+                 || b"|" || options_hash
+  sender_sig   = HybridSig.Sign(sender_ik_sig_priv, sig_payload, domain_prefix=b"campfire-poll-sig-v1|")
+  ```
+* **Encrypted Custom Emoji (`POST /api/v1/emojis`):**
+  * Custom emoji media bytes are encrypted locally with a random 256-bit `FEK`, stored opaquely at `/data/uploads/emojis/<uuid>.enc`, and `wrapped_fek` is wrapped with `AES-256-GCM` under the server-wide emoji epoch key distributed in channel/server E2EE envelopes.
+  * `blob_sha384` is the 48-byte `SHA-384(decoded_blob_bytes)` digest binding the signature to the exact encrypted blob uploaded.
+  ```text
+  blob_AAD    = b"campfire-emoji-blob-aad-v1|"
+                || emoji_id_utf8 || b"|"
+                || shortcode_utf8 || b"|"
+                || ascii_decimal(epoch)
+  fek_AAD     = b"campfire-emoji-fek-aad-v1|"
+                || emoji_id_utf8 || b"|"
+                || shortcode_utf8 || b"|"
+                || sender_device_id_utf8 || b"|"
+                || ascii_decimal(epoch)
+  sig_payload = fek_AAD || b"|" || nonce || wrapped_fek || b"|" || blob_sha384
+  sender_sig  = HybridSig.Sign(sender_ik_sig_priv, sig_payload, domain_prefix=b"campfire-emoji-sig-v1|")
+  ```
+
+---
+
+## 4. LiveKit SFrame E2EE Media Epoch Key (`MEK`)
+
+Each channel's real-time LiveKit session (`channel:<channel_id>`) derives its 256-bit `MEK` from the channel's active `CEK` and `epoch`:
+
+```text
+MEK = HKDF-SHA384(
+          ikm    = cek (32 B),
+          salt   = b"",
+          info   = b"campfire-livekit-e2ee-v1|" || channel_id_utf8 || b"|" || ascii_decimal(epoch),
+          length = 32
+      )
+```
+
+* Clients supply `MEK` locally to their LiveKit SFrame `FrameCryptor` / `KeyProvider` (key index derived from `epoch`) and NEVER transmit `CEK` or `MEK` to `campfire-server` or LiveKit Server.
+* When a channel rotates to `epoch + 1`, remaining authorized members derive the new `MEK` and ratchet/update the LiveKit key provider immediately.
+* **Cipher-Suite Disclosure (Upstream `libwebrtc` SFrame):** All persistent data, vaults, and key envelopes use 256-bit `AES-256-GCM` + Hybrid PQ (`X25519+ML-KEM-768` / `Ed25519+ML-DSA-65`), and Campfire always derives and supplies a full 256-bit `MEK` to LiveKit's `KeyProvider`. However, upstream LiveKit `libwebrtc` SFrame `ENCRYPTION_GCM` currently negotiates **`AES-128-GCM`** on ephemeral live RTP media and data frames (matching `docs/adr/ADR-005-pqc-cryptography.md` §3). Clients and UI indicators MUST state this accurately and MUST NOT claim `AES-256-GCM` for live SFrame frames while upstream `libwebrtc` negotiates `AES-128-GCM`.
+
+---
+
+## 5. Transient LiveKit Data Packet Framing
+
+High-frequency spatial movement and transient room cues travel over **SFrame-encrypted LiveKit Data Channels** using compact, little-endian binary frames—never Godot `bytes_to_var` / Variant deserialization and never multi-KB PQ signatures per tick. Wire layouts MUST match `campfire-client/scripts/network/transient_packet_codec.gd` byte-for-byte.
+
+Every packet starts with a 2-byte header: `[version: uint8 = 0x01, msg_type: uint8]` (little-endian throughout). Receivers MUST drop packets with unknown versions, unknown message types, wrong lengths, `NaN`/`Inf` floats, out-of-range fields, unknown flags/emote IDs, or rates exceeding the per-peer limits below.
+
+### 5.1 `MSG_TRANSFORM` (`msg_type = 0x01`, Lossy / Unreliable Channel, Max Rate `25 Hz`)
+
+Fixed size: **`23 bytes`** (`<BBIffffB>`):
+
+| Offset | Size | Type | Field | Validation Bounds |
+| :---: | :---: | :--- | :--- | :--- |
+| `0` | `1` | `uint8` | `version` | Must be `0x01` |
+| `1` | `1` | `uint8` | `msg_type` | Must be `0x01` |
+| `2` | `4` | `uint32` | `seq` | Monotonic sequence number (`0..0xFFFFFFFF`) |
+| `6` | `4` | `float32` | `x` | Finite, `[-500.0, 500.0]` |
+| `10` | `4` | `float32` | `y` | Finite, `[-50.0, 200.0]` |
+| `14` | `4` | `float32` | `z` | Finite, `[-500.0, 500.0]` |
+| `18` | `4` | `float32` | `yaw` | Finite radians, `[-6.3, 6.3]` |
+| `22` | `1` | `uint8` | `state_flags` | Bitmask `0x07` (`bit0=moving`, `bit1=seated`, `bit2=speaking`); upper bits `0xF8` MUST be `0` |
+
+### 5.2 `MSG_EMOTE` (`msg_type = 0x02`, Reliable Channel, Max Rate `5 Hz`)
+
+Fixed size: **`7 bytes`** (`<BBIB>`):
+
+| Offset | Size | Type | Field | Validation Bounds |
+| :---: | :---: | :--- | :--- | :--- |
+| `0` | `1` | `uint8` | `version` | Must be `0x01` |
+| `1` | `1` | `uint8` | `msg_type` | Must be `0x02` |
+| `2` | `4` | `uint32` | `seq` | Sequence number (`0..0xFFFFFFFF`) |
+| `6` | `1` | `uint8` | `emote_id` | Enum `1..4`: `1=wave`, `2=cheer`, `3=laugh`, `4=raise_mug` |
+
+### 5.3 `MSG_TYPING` (`msg_type = 0x03`, Reliable Channel, Max Rate `5 Hz`)
+
+Fixed size: **`3 bytes`** (`<BBB>`):
+
+| Offset | Size | Type | Field | Validation Bounds |
+| :---: | :---: | :--- | :--- | :--- |
+| `0` | `1` | `uint8` | `version` | Must be `0x01` |
+| `1` | `1` | `uint8` | `msg_type` | Must be `0x03` |
+| `2` | `1` | `uint8` | `is_typing` | Must be `0` (`false`) or `1` (`true`) |
+
+### 5.4 Canonical Hex Test Vectors (v1 Transient Packets)
+
+| Packet | Logical Values | Length | Canonical Hex |
+| :--- | :--- | :---: | :--- |
+| `MSG_TRANSFORM` | `seq=42`, `x=1.5`, `y=0.0`, `z=-2.25`, `yaw=-1.25`, `state_flags=0x05` (`moving\|speaking`) | `23 B` | `01012a0000000000c03f00000000000010c00000a0bf05` |
+| `MSG_EMOTE` | `seq=7`, `emote_id=4` (`raise_mug`) | `7 B` | `01020700000004` |
+| `MSG_TYPING` (`true`) | `is_typing=1` | `3 B` | `010301` |
+| `MSG_TYPING` (`false`) | `is_typing=0` | `3 B` | `010300` |
+
+---
+
+## 6. Cross-Language Test Vectors
+
+Normative hex-encoded vectors are stored in `tests/vectors/pqc_v1_vectors.json` (generated by `scripts/generate_pqc_vectors.py` and verified in CI by `tests/test_pqc.py`). Any implementation of `CampfireCrypto` v1 MUST:
+1. Decapsulate `hybrid_kem.kem_ciphertext_hex` with `hybrid_kem.dk_kem_priv_hex` and match `hybrid_kem.shared_secret_hex`.
+2. Verify `hybrid_sig.signature_hex` against `hybrid_sig.ik_sig_pub_hex` and `hybrid_sig.message_hex`, and match `hybrid_sig.fingerprint_sha384_hex`.
+3. Reproduce `k_obj_hex`, `aad_hex`, and `ciphertext_with_tag_hex` for both `aead_message.root_message` and `aead_message.reply_message`, and decrypt back to `plaintext_hex`.
+4. Reproduce `mek.cases[*].mek_hex` for epochs 1 and 2.
+5. Reproduce `password_kdf.master_hex`, `auth_secret_hex`, and `vault_key_hex` under the specified Argon2id parameters.
+6. Reproduce `recovery_kdf.master_hex`, `recovery_auth_secret_hex`, `recovery_vault_key_hex`, and `reset_challenge_sample.message_utf8`.
+7. Reproduce `cek_envelope.aad_hex`, unwrap `cek_envelope.wrapped_cek_hex` to `cek_hex` via `hybrid_kem`, and verify `cek_envelope.sender_sig_hex` under `b"campfire-cek-env-sig-v1|"`.
+
+---
+
+## 7. Phase 1 HTTP REST API
+
+All authenticated routes require `Authorization: Bearer <access_token>`. Binary fields on JSON wire contracts use standard RFC 4648 base64 (`*_b64` or as explicitly annotated below). All UUIDs are lowercase canonical RFC 4122 strings (`uuidv4` or `uuidv7`). Usernames are normalized to lowercase server-side.
+
+### 7.1 Authentication, Sessions & Zero-SMTP Recovery
+
+#### `POST /api/v1/auth/register`
+
+Creates a new account with strict client-side auth/vault separation, registers its initial PQ device identity, and stores opaque password- and recovery-wrapped key vaults.
+
+**Request (`application/json`):**
+```json
+{
+  "invite_code": "<high-entropy invite code; required when server_settings.require_invite=true>",
+  "server_password": "<optional server gate password when configured>",
+  "username": "alice",
+  "display_name": "Alice",
+  "auth_salt": "<base64 16 B Argon2id salt>",
+  "auth_secret_b64": "<base64 32 B HKDF(master, 'campfire-auth-v1')>",
+  "recovery_salt": "<base64 16 B Argon2id salt>",
+  "recovery_auth_secret_b64": "<base64 32 B HKDF(recovery_master, 'campfire-recovery-auth-v1')>",
+  "device_id": "01950000-0000-7000-8000-0000000000d1",
+  "device_label_ciphertext": "<base64 AES-256-GCM ciphertext of device label>",
+  "ik_sig_pub": "<base64 1984 B Ed25519||ML-DSA-65 public key>",
+  "dk_kem_pub": "<base64 1216 B X25519||ML-KEM-768 public key>",
+  "device_self_sig": "<base64 3373 B Hybrid signature over b'campfire-device-sig-v1|' || lower(device_id) || b'|' || ik_sig_pub || b'|' || dk_kem_pub>",
+  "key_backup": {
+    "kdf_params_json": {
+      "alg": "argon2id",
+      "memory_kib": 65536,
+      "time_cost": 3,
+      "parallelism": 4
+    },
+    "password_wrapped_vault": "<base64 opaque AES-256-GCM blob>",
+    "recovery_wrapped_vault": "<base64 opaque AES-256-GCM blob>"
+  }
+}
+```
+
+**Response (`201 Created`):** Same envelope as `POST /api/v1/auth/login` (`access_token`, `refresh_token`, `expires_in_seconds`, `user`, `key_backup`).
+
+#### `POST /api/v1/auth/login-challenge`
+
+Prevents username enumeration by always returning `200 OK` with a 16-byte base64 `auth_salt`. For unknown or `pending_claim` usernames, the server returns a deterministic pseudo-random salt computed via `HMAC-SHA384(HKDF-SHA384(CAMPFIRE_SECRET_KEY, "campfire-server-secret-v1|dummy_auth_salt"), lower(username))[:16]`.
+
+**Request:** `{ "username": "alice" }`  
+**Response (`200 OK`):** `{ "auth_salt": "<base64 16 B>", "kdf_params_json": { "alg": "argon2id", "memory_kib": 65536, "time_cost": 3, "parallelism": 4 } }`
+
+#### `POST /api/v1/auth/login`
+
+Verifies `Argon2id(auth_secret)` against `users.password_hash`, rejects banned/pending users, creates a `sessions` row with a fresh `token_family_id`, and returns JWT access token + opaque refresh token + encrypted key backup.
+
+**Request:**
+```json
+{
+  "username": "alice",
+  "auth_secret_b64": "<base64 32 B>",
+  "device_id": "01950000-0000-7000-8000-0000000000d1",
+  "totp_code": "<optional 6-digit RFC 6238 code or backup code when mfa_enabled=true>"
+}
+```
+
+**Response (`200 OK`):**
+```json
+{
+  "access_token": "<HS384 JWT, TTL 900s (default)>",
+  "refresh_token": "<opaque high-entropy token>",
+  "token_type": "bearer",
+  "expires_in_seconds": 900,
+  "device_id": "01950000-0000-7000-8000-0000000000d1",
+  "user": {
+    "id": "01950000-0000-7000-8000-0000000000bb",
+    "username": "alice",
+    "display_name": "Alice",
+    "home_domain": "campfire.local",
+    "role": "member",
+    "is_bot": false,
+    "mfa_enabled": false,
+    "default_avatar_preset_id": null
+  },
+  "key_backup": {
+    "kdf_params_json": { "alg": "argon2id", "memory_kib": 65536, "time_cost": 3, "parallelism": 4 },
+    "password_wrapped_vault": "<base64>",
+    "recovery_wrapped_vault": "<base64>",
+    "vault_version": 1
+  }
+}
+```
+
+#### `POST /api/v1/auth/refresh`
+
+Rotates the opaque refresh token inside the same `token_family_id`. **Reuse detection:** if a previously rotated/revoked refresh token hash is presented, the server immediately revokes **every** session sharing that `token_family_id` and returns `401 Unauthorized`.
+
+**Request:** `{ "refresh_token": "<opaque token>" }`  
+**Response (`200 OK`):** `{ "access_token": "...", "refresh_token": "<new opaque token>", "token_type": "bearer", "expires_in_seconds": 900 }`
+
+#### `POST /api/v1/auth/logout`
+
+Revokes the caller's current device session (or the specified `refresh_token`, or all sessions when `{"all_devices": true}`), immediately invalidating bound access JWTs (`sid` claim checked server-side) and closing active WebSocket connections with `4401`.  
+**Response:** `204 No Content`.
+
+#### `GET /api/v1/auth/me`
+
+Returns `{ "user": <UserPublic>, "device_id": "<UUID>" }` for the authenticated session.
+
+#### `DELETE /api/v1/auth/me` (Zero-Knowledge Account Deletion)
+
+Permanently deletes the caller's credentials and anonymizes the account while preserving signed message envelope foreign keys. Requires `auth_secret_b64` (never plaintext password), matching `confirm_username` (case-insensitive after trimming), and `totp_code` (6-digit TOTP or backup code) when `mfa_enabled=true`. Refuses deleting the sole active `owner` (`409 Conflict`).
+
+**Request (`extra="forbid"`):**
+```json
+{
+  "auth_secret_b64": "<base64 32 B>",
+  "confirm_username": "alice",
+  "totp_code": "<optional; required when mfa_enabled=true>"
+}
+```
+
+**Effects:** Revokes all `sessions` and `user_identity_keys`; deletes `channel_members`, `user_mfa_backup_codes`, `user_key_backups`, `password_reset_tokens`, `account_claim_tokens`, `recovery_reset_challenges`, `channel_read_states`, `user_campfire_avatars`, and `avatar_presets`; removes active room/stream occupancy and releases seats/surfaces/Toast; sets `status='deleted'`, `display_name='Deleted User'`, `username='deleted-<id_hex12>'`, wipes credential/MFA/email fields; preserves `messages` rows; appends a non-PII `moderation_logs` entry (`action='account_deleted'`, encrypted note `{"user_id": "<UUID>"}`); emits `cek_rotation_required` (`reason='member_deleted'`, `excluded_user_id`) and room leave/stream events; disconnects active WebSockets (`4401`).
+
+**Response (`200 OK`):**
+```json
+{
+  "ok": true,
+  "deleted_user_id": "<UUID>",
+  "affected_channels": ["<UUID>"]
+}
+```
+
+#### `POST /api/v1/auth/recovery/challenge` (Zero-SMTP Self-Reset Step 1)
+
+Proves possession of `recovery_auth_secret` (without revealing password or vault key) and issues a short-lived single-use reset challenge plus `recovery_wrapped_vault`.
+
+**Request:**
+```json
+{
+  "username": "alice",
+  "recovery_auth_secret_b64": "<base64 32 B>",
+  "totp_code": "<required when mfa_enabled=true>"
+}
+```
+
+**Response (`200 OK`):**
+```json
+{
+  "challenge_id": "01950000-0000-7000-8000-0000000000cc",
+  "challenge_nonce_b64": "<base64 32 B random nonce>",
+  "expires_in_seconds": 600,
+  "expires_at": "<ISO-8601 UTC timestamp>",
+  "recovery_wrapped_vault": "<base64 opaque AES-256-GCM blob>",
+  "kdf_params_json": { "alg": "argon2id", "memory_kib": 65536, "time_cost": 3, "parallelism": 4 },
+  "vault_version": 1
+}
+```
+
+#### `POST /api/v1/auth/recovery/complete` (Zero-SMTP Self-Reset Step 2)
+
+Verifies the user's Hybrid `Ed25519 + ML-DSA-65` signature over `b"campfire-recovery-reset-v1|" + challenge_id + "|" + challenge_nonce_b64 + "|" + new_auth_salt_b64 + "|" + new_auth_secret_b64` against an active (non-revoked) `user_identity_keys` entry for the user, rotates `auth_salt`/`password_hash` and `password_wrapped_vault`, increments `vault_version`, marks the challenge used, and revokes all existing `sessions`.
+
+**Request:**
+```json
+{
+  "challenge_id": "01950000-0000-7000-8000-0000000000cc",
+  "device_id": "01950000-0000-7000-8000-0000000000d1",
+  "new_auth_salt_b64": "<base64 16 B>",
+  "new_auth_secret_b64": "<base64 32 B>",
+  "new_password_wrapped_vault": "<base64 opaque AES-256-GCM blob>",
+  "kdf_params_json": { "alg": "argon2id", "memory_kib": 65536, "time_cost": 3, "parallelism": 4 },
+  "signature_b64": "<base64 3373 B Hybrid signature>"
+}
+```
+
+**Response (`200 OK`):** `{ "status": "password_reset", "vault_version": 2, "sessions_revoked": true }`
+
+#### `POST /api/v1/auth/admin-reset`
+
+Consumes a single-use token generated by `campfire-admin reset-password` (or optional SMTP reset) when a user lost **both** password and Recovery Key. Sets a new `auth_salt`, `password_hash`, `recovery_salt`, `recovery_auth_hash`, registers a fresh PQ identity keypair (peers see TOFU *"Identity Key Changed"*), revokes prior sessions/devices, and logs the event to `moderation_logs`.
+
+**Request:**
+```json
+{
+  "reset_token": "<opaque single-use token>",
+  "auth_salt": "<base64 16 B>",
+  "auth_secret_b64": "<base64 32 B>",
+  "recovery_salt": "<base64 16 B>",
+  "recovery_auth_secret_b64": "<base64 32 B>",
+  "device_id": "<UUID>",
+  "device_label_ciphertext": "<base64>",
+  "ik_sig_pub": "<base64 1984 B>",
+  "dk_kem_pub": "<base64 1216 B>",
+  "device_self_sig": "<base64 3373 B>",
+  "key_backup": {
+    "kdf_params_json": { "alg": "argon2id", "memory_kib": 65536, "time_cost": 3, "parallelism": 4 },
+    "password_wrapped_vault": "<base64>",
+    "recovery_wrapped_vault": "<base64>"
+  },
+  "totp_code": "<required if mfa_enabled=true and not admin-reset>"
+}
+```
+
+**Response (`200 OK`):** Login session bundle (`access_token`, `refresh_token`, `expires_in_seconds`, `user`, `key_backup`).
+
+---
+
+### 7.2 PQ Device Key Directory
+
+* `GET /api/v1/keys/devices` — Lists the caller's registered devices (`device_id`, `device_label_ciphertext`, `ik_sig_pub`, `dk_kem_pub`, `device_self_sig`, `fingerprint_sha384`, `created_at`, `revoked_at`).
+* `GET /api/v1/keys/devices/me` — Lists all devices (active and revoked) owned by the caller with compact summaries (`device_id`, `device_label_ciphertext`, `fingerprint_sha384`, `created_at`, `revoked_at`, `is_current`).
+* `POST /api/v1/keys/devices` — Registers a new device (`device_id`, `device_label_ciphertext`, `ik_sig_pub`, `dk_kem_pub`, `device_self_sig`); server verifies `device_self_sig` and computes `fingerprint_sha384 = SHA-384(ik_sig_pub).hex()`. Returns `201 Created`.
+* `GET /api/v1/users/{id}/keys` — Returns active (and optionally revoked when `?include_revoked=true`) PQ device public keys for user `{id}` so peers can verify safety fingerprints and wrap `CEK` envelopes.
+* `GET /api/v1/channels/{id}/keys` — Returns active (non-revoked) PQ device public keys for all authorized members of channel `{id}` (scoped to `channel_members` when `is_private=true`).
+* `POST /api/v1/keys/devices/{device_id}/revoke` — Revokes a device owned by the caller, or (as admin/owner respecting role hierarchy and `require_mfa_for_staff`) another user's device. Returns `{ device_id, user_id, revoked_at, sessions_revoked, channels_notified }`.
+* `DELETE /api/v1/keys/devices/{device_id}` — Revokes a device (`revoked_at = now()`), revokes all sessions bound to that `device_id`, closes its App WebSockets, emits `cek_rotation_required` for affected channels, and logs to `moderation_logs`. Returns `204 No Content`.
+
+---
+
+### 7.3 Channels, Key Epochs & `CEK` Envelopes
+
+* `GET /api/v1/channels` — Lists channels visible to the caller (public channels + `is_private` channels where the caller is in `channel_members`). Includes `id`, `name`, `name_ciphertext`, `type` (`text|video|campfire`), `position`, `is_private`, `federation_access`, `current_key_epoch`, `theme_tag`, `scene_id`, `max_occupants`, `occupant_count`.
+* `POST /api/v1/channels` *(Owner/Admin)* — Creates a channel (`name`, optional `name_ciphertext`, `type`, `position`, `is_private`, `theme_tag`, `scene_id`, `max_occupants` in `2..16`, optional initial `member_ids`). Validates `scene_id` against server-configured `scene_ids` for `campfire` channels. Initializes `current_key_epoch = 1` and broadcasts `channel_created`.
+* `PATCH /api/v1/channels/{id}` *(Owner/Admin)* — Updates channel metadata (`name`, `name_ciphertext`, `position`, `is_private`, `federation_access`, `theme_tag`, `scene_id`, `max_occupants`). Validates `scene_id` for `campfire` channels, ensures the acting admin remains a member when switching `is_private` to `true`, emits `cek_rotation_required` (`reason: "visibility_changed"`) when flipping `is_private` from `false` to `true`, and broadcasts `channel_updated`.
+* `DELETE /api/v1/channels/{id}` *(Owner/Admin)* — Deletes a channel and cascades dependent records; broadcasts `channel_deleted`. Returns `204 No Content`.
+* `GET /api/v1/channels/{id}/members` *(Moderator/Admin/Owner)* — Lists channel members (`user_id`, `username`, `display_name`, `role`, `is_bot`, `added_at`).
+* `POST /api/v1/channels/{id}/members` *(Moderator/Admin/Owner)* — Adds an active user (`{ "user_id": "<UUID>" }`) to an `is_private` channel. Broadcasts `member_updated`.
+* `DELETE /api/v1/channels/{id}/members/{user_id}` *(Moderator/Admin/Owner)* — Removes a user from an `is_private` channel (respecting role hierarchy) and broadcasts `cek_rotation_required` with `reason: "member_removed"` and `excluded_user_id`. Returns `204 No Content`.
+* `GET /api/v1/channels/{id}/epochs` — Lists epoch metadata (`epoch`, `created_by_device_id`, `rotation_reason`, `created_at`) for an authorized channel member.
+* `POST /api/v1/channels/{id}/epochs` *(Moderator/Owner/Admin)* — Advances `current_key_epoch` to `epoch + 1` (rate-limited `10/min` per `user:channel`) with `{ "epoch": 2, "rotation_reason": "kick|ban|device_revoked|member_removed|manual", "sender_device_id": "<UUID>" }`. Emits `cek_rotation_required` / epoch update on WS.
+* `POST /api/v1/channels/{id}/envelopes` *(Moderator/Owner/Admin)* — Stores wrapped `CEK` envelopes for a given `epoch` (`sender_device_id` MUST match the caller's authenticated `device_id`):
+  ```json
+  {
+    "epoch": 2,
+    "sender_device_id": "<UUID>",
+    "envelopes": [
+      {
+        "recipient_device_id": "<UUID>",
+        "kem_ciphertext": "<base64 1120 B>",
+        "wrapped_cek": "<base64 12 B nonce || ciphertext || 16 B tag>",
+        "sender_sig": "<base64 3373 B>"
+      }
+    ]
+  }
+  ```
+  Server verifies `sender_sig` against the sender device's active `ik_sig_pub` using `CEK_ENVELOPE_SIG_DOMAIN` before persisting.
+* `GET /api/v1/channels/{id}/envelopes/me?device_id=<UUID>&since_epoch=1` — Returns envelopes addressed to the caller's `device_id` for the channel (including `sender_device_id`, `sender_ik_sig_pub`, `kem_ciphertext`, `wrapped_cek`, `sender_sig`, `epoch`).
+
+---
+
+### 7.4 Encrypted Messages (Zero Plaintext)
+
+* `GET /api/v1/channels/{id}/messages?before=<UUID>&limit=50` — Cursor-paginated ciphertext history (max `limit = 100`, ordered newest-first). Never contains plaintext.
+* `POST /api/v1/channels/{id}/messages` — Persists an E2EE message envelope and broadcasts `message_created` over `WSS /api/v1/ws`:
+  ```json
+  {
+    "id": "<client-generated UUIDv7/v4>",
+    "sender_device_id": "<UUID>",
+    "epoch": 1,
+    "reply_to_id": null,
+    "message_type": "default",
+    "nonce": "<base64 12 B>",
+    "ciphertext": "<base64 AES-256-GCM ciphertext || 16 B tag>",
+    "sender_sig": "<base64 3373 B Hybrid signature>"
+  }
+  ```
+  * **Signature Input:** `sender_sig = HybridSig.Sign(sender_ik_sig_priv, AAD || b"|" || nonce || ciphertext, domain_prefix=b"campfire-msg-sig-v1|")`. Unknown fields (such as plaintext `body`/`content`/`text`) are rejected (`422 Unprocessable Content`).
+  * **Decrypted JSON Envelope (Client-Side Only):** Clients decrypt `ciphertext` locally to JSON `{ "v": 1, "kind": "text | embed | command | interactive | toy_event", "body": "..." }` with a plain-`body` fallback for unrecognized `kind` values. The server **never** parses or sees this JSON.
+* `PATCH /api/v1/channels/{id}/messages/{message_id}` *(Author only; rejects `message_type="poll"` with `409`)* — Replaces ciphertext with an updated encrypted envelope (`sender_device_id`, `epoch`, `nonce`, `ciphertext`, `sender_sig` signed under `b"campfire-msg-edit-sig-v1|"`), sets `edited_at = now()`, and broadcasts `message_updated`.
+* `DELETE /api/v1/channels/{id}/messages/{message_id}` *(Author or Moderator/Admin/Owner)* — Soft-deletes the message (`deleted_at = now()`, zeroing ciphertext fields), and broadcasts `message_deleted`. Returns `204 No Content`.
+
+---
+
+### 7.5 Campfire Rooms, Seats, Toast & Moderation
+
+* `POST /api/v1/channels/{id}/join` — Supported on `video` and `campfire` channels (`422 Unprocessable Content` on `text` channels). Validates `!is_banned`, `is_private` membership, room capacity (`max_occupants` in `2..16`), and optional avatar recipe schema. Holds a **30-second token reservation**, mints a **10-minute LiveKit JWT** (`canUpdateOwnMetadata = false`, compact Participant Attributes — no multi-KB PQ keys), and returns:
+  ```json
+  {
+    "livekit_url": "wss://campfire.example/livekit",
+    "token": "<LiveKit HS256 JWT>",
+    "room_name": "channel:<channel_id>",
+    "expires_in_seconds": 600,
+    "reservation_expires_in_seconds": 30,
+    "current_key_epoch": 1,
+    "room_snapshot": {
+      "channel_id": "<UUID>",
+      "scene_id": "forest_camp_v1",
+      "occupancy": 0,
+      "max_occupants": 16,
+      "occupants": [],
+      "seats": {},
+      "streams": [],
+      "surface_bindings": {},
+      "toast_user_id": null,
+      "toast": null
+    }
+  }
+  ```
+  * On `video` channels (e.g., auto-seeded `Lounge` at `position=1`), `room_snapshot.scene_id` is `null`.
+  * Each entry in `room_snapshot.streams` contains `{ user_id, stream_type, preset, max_bitrate_kbps, has_audio, surface_id, started_at }`, where `preset` is the effective (clamped) preset.
+  * `room_snapshot.surface_bindings` maps manifest `surface_id` strings to broadcaster `user_id` strings.
+* `POST /api/v1/channels/{id}/leave` — Explicitly releases the caller's pending reservation, held seat, active stream, surface binding, and `toast_active` state and broadcasts resulting deltas.
+* `POST /api/v1/channels/{id}/streams/start` — Supported on `video` and `campfire` channels (`422` on `text`). Body `{ "stream_type": "screen" | "webcam", "preset": "720p30" | "1080p60", "has_audio": false, "surface_id": null }`. Response `{ "channel_id", "user_id", "stream_type", "preset", "effective_preset", "max_bitrate_kbps", "has_audio", "surface_id", "started_at" }`.
+  * Atomically requires caller to be joined or hold a live 30s reservation inside the channel lock (`403` otherwise) and prunes stale streams whose reservation expired. Rate-limited (`30/60s` per user).
+  * **Bitrate & Preset Policy:** Targets `2500 kbps` (`720p30`) or `6000 kbps` (`1080p60`). If `preset == "1080p60"` and `server_settings.max_stream_bitrate_kbps < 4000`, automatically clamps `effective_preset` to `"720p30"`. Caps `max_bitrate_kbps = min(target(effective_preset), server_settings.max_stream_bitrate_kbps)`.
+  * Idempotent if caller already has an active stream; returns `409 Conflict` if a new broadcaster would exceed `max_concurrent_streams`.
+  * Optional `surface_id` requires a `campfire` channel and manifest-allowlisted `screens` ID (`422` otherwise); conflicts return `409 Conflict` unless overridden by staff (`owner`/`admin`/`moderator`, respecting `require_mfa_for_staff` — `403 mfa_enrollment_required` if un-enrolled).
+  * Updates LiveKit Participant Attributes (`stream_active`, `stream_preset`, `stream_surface_id`) best-effort and emits `stream_started` (plus `stream_surface_unbound` / `stream_surface_bound` on surface changes).
+* `POST /api/v1/channels/{id}/streams/stop` — Supported on `video` and `campfire` channels (`422` on `text`). Rate-limited (`30/60s` per user). Response `{ "channel_id", "stopped", "released_surface_id" }`. Releases the caller's active stream and any surface binding, clears LiveKit attributes (`stream_active="false"`, `stream_surface_id=""`, `stream_preset=""`), and emits `stream_stopped` (plus `stream_surface_unbound` if released).
+* `PUT /api/v1/channels/{id}/surfaces/{surface_id}` — `campfire` channels only with manifest-allowlisted `surface_id` (`422` otherwise). Rate-limited (`30/60s` per user). Body `{ "broadcaster_user_id": "<optional UUID>" }` (defaults to caller). Response `{ "channel_id", "surface_id", "user_id", "previous_user_id", "previous_surface_id" }`. Requires active stream (`409` otherwise). Binding another user's stream or overriding an occupied surface requires staff (`owner`/`admin`/`moderator`, enforcing `require_mfa_for_staff`; `403` / `409`). Updates LiveKit attrs and emits `stream_surface_bound` (and `stream_surface_unbound` for any displaced surface/broadcaster).
+* `DELETE /api/v1/channels/{id}/surfaces/{surface_id}` — `campfire` channels only with manifest-allowlisted `surface_id` (`422` otherwise). Rate-limited (`30/60s` per user). Response `{ "channel_id", "surface_id", "unbound", "previous_user_id" }`. Holder or staff (`owner`/`admin`/`moderator`, enforcing `require_mfa_for_staff`; `403` otherwise). Returns `unbound: false` if already unbound. Clears LiveKit attr and emits `stream_surface_unbound`.
+* `POST /api/v1/channels/{id}/seats/claim` — Body `{ "seat_id": "<manifest seat id>" }`. Server atomically arbitrates against `<scene_id>.manifest.json` so two peers cannot double-claim a seat, updates LiveKit Participant Attributes, and broadcasts `seat_updated`.
+* `POST /api/v1/channels/{id}/seats/release` — Releases the caller's held seat (`seat_id` optional) and broadcasts `seat_updated`.
+* `POST /api/v1/channels/{id}/toast` *(Moderator/Owner/Admin)* — Body `{ "active": true, "duration_seconds": 30 }`. Sets/clears authoritative room-wide Toast/Announce override and broadcasts `toast_updated`.
+* `POST /api/v1/channels/{id}/moderation/kick` *(Moderator/Owner/Admin)* — Body `{ "target_user_id": "<UUID>", "ban": false, "reason_ciphertext": "<optional base64>" }`. Executes the 5-step revocation sequence: (1) LiveKit `RemoveParticipant`, (2) revoke `sessions` (and `user_identity_keys` + all `channel_members` on `ban=true`, or the private channel's `channel_members` row on kick), (3) emit `cek_rotation_required` for `epoch + 1` (all accessible channels on `ban=true`), (4) close App WS, (5) append to `moderation_logs`.
+* `POST /api/v1/channels/{id}/moderation/mute` *(Moderator/Owner/Admin)* — Body `{ "target_user_id": "<UUID>", "muted": true }`. Applies server-side LiveKit track mute and emits `member_muted`.
+
+---
+
+### 7.6 Avatar Presets, Invites & Internal Webhooks
+
+* `GET /api/v1/avatars/presets` — Returns the caller's saved avatar presets (`id`, `name`, `theme_tag`, `recipe_json`, `is_default`, `created_at`, `updated_at`).
+* `POST /api/v1/avatars/presets` — Creates an avatar preset (validates `recipe_json` schema/allowlist and strict `#RRGGBB` hex `tints`; updates `users.default_avatar_preset_id` when `is_default=true`).
+* `PUT /api/v1/avatars/presets/{preset_id}` — Creates or updates an owned avatar preset with the same strict `recipe_json` validation.
+* `POST /api/v1/invites` *(Owner/Admin)* — Creates a high-entropy invite (`grants_role`, `expires_in_hours`, `max_uses`). Only `owner` may grant `admin` or `owner`.
+* `GET /api/v1/invites` *(Owner/Admin)* — Lists invites (`id`, `code_prefix`, `grants_role`, `max_uses`, `use_count`, `expires_at`, `revoked`, `created_at` — never plaintext code or hash).
+* `DELETE /api/v1/invites/{invite_id}` *(Owner/Admin)* — Revokes an invite by UUID. Returns `204 No Content`.
+* `POST /api/v1/webhooks/livekit` *(Internal Docker Network Only)* — Signed with LiveKit API key/secret JWT (`Authorization` header, SHA-256 body hash verified). Caddy MUST return `403 Forbidden` to external requests matching `/api/v1/webhooks/*`. Processes `participant_joined`, `participant_left`, and `room_finished` to maintain occupancy truth and release abandoned seats/screens.
+
+---
+
+### 7.7 Phase 2 Rich Encrypted Messaging (Read States, Reactions, Polls, Attachments & Custom Emojis)
+
+All endpoints enforce channel membership, zero-plaintext schemas (`extra="forbid"`), and rate limits.
+
+* **Read States:**
+  * `GET /api/v1/read-states` — Returns the caller's per-channel read markers (`channel_id`, `last_read_message_id`, `unread_count`, `muted`, `updated_at`).
+  * `POST /api/v1/channels/{id}/read` — Body `{ "last_read_message_id": "<UUID>", "muted": <optional bool> }`. Resets/recomputes `unread_count` and broadcasts `read_state_updated` to the caller's devices.
+* **Reactions:**
+  * `POST /api/v1/channels/{id}/messages/{message_id}/reactions` — Body `{ "reaction_slot_id", "ciphertext_emoji", "nonce", "epoch" }`. Validates `epoch <= channel.current_key_epoch` and that `channel_key_epochs(channel_id, epoch)` exists, atomically upserts `(message_id, user_id, reaction_slot_id)`, returns aggregated `ReactionSummary` entries (including `sample_user_id` of the sample ciphertext row), and broadcasts `reaction_updated`.
+  * `DELETE /api/v1/channels/{id}/messages/{message_id}/reactions/{reaction_slot_id}` — Removes caller's reaction slot and broadcasts `reaction_updated` with the remaining sample row's `sample_user_id`, `epoch`, `nonce_b64`, and `ciphertext_emoji_b64` (or `null` when count reaches `0`). Returns `204 No Content`.
+* **Polls:**
+  * `POST /api/v1/channels/{id}/polls` — Creates a `message_type="poll"` message + `polls` row (`question_ciphertext`, `question_nonce`, `sender_device_id`, `sender_sig`, `allows_multi_select`, optional `closes_at`) + `poll_options` (`label_ciphertext`, `label_nonce`, `position`). Verifies canonical `build_poll_sig_payload` (binding `allows_multi_select`, canonical UTC `closes_at_iso`, lengths, and option positions). Broadcasts `message_created` and `poll_updated`.
+  * `POST /api/v1/polls/{poll_id}/vote` — Body `{ "option_id": "<UUID>" }`. Toggles/replaces vote (enforcing single-select replacement when `allows_multi_select=false` and atomic uniqueness on `(poll_id, option_id, user_id)`); broadcasts `poll_updated`.
+  * `POST /api/v1/polls/{poll_id}/close` *(Poll author or Moderator/Admin/Owner; enforces kick exclusion, role hierarchy, and staff MFA policy)* — Sets `closed_by` / `closed_at` and broadcasts `poll_updated`.
+* **Encrypted Attachments:**
+  * `POST /api/v1/channels/{id}/attachments` — Raw streaming encrypted body (`application/octet-stream`; optional `X-Attachment-Id` header or `?attachment_id=` query parameter) enforcing `max_upload_bytes` and `user_quota_bytes` early and mid-stream. Releases DB connection before streaming and stores `/data/uploads/<uuid>.enc` outside web roots (zero filename/MIME stored). Zero server-side URL unfurling.
+  * `POST /api/v1/attachments/{attachment_id}/preview` — Raw streaming encrypted thumbnail body (max 2 MiB; uploader only; rejected with `409 Conflict` once linked to a message). Stores `/data/uploads/<uuid>.preview.enc`.
+  * `GET /api/v1/attachments/{attachment_id}` *(Authenticated channel member)* — Streams ciphertext with `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'`, and `Cache-Control: private, no-store`.
+  * `GET /api/v1/attachments/{attachment_id}/preview` *(Authenticated channel member)* — Streams encrypted thumbnail with the same strict security headers.
+  * `DELETE /api/v1/attachments/{attachment_id}` *(Uploader or staff respecting hierarchy & MFA policy)* — Deletes DB row and securely unlinks `.enc` / `.preview.enc` blobs. Returns `204 No Content`.
+* **Encrypted Custom Emojis:**
+  * `GET /api/v1/emojis` — Lists encrypted custom emoji metadata (`id`, `shortcode`, `epoch`, `wrapped_fek_b64`, `nonce_b64`, `sender_device_id`, `sender_sig_b64`, `created_by`, `created_at`).
+  * `POST /api/v1/emojis` *(Moderator/Admin/Owner)* — Uploads opaque `.enc` blob with `shortcode` matching `^[a-z0-9_]{2,32}$` and verified `sender_sig_b64` bound to `SHA-384(blob)`. Broadcasts `custom_emoji_updated`.
+  * `GET /api/v1/emojis/{emoji_id}/blob` — Serves opaque ciphertext bytes with `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'`, and `Cache-Control: private, no-store`.
+  * `DELETE /api/v1/emojis/{emoji_id}` *(Moderator/Admin/Owner; enforces role hierarchy against creator)* — Removes emoji and blob; broadcasts `custom_emoji_updated`. Returns `204 No Content`.
+
+---
+
+### 7.8 Phase 2 RBAC, Admin/Moderation, Provisioning, TOTP MFA & SMTP Reset
+
+Role hierarchy: **`owner > admin > moderator > member`**. Moderators cannot act on admins/owners; admins cannot demote/ban owners or assign `owner`/`admin`; nobody may improperly demote/ban themselves or the last active `owner`.
+
+* **Admin & Moderation API (`/api/v1/admin/*`):**
+  * `GET /api/v1/admin/users?q=&role=&status=&limit=50&offset=0` *(Moderator/Admin/Owner)* — Paginated user directory search.
+  * `PATCH /api/v1/admin/users/{user_id}/role` *(Admin/Owner)* — Body `{ "role": "member|moderator|admin", "reason": "<optional>" }`. Admins may toggle `member <-> moderator`; owners may also assign `admin`. Writes AES-256-GCM encrypted `moderation_logs` note under `HKDF-SHA384(CAMPFIRE_SECRET_KEY, "campfire-server-secret-v1|mod_log")` and broadcasts `member_updated`.
+  * `GET /api/v1/admin/bans?limit=50&offset=0` *(Moderator/Admin/Owner)* — Lists banned accounts.
+  * `POST /api/v1/admin/users/{user_id}/ban` *(Moderator/Admin/Owner)* — Optional `{ "reason": "..." }`. Sets `is_banned=true`, `status='banned'`, revokes all sessions & device keys, removes memberships, attempts LiveKit kick, emits `cek_rotation_required` for all accessible channels, disconnects WS (`4403`), logs encrypted audit note, and broadcasts `member_updated`.
+  * `DELETE /api/v1/admin/users/{user_id}/ban?reason=` *(Moderator/Admin/Owner)* — Unbans user, restores `active` (or `pending_claim` if unset), logs encrypted audit note, and broadcasts `member_updated`.
+  * `GET /api/v1/admin/audit-logs?action=&target_user_id=&limit=50&offset=0` *(Moderator/Admin/Owner)* — Paginated moderation log with server-side decrypted `notes` (client-encrypted opaque blobs return `notes: null, notes_opaque: true`).
+  * `POST /api/v1/admin/users/provision` *(Admin/Owner)* — Creates a `pending_claim` account with random `auth_salt` and single-use SHA-384-hashed `account_claim_tokens` row (default 72h TTL). Returns one-time `claim_token` and `campfire://claim/<home_domain>/<claim_token>` URI.
+  * `POST /api/v1/admin/users/{user_id}/reset-mfa` *(Admin/Owner)* — Clears user MFA state; `revoke_sessions` defaults to `true`.
+  * `POST /api/v1/admin/users/{user_id}/reset-token` *(Admin/Owner)* — Issues a single-use `source='admin'` password reset token.
+  * `GET /api/v1/admin/settings` *(Admin/Owner)* — Returns `server_settings` plus non-secret SMTP summary (`smtp_configured`, `smtp_host`, `smtp_port`, `smtp_username`, `smtp_from_address`, `smtp_use_tls`, `smtp_starttls` — **never** SMTP password).
+  * `PATCH /api/v1/admin/settings` *(Admin/Owner)* — Acquires row lock (`FOR UPDATE`), rejects ASCII control characters in `community_name`/SMTP header fields, requires `use_tls=true` or `starttls=true` when `CAMPFIRE_DEV_MODE=false`, and encrypts optional write-only `smtp` config inside `server_settings.encrypted_server_secrets`.
+  * `GET /api/v1/admin/health` *(Admin/Owner; rate-limited `30/60s` per user)* — Returns zero-secret operational health diagnostics:
+    ```json
+    {
+      "status": "healthy",
+      "server_version": "0.1.0",
+      "pqc_suite_version": "mlkem768-mldsa65-aes256gcm-v1",
+      "uptime_seconds": 123,
+      "database": { "ok": true, "latency_ms": 1.2, "alembic_revision": "0010_user_deleted_status" },
+      "livekit": { "ok": true, "configured": true, "detail": "reachable" },
+      "realtime": { "active_ws_connections": 0, "active_rooms": 0, "active_occupants": 0, "active_streams": 0 },
+      "storage": { "uploads_bytes": 0, "uploads_file_count": 0, "disk_free_bytes": 0, "disk_total_bytes": 0 },
+      "counts": { "users_active": 1, "channels": 3, "active_devices": 1 }
+    }
+    ```
+    `status` is `"healthy"` or `"degraded"`. LiveKit probes use a tight timeout (`<= 1.5s`) and report only `"reachable"`, `"unreachable"`, or `"not_configured"` (never exposing internal URLs, API keys, secrets, or tracebacks). Storage stats are computed off the event loop and handle missing upload directories gracefully.
+* **Claim Tokens (Onboarding `pending_claim` Accounts):**
+  * `POST /api/v1/auth/claim-account` — Consumes a single-use `claim_token` (SHA-384 matched against `account_claim_tokens`), sets `auth_salt`, `password_hash`, `recovery_salt`, `recovery_auth_hash`, initial PQ device key, and key vault backup, transitions `status` from `pending_claim` to `active`, and returns a login session bundle.
+* **TOTP MFA (RFC 6238):**
+  * `POST /api/v1/auth/mfa/enroll` *(rate-limited `10/300s` per user)* — Generates a fresh TOTP secret encrypted at rest in `users.totp_secret_enc` (`AES-256-GCM` under `HKDF-SHA384(CAMPFIRE_SECRET_KEY, "campfire-server-secret-v1|totp")`) and returns the `otpauth://` provisioning URI.
+  * `POST /api/v1/auth/mfa/confirm` — Verifies a 6-digit TOTP code (updating `mfa_last_used_step` for replay protection), enables `mfa_enabled=true`, and returns one-time hashed backup codes (`user_mfa_backup_codes`).
+  * `POST /api/v1/auth/mfa/disable` — Requires valid `auth_secret_b64` + current TOTP/backup code (blocked if `server_settings.require_mfa_for_staff=true` for staff).
+  * `POST /api/v1/auth/mfa/backup-codes/regenerate` — Rotates all single-use backup codes after verifying current TOTP code.
+* **Recovery Email & Optional SMTP Password Reset:**
+  * Disabled by default (zero-SMTP Recovery Key remains the primary path).
+    * `PUT /api/v1/auth/email` — Requires `auth_secret_b64` + MFA code (when `mfa_enabled=true`). Returns generic `400 Bad Request` on collision (anti-enumeration).
+    * `DELETE /api/v1/auth/email` — Requires JSON body `{ "auth_secret_b64", "totp_code"?, "backup_code"? }` (MFA required when `mfa_enabled=true`). Clears encrypted email and blind index.
+    * `POST /api/v1/auth/smtp-reset/request` — Always returns `200 OK` `{ "status": "if_configured_email_sent" }` and dispatches SMTP delivery asynchronously via `BackgroundTasks` (timing-equalized anti-enumeration). Looks up user via blind index `users.email_lookup_hmac`, mints a single-use `password_reset_tokens` row (`source='smtp'`), and sends via strict TLS (`SMTP_SSL` or `STARTTLS`; cleartext refused when `CAMPFIRE_DEV_MODE=false`).
+    * `POST /api/v1/auth/token-reset/complete` — Consumes a single-use `source='admin'` or `source='smtp'` token using the same flow as `POST /api/v1/auth/admin-reset` (requiring a new PQ identity keypair if vault cannot be unlocked).
+
+### 7.9 Phase 5.1 User Avatars, Local Friends Graph & E2EE Direct Messages
+
+Canonical handles follow **`username@home_domain`** (lowercase). REST inputs accepting handles normalize bare `username` to `username@<server home_domain>`. Non-local domains are rejected cleanly until federation is enabled (`federated_friends_not_enabled` / `federated_dms_not_enabled`). `GET /api/v1/info` advertises `"user_avatars"`, `"friends_local"`, and `"dm_e2ee"` in `capabilities`.
+
+* **User Directory & Profile Avatars (`/api/v1/users/*`):**
+  * `GET /api/v1/users/me` — Returns caller profile (`id`, `username`, `home_domain`, `handle`, `display_name`, `role`, `is_bot`, `has_avatar`, `avatar_sha256`).
+  * `GET /api/v1/users` — Returns active, non-deleted, non-banned local users enriched with live `presence` (`online|idle|dnd|offline`).
+  * `PUT /api/v1/users/me/avatar` *(rate-limited `10/60s`)* — Body `{ "image_b64": "<base64 PNG/WebP>" }` (`extra="forbid"`, `16..256 px`, `<= 256 KiB`, magic-byte validated). Broadcasts `user_avatar_updated`.
+  * `DELETE /api/v1/users/me/avatar` — Clears caller avatar columns and broadcasts `user_avatar_updated` (`has_avatar: false`, `avatar_sha256: null`).
+  * `GET /api/v1/users/{user_id}/avatar` *(Authenticated)* — Queries metadata first (`404` if missing/deleted), returns `304 Not Modified` on matching `If-None-Match`, and serves bytes with `ETag: "<sha256>"`, `Cache-Control: private, max-age=300`, `X-Content-Type-Options: nosniff`, and `Content-Security-Policy: default-src 'none'`.
+  * `UserPublic` and `AdminUserPublic` include `handle`, `has_avatar`, `avatar_sha256`, and `is_bot`.
+* **Local Friends & Blocking (`/api/v1/friends/*`):**
+  * `GET /api/v1/friends` — Lists caller's `friendships` rows (`pending_in`, `pending_out`, `accepted`, `blocked`) enriched with peer metadata. **`blocked` rows never leak `presence` (`presence: null`).**
+  * `POST /api/v1/friends/request` — Body `{ "handle": "<username or username@domain>" }` (`extra="forbid"`). Rejects self (`400`), non-local domain (`400 federated_friends_not_enabled`), bot (`400`), missing/banned/deleted (`404`), or block in either direction (`403`, generic message). *Privacy tradeoff:* returning a symmetric `403` in either direction hides *who* initiated the block, though it still reveals that a block exists between the pair. Auto-accepts mutual `pending_in` requests; otherwise creates paired `pending_out` / `pending_in` rows and emits `friend_request_received` (target) and `friend_updated` (caller).
+  * `POST /api/v1/friends/{peer_user_id}/accept` — Requires caller `pending_in` row; upgrades both sides to `accepted` and emits `friend_updated` to both.
+  * `DELETE /api/v1/friends/{peer_user_id}` — Deletes caller and peer non-`blocked` rows (never deletes the peer's `blocked` row). Emits `friend_removed` to caller, and to peer only if peer held a non-`blocked` row. Returns `204 No Content`.
+  * `POST /api/v1/friends/{peer_user_id}/block` — Upserts caller's row to `blocked`, deletes target's non-`blocked` row, emits `friend_updated` to caller and `friend_removed` to target (never revealing block status).
+  * `DELETE /api/v1/friends/{peer_user_id}/block` — Removes caller's `blocked` row and emits `friend_removed` to caller's active devices. Returns `204 No Content`.
+* **E2EE Direct Messages (`/api/v1/dms/*`):**
+  * Backed by `channels` rows with `type='dm'`, `is_private=true`, `federation_access='local_only'`, `max_occupants=2`, plus `dm_threads` (unique order-independent `pair_key`) and `dm_participants`.
+  * **Strict Admin Isolation:** `GET /api/v1/channels` and `GET /api/v1/read-states` exclude `type='dm'`. All channel management routes (`PATCH/DELETE /api/v1/channels/{id}`, `GET/POST/DELETE /api/v1/channels/{id}/members*`) reject `type='dm'` with `404`. `ensure_channel_access()`, `GET /api/v1/channels/{id}/keys`, and `GET /api/v1/dms/{dm_id}/keys` strictly require membership with **no admin override**. LiveKit `/join` rejects `type='dm'` (`400`).
+  * `GET /api/v1/dms` — Lists caller's DM threads (`dm_id`, `channel_id`, `peer`, `current_key_epoch`, `unread_count`, `muted`, `last_message_at`). Hides `peer.presence` when blocked.
+  * `POST /api/v1/dms` — Body `{ "peer_user_id"?: "<UUID>", "peer_handle"?: "<str>" }` (`extra="forbid"`). Idempotently fetches or creates the pair thread (handling unique `pair_key` races cleanly). Rejects self (`400`), bots (`400`), non-local handles (`400 federated_dms_not_enabled`), and blocked pairs (`403`, symmetric generic message with the same existence-disclosure tradeoff as `/api/v1/friends/request`). Emits `dm_thread_created` to both participants when newly created.
+  * `GET /api/v1/dms/{dm_id}/keys` — Strictly returns active PQ device keys for both participants (`403` for non-participants including admins).
+  * Regular `'member'` participants may bootstrap/rotate epochs (`POST /api/v1/channels/{dm_id}/epochs`) and upload PQ-wrapped CEK envelopes (`POST /api/v1/channels/{dm_id}/envelopes`) when `type='dm'` and not blocked.
+  * Block checks (`403`) are enforced on DM epoch/envelope writes, message send/edit, reactions, polls, and attachment uploads. DM WS broadcasts always scope strictly to the 2 participant UUIDs.
+
+### 7.10 Phase 5.5 Scoped E2EE Bots, `/command` Manifests & Web Mount
+
+`GET /api/v1/info` advertises `"bots_e2ee"`, `"slash_commands"`, and `"web_lite"` in `capabilities`. Bots are first-class zero-plaintext E2EE participants (`users.is_bot=true`, `role='member'`, nullable password/recovery columns) authenticated via scoped `cfb_` bearer tokens rather than passwords/JWTs.
+
+* **Bot Token Authentication (`cfb_`):**
+  * Format: `cfb_<urlsafe_random_32b>`. The server persists only `token_prefix` (first 12 chars) and `token_hash` (SHA-384 hex digest) in `bot_tokens` — plaintext tokens are returned **once** at creation/minting time.
+  * Pre-key bootstrap: a freshly minted `cfb_` token may call **only** `POST /api/v1/keys/devices` (restricted to its assigned `device_id`) and `GET /api/v1/users/me` before its Hybrid PQ `UserIdentityKey` is registered. All other REST routes and `WSS /api/v1/ws` require an active (non-revoked) `UserIdentityKey` matching `bot_tokens.device_id`.
+* **Default-Deny Channel Isolation (`bot_channel_grants`):**
+  * Bots are denied access (`403`) to **all** channels by default — including public channels — unless `(bot_user_id, channel_id)` exists in `bot_channel_grants` and `channels.type != 'dm'`.
+  * Bots are rejected (`403`) on LiveKit `/join`, `/api/v1/friends/*`, `/api/v1/dms/*`, and `/api/v1/admin/*` endpoints. Bot role updates away from `'member'` are rejected (`400`).
+  * Real-time WebSocket fanout (`AppWsHub`) enforces the exact same `bot_channel_grants` allowlist so ungranted channel events never leak to bot sockets.
+  * Channel list/detail responses (`ChannelPublic`) expose `has_bots: bool`, `bot_count: int`, and `bot_names: list[str]` (active granted bots holding CEK access).
+* **Admin Bot Management (`/api/v1/admin/bots/*`, owner/admin + MFA policy):**
+  * `POST /api/v1/admin/bots` — `{ "username", "display_name", "token_label"?, "expires_in_days"? }` (`extra="forbid"`). Creates bot user (`role='member'`), allocates `device_id`, mints initial `cfb_` token (returned once), writes encrypted `moderation_logs`.
+  * `GET /api/v1/admin/bots` — Lists non-deleted bots with token metadata (never hashes), `granted_channel_ids`, `commands`, `device_id`, and active `fingerprint_sha384`.
+  * `POST /api/v1/admin/bots/{bot_id}/tokens` — `{ "label"?, "expires_in_days"? }` (`extra="forbid"`). Mints an additional `cfb_` token for the bot's device (returned once).
+  * `DELETE /api/v1/admin/bots/{bot_id}/tokens/{token_id}` — Revokes the token and immediately disconnects the bot's WebSocket sessions (`4401`).
+  * `POST /api/v1/admin/bots/{bot_id}/channels/{channel_id}` — Idempotently grants a non-DM channel (`404` for DMs) and broadcasts `channel_updated`.
+  * `DELETE /api/v1/admin/bots/{bot_id}/channels/{channel_id}` — Deletes grant and channel-scoped commands, sets `channels.cek_rotation_pending=true`, and emits `cek_rotation_required` (`reason: "bot_removed"`) + `channel_updated`.
+  * `DELETE /api/v1/admin/bots/{bot_id}` — Revokes all tokens and identity keys, clears all grants/commands, marks every affected channel `cek_rotation_pending=true`, scrubs avatar, marks `status='deleted'`, disconnects WS, and emits `cek_rotation_required` (`reason: "bot_removed"`) + `channel_updated`.
+* **Slash Command Manifests:**
+  * `PUT /api/v1/bots/me/commands` *(bot auth only, `403` for humans)* — `{ "channel_id"?: "<UUID>", "commands": [{ "name": "^[a-z0-9_-]{1,32}$", "description": "<=200 chars", "args_schema": { ... } }] }` (`extra="forbid"`, max 25 commands). Replaces the bot's manifest for that scope (`null` = global, or a specific granted channel) and emits `bot_commands_updated` to affected channel(s).
+  * `GET /api/v1/channels/{channel_id}/commands` *(channel members)* — Returns active granted bots and their merged command manifests (global + channel-specific; channel overrides global on matching `name`). Returns `{ "channel_id": ..., "bots": [] }` for `type='dm'`.
+* **Canonical E2EE Bot Message Payloads (client-encrypted inside `messages.ciphertext`):**
+  The server never parses, validates, or inspects these JSON objects — they are encrypted under the channel `CEK` (AES-256-GCM) and signed with `IK_sig` (`Ed25519 + ML-DSA-65`) identically to text messages:
+  * **Slash Command Invocation (`kind: "command"`):**
+    ```json
+    {
+      "v": 1,
+      "kind": "command",
+      "body": "/roll 2d6+3",
+      "command": "roll",
+      "args": "2d6+3"
+    }
+    ```
+  * **Rich Embed (`kind: "embed"`):** *(max 25 `fields`, max 5 `buttons`)*
+    ```json
+    {
+      "v": 1,
+      "kind": "embed",
+      "body": "fallback",
+      "embed": {
+        "title": "Status Report",
+        "description": "All checks passing",
+        "fields": [{ "name": "Latency", "value": "12 ms", "inline": true }],
+        "footer": "ops-bot"
+      },
+      "buttons": [
+        { "id": "approve_btn", "label": "Approve", "style": "accent|default|danger" }
+      ]
+    }
+    ```
+  * **Interactive Button Action (`kind: "interactive"`):**
+    ```json
+    {
+      "v": 1,
+      "kind": "interactive",
+      "body": "label",
+      "interaction": {
+        "action_id": "approve_btn",
+        "target_message_id": "<UUID>"
+      }
+    }
+    ```
+* **Static Web Lite Mount:** Caddy serves `/srv/web` (`${CAMPFIRE_WEB_DIR:-../campfire-web/dist}:/srv/web:ro`) with SPA fallback (`try_files {path} /index.html`) and strict CSP headers, preserving `@webhooks` (`403`), `@attachment_uploads` (`55MB`), `@api_paths` (`2MB`), and `/livekit/*` precedence.
+
+---
+
+## 8. Realtime App WebSocket (`WSS /api/v1/ws`)
+
+### 8.1 Authentication Handshake
+
+Clients MUST **never** pass JWT access tokens in query strings. Immediately after opening `WSS /api/v1/ws`, the client MUST send an auth frame within 5 seconds:
+
+```json
+{ "type": "auth", "token": "<access_token JWT>" }
+```
+
+Server responds with:
+```json
+{ "type": "auth_ok", "user_id": "<UUID>", "device_id": "<UUID>", "presence": "online" }
+```
+or closes the socket with code `4401` (`Unauthorized`).
+
+### 8.2 Server-to-Client Event Envelopes
+
+All events follow `{ "type": "<event>", "ts": "<ISO-8601 UTC>", "payload": { ... } }`:
+
+| Event `type` | `payload` Fields |
+| :--- | :--- |
+| `presence_update` | `{ user_id, status: "online" \| "idle" \| "dnd" \| "offline" }` |
+| `occupancy_update` | `{ channel_id, occupant_count, max_occupants }` |
+| `message_created` | `{ id, channel_id, author_id, sender_device_id, epoch, reply_to_id, message_type, nonce, ciphertext, sender_sig, created_at }` |
+| `message_updated` | `{ id, channel_id, author_id, sender_device_id, epoch, nonce, ciphertext, sender_sig, edited_at }` |
+| `message_deleted` | `{ id, channel_id, deleted_at }` |
+| `read_state_updated` | `{ channel_id, last_read_message_id \| null, unread_count, muted, updated_at }` *(sent to user's own devices)* |
+| `reaction_updated` | `{ channel_id, message_id, user_id, sample_user_id \| null, reaction_slot_id, action: "add" \| "remove", count, epoch \| null, nonce_b64 \| null, ciphertext_emoji_b64 \| null }` |
+| `poll_updated` | `{ channel_id, poll_id, message_id, action: "created" \| "voted" \| "unvoted" \| "closed", counts: { "<option_id>": int }, closed_at \| null }` |
+| `channel_created` | `{ channel: <ChannelPublic> }` |
+| `channel_updated` | `{ channel: <ChannelPublic> }` |
+| `channel_deleted` | `{ channel_id }` |
+| `member_updated` | `{ user_id, role, status, is_banned, channel_id \| null, action \| null }` |
+| `server_settings_updated` | `{ community_name, max_upload_bytes, max_stream_bitrate_kbps, max_concurrent_streams }` |
+| `custom_emoji_updated` | `{ action: "created" \| "deleted", emoji_id, shortcode \| null }` |
+| `seat_updated` | `{ channel_id, seat_id, user_id \| null }` |
+| `stream_started` | `{ channel_id, user_id, stream_type, preset, effective_preset, max_bitrate_kbps, has_audio, surface_id \| null, started_at }` |
+| `stream_stopped` | `{ channel_id, user_id, released_surface_id \| null }` |
+| `stream_surface_bound` | `{ channel_id, surface_id, user_id, previous_user_id \| null }` |
+| `stream_surface_unbound` | `{ channel_id, surface_id, user_id \| null }` |
+| `toast_updated` | `{ channel_id, active, actor_id, expires_at \| null }` |
+| `cek_rotation_required` | `{ channel_id, current_epoch, next_epoch, reason, excluded_user_id \| null, excluded_device_id \| null }` |
+| `member_kicked` | `{ channel_id, target_user_id, banned }` |
+| `member_muted` | `{ channel_id, target_user_id, muted }` |
+| `user_avatar_updated` | `{ user_id, username, has_avatar, avatar_sha256 \| null }` |
+| `friend_request_received` | `<FriendshipPublic>` *(sent to target user)* |
+| `friend_updated` | `<FriendshipPublic>` *(sent to affected user(s))* |
+| `friend_removed` | `{ peer_user_id }` *(sent to caller; sent to peer only if peer had non-blocked row)* |
+| `dm_thread_created` | `<DmThreadPublic>` *(sent individually to both DM participants)* |
+| `bot_commands_updated` | `{ channel_id, bot_user_id, scope: "global" \| "channel" }` |
+
+---
+
+## 9. Client Deep-Link URI Grammar (`campfire://join`)
+
+Clients and invite generators use the following canonical deep-link grammar to prefill server host and optional invite codes without transmitting secrets in HTTP logs:
+
+```text
+campfire-join-uri = "campfire://join/" host [ ":" port ] [ "/" invite-code ]
+host              = reg-name / IPv4address / "[" IPv6address "]"
+port              = 1*5DIGIT  ; range 1..65535
+invite-code       = 1*128( ALPHA / DIGIT / "-" / "_" )
+```
+
+* Examples:
+  * `campfire://join/chat.example.org`
+  * `campfire://join/chat.example.org:8443`
+  * `campfire://join/chat.example.org:8443/AB12-CD34-EF56`
+* Clients MUST strip query strings/fragments if absent from grammar, validate host/port strictly before dialing, and always negotiate TLS 1.3 (`X25519MLKEM768`) with TOFU pinning of `server_sig_fingerprint_sha384`.
+* Account claim and password reset links follow analogous formats: `campfire://claim/<home_domain>/<claim_token>` and `campfire://reset-password/<home_domain>/<reset_token>`.

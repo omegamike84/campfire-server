@@ -1,0 +1,31 @@
+# Campfire Production LiveKit SFU Configuration
+# Single-port UDP mux (7882/udp) + TCP fallback (7881/tcp) per BLUEPRINT.md.
+# LiveKit operates strictly as a zero-knowledge SFU forwarding SFrame E2EE media & data.
+#
+# Credentials are injected via LIVEKIT_KEYS env var in docker-compose.yml.
+# Update `webhook.api_key` to match your CAMPFIRE_LIVEKIT_API_KEY in .env.
+# For VPS public-IP deployments, set `rtc.use_external_ip: true`.
+# For Tailscale / LAN deployments, keep `rtc.use_external_ip: false`.
+
+port: 7880
+bind_addresses:
+  - "0.0.0.0"
+
+rtc:
+  udp_port: 7882
+  tcp_port: 7881
+  use_external_ip: true
+
+room:
+  # Hard V1 Campfire occupancy cap (2..16 occupants); per-room limits also enforced via API.
+  max_participants: 16
+  empty_timeout: 300
+
+webhook:
+  api_key: REPLACE_WITH_CAMPFIRE_LIVEKIT_API_KEY
+  urls:
+    - http://api:8000/api/v1/webhooks/livekit
+
+logging:
+  level: info
+  json: true
