@@ -334,6 +334,12 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    """Revert Phase 6 schema changes.
+
+    Fails closed if any Group DM rows exist (``is_group = true`` / ``pair_key IS NULL``
+    or ``dm_participants.peer_handle IS NULL``), since restoring the ``NOT NULL``
+    constraints cannot safely discard or fabricate 1:1 DM metadata.
+    """
     bind = op.get_bind()
     is_sqlite = bind.dialect.name == "sqlite"
 

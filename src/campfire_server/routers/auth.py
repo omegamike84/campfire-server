@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import re
@@ -32,6 +33,7 @@ from campfire_server.db.models import (
     Channel,
     ChannelMember,
     ChannelReadState,
+    CustomAvatarAsset,
     DmParticipant,
     DmThread,
     Friendship,
@@ -1398,6 +1400,21 @@ async def delete_me(
     await db.execute(delete(ChannelReadState).where(ChannelReadState.user_id == user_id))
     await db.execute(delete(UserCampfireAvatar).where(UserCampfireAvatar.user_id == user_id))
     await db.execute(delete(AvatarPreset).where(AvatarPreset.user_id == user_id))
+    avatar_asset_paths = [
+        p
+        for p in (
+            await db.execute(
+                select(CustomAvatarAsset.storage_uuid_path).where(
+                    CustomAvatarAsset.owner_id == user_id,
+                    CustomAvatarAsset.storage_uuid_path.is_not(None),
+                )
+            )
+        )
+        .scalars()
+        .all()
+        if p
+    ]
+    await db.execute(delete(CustomAvatarAsset).where(CustomAvatarAsset.owner_id == user_id))
     # Scrub caller's friendships and any peer non-blocked rows; anonymize retained blocks.
     await db.execute(
         delete(Friendship).where(
@@ -1433,6 +1450,7 @@ async def delete_me(
             )
             .values(peer_handle=anon_handle)
         )
+    surviving_group_dm_members: dict[UUID, list[UUID]] = {}
     if group_dm_rows:
         group_dm_ids = [dm_id for dm_id, _ in group_dm_rows]
         await db.execute(
@@ -1443,22 +1461,29 @@ async def delete_me(
         )
         await db.flush()
         for dm_id, owner_id in group_dm_rows:
-            next_owner_id = (
-                await db.execute(
-                    select(DmParticipant.user_id)
-                    .where(DmParticipant.dm_thread_id == dm_id)
-                    .order_by(DmParticipant.joined_at.asc(), DmParticipant.user_id.asc())
-                    .limit(1)
+            remaining_member_ids = list(
+                (
+                    await db.execute(
+                        select(DmParticipant.user_id)
+                        .where(DmParticipant.dm_thread_id == dm_id)
+                        .order_by(DmParticipant.joined_at.asc(), DmParticipant.user_id.asc())
+                    )
                 )
-            ).scalar_one_or_none()
-            if next_owner_id is None:
+                .scalars()
+                .all()
+            )
+            if not remaining_member_ids:
                 ch_row = await db.get(Channel, dm_id)
                 if ch_row is not None:
                     await db.delete(ch_row)
-            elif owner_id == user_id:
-                await db.execute(
-                    update(DmThread).where(DmThread.id == dm_id).values(owner_id=next_owner_id)
-                )
+            else:
+                if owner_id == user_id:
+                    await db.execute(
+                        update(DmThread)
+                        .where(DmThread.id == dm_id)
+                        .values(owner_id=remaining_member_ids[0])
+                    )
+                surviving_group_dm_members[dm_id] = remaining_member_ids
     await db.flush()
 
     private_ch_ids = [ch_id for ch_id, ch_priv, _, _ in affected_channels if ch_priv]
@@ -1506,11 +1531,29 @@ async def delete_me(
         )
     )
     await db.commit()
-    # Release DB connection before external LiveKit RPCs and WS fan-out.
+    ws_hub = getattr(request.app.state, "ws_hub", None)
+    group_dm_updated_events: list[tuple[UUID, dict[str, object]]] = []
+    if ws_hub is not None and surviving_group_dm_members:
+        from campfire_server.routers.dms import _load_dm_summary_for_user
+
+        for dm_id, remaining_member_ids in surviving_group_dm_members.items():
+            for member_id in remaining_member_ids:
+                summary = await _load_dm_summary_for_user(db, dm_id, member_id, ws_hub)
+                group_dm_updated_events.append((member_id, summary.model_dump(mode="json")))
+    # Release DB connection before disk cleanup, external LiveKit RPCs, and WS fan-out.
     await db.close()
 
+    if avatar_asset_paths:
+        from campfire_server.routers.attachments import safe_unlink_upload
+
+        for stored_path in avatar_asset_paths:
+            await asyncio.to_thread(safe_unlink_upload, settings.uploads_dir, stored_path)
+
     lk_service: LiveKitServiceProtocol | None = getattr(request.app.state, "livekit_service", None)
-    ws_hub = getattr(request.app.state, "ws_hub", None)
+
+    if ws_hub is not None and group_dm_updated_events:
+        for member_id, event_payload in group_dm_updated_events:
+            await ws_hub.send_to_user(member_id, "dm_members_updated", event_payload)
 
     cleanup_channel_ids = list(dict.fromkeys([*affected_channel_ids, *occupied_channel_uuids]))
     for ch_id in cleanup_channel_ids:

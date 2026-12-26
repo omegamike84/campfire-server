@@ -633,7 +633,9 @@ async def add_group_dm_member(
     """Add a member to an E2EE Group DM (owner only, max 16, triggers CEK rotation)."""
     ensure_not_bot(auth, "Bots cannot use direct message endpoints")
     channel = await db.get(Channel, dm_id)
-    dm_thread = await db.get(DmThread, dm_id)
+    dm_thread = (
+        await db.execute(select(DmThread).where(DmThread.id == dm_id).with_for_update())
+    ).scalar_one_or_none()
     if channel is None or channel.type != "dm" or dm_thread is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -683,12 +685,11 @@ async def add_group_dm_member(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Cannot add bot accounts to a group DM",
         )
-    for member_id in existing_ids:
-        if await is_pair_blocked(db, payload.user_id, member_id):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Unable to add user due to a block edge",
-            )
+    if await _load_blocked_peer_ids(db, payload.user_id, list(existing_ids)):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Unable to add user due to a block edge",
+        )
 
     db.add(ChannelMember(channel_id=dm_id, user_id=target.id))
     db.add(DmParticipant(dm_thread_id=dm_id, user_id=target.id, peer_handle=None))
@@ -742,7 +743,9 @@ async def remove_group_dm_member(
     """Leave a group DM (self) or kick a member (owner only); transfers ownership if needed."""
     ensure_not_bot(auth, "Bots cannot use direct message endpoints")
     channel = await db.get(Channel, dm_id)
-    dm_thread = await db.get(DmThread, dm_id)
+    dm_thread = (
+        await db.execute(select(DmThread).where(DmThread.id == dm_id).with_for_update())
+    ).scalar_one_or_none()
     if channel is None or channel.type != "dm" or dm_thread is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

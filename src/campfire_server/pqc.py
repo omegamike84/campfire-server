@@ -1142,14 +1142,29 @@ def _normalize_sha384_hex(digest: str | bytes, field_name: str) -> bytes:
     return raw
 
 
+def _sha384_hex_bytes(data: bytes) -> bytes:
+    """Return lowercase 96-byte ASCII hex SHA-384 digest of ``data``."""
+    return hashlib.sha384(data).hexdigest().encode("ascii")
+
+
 def build_room_pack_sig_payload(
     scene_id: str | bytes,
     source: str | bytes,
     renderer: str | bytes,
     scene_sha384: str | bytes,
     workshop_id: str | bytes | None = None,
+    *,
+    manifest: dict[str, object] | None = None,
+    wrapped_fek: bytes | None = None,
+    nonce: bytes | None = None,
 ) -> bytes:
-    """Build canonical payload signed under ``ROOM_PACK_SIG_DOMAIN``."""
+    """Build canonical payload signed under ``ROOM_PACK_SIG_DOMAIN``.
+
+    Format:
+    ``scene_id|source|renderer|scene_sha384|workshop_id|manifest_sha384|wrapped_fek_sha384|nonce_sha384``
+    where ``manifest_sha384`` hashes compact sorted JSON (``sort_keys=True, separators=(",", ":")``)
+    and optional ``workshop_id``, ``wrapped_fek``, and ``nonce`` encode as empty when omitted.
+    """
     sid = _to_utf8_no_pipe(scene_id, "scene_id")
     src = _to_utf8_no_pipe(source, "source")
     ren = _to_utf8_no_pipe(renderer, "renderer")
@@ -1157,7 +1172,31 @@ def build_room_pack_sig_payload(
         raise ValueError("scene_id, source, and renderer must be non-empty")
     digest = _normalize_sha384_hex(scene_sha384, "scene_sha384")
     wid = b"" if workshop_id is None else _to_utf8_no_pipe(workshop_id, "workshop_id")
-    return sid + b"|" + src + b"|" + ren + b"|" + digest + b"|" + wid
+    canonical_manifest = json.dumps(
+        manifest if manifest is not None else {},
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    manifest_digest = _sha384_hex_bytes(canonical_manifest)
+    fek_digest = _sha384_hex_bytes(wrapped_fek) if wrapped_fek is not None else b""
+    nonce_digest = _sha384_hex_bytes(nonce) if nonce is not None else b""
+    return (
+        sid
+        + b"|"
+        + src
+        + b"|"
+        + ren
+        + b"|"
+        + digest
+        + b"|"
+        + wid
+        + b"|"
+        + manifest_digest
+        + b"|"
+        + fek_digest
+        + b"|"
+        + nonce_digest
+    )
 
 
 def build_jukebox_sig_payload(
@@ -1166,8 +1205,17 @@ def build_jukebox_sig_payload(
     epoch: int,
     duration_ms: int,
     blob_sha384: str | bytes,
+    *,
+    title_ciphertext: bytes | None = None,
+    title_nonce: bytes | None = None,
+    wrapped_fek: bytes | None = None,
+    nonce: bytes | None = None,
 ) -> bytes:
-    """Build canonical payload signed under ``JUKEBOX_SIG_DOMAIN``."""
+    """Build canonical payload signed under ``JUKEBOX_SIG_DOMAIN``.
+
+    Format:
+    ``track_id|channel_id|epoch|duration_ms|blob_sha384|title_ct_sha384|title_nonce_sha384|wrapped_fek_sha384|nonce_sha384``
+    """
     if epoch < 1:
         raise ValueError(f"epoch must be >= 1, got {epoch}")
     if not (1000 <= duration_ms <= 1_800_000):
@@ -1177,6 +1225,10 @@ def build_jukebox_sig_payload(
         raise ValueError("track_id must be non-empty")
     cid = b"" if channel_id is None else _to_utf8_no_pipe(channel_id, "channel_id")
     digest = _normalize_sha384_hex(blob_sha384, "blob_sha384")
+    title_ct_digest = _sha384_hex_bytes(title_ciphertext) if title_ciphertext is not None else b""
+    title_nonce_digest = _sha384_hex_bytes(title_nonce) if title_nonce is not None else b""
+    fek_digest = _sha384_hex_bytes(wrapped_fek) if wrapped_fek is not None else b""
+    nonce_digest = _sha384_hex_bytes(nonce) if nonce is not None else b""
     return (
         tid
         + b"|"
@@ -1187,6 +1239,14 @@ def build_jukebox_sig_payload(
         + str(duration_ms).encode("ascii")
         + b"|"
         + digest
+        + b"|"
+        + title_ct_digest
+        + b"|"
+        + title_nonce_digest
+        + b"|"
+        + fek_digest
+        + b"|"
+        + nonce_digest
     )
 
 

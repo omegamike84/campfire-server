@@ -16,14 +16,14 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from campfire_server.config import Settings
-from campfire_server.db.models import Attachment, CustomAvatarAsset, ServerSettings
+from campfire_server.db.models import CustomAvatarAsset, User
 from campfire_server.pqc import (
     AVATAR_ASSET_SIG_DOMAIN,
     HYBRID_SIG_LEN,
     build_avatar_asset_sig_payload,
     sig_verify_async,
 )
-from campfire_server.routers.attachments import DEFAULT_USER_QUOTA_BYTES
+from campfire_server.routers.attachments import get_upload_limits, get_user_used_bytes
 from campfire_server.routers.channels import require_active_device
 from campfire_server.security.blobs import (
     build_download_headers,
@@ -106,26 +106,10 @@ async def _get_user_avatar_quota_remaining(
     *,
     exclude_asset_id: UUID,
 ) -> int:
-    server_cfg = await db.get(ServerSettings, 1)
-    user_quota_bytes = (
-        int(server_cfg.user_quota_bytes) if server_cfg is not None else DEFAULT_USER_QUOTA_BYTES
+    _, user_quota_bytes = await get_upload_limits(db)
+    used_total = await get_user_used_bytes(
+        db, user_id, exclude_avatar_asset_id=exclude_asset_id
     )
-    att_used = (
-        await db.execute(
-            select(func.coalesce(func.sum(Attachment.ciphertext_byte_size), 0)).where(
-                Attachment.uploader_id == user_id
-            )
-        )
-    ).scalar_one()
-    asset_used = (
-        await db.execute(
-            select(func.coalesce(func.sum(CustomAvatarAsset.ciphertext_byte_size), 0)).where(
-                CustomAvatarAsset.owner_id == user_id,
-                CustomAvatarAsset.id != exclude_asset_id,
-            )
-        )
-    ).scalar_one()
-    used_total = int(att_used or 0) + int(asset_used or 0)
     return max(0, user_quota_bytes - used_total)
 
 
@@ -135,6 +119,7 @@ async def list_avatar_assets(
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> list[AvatarAssetPublic]:
+    ensure_not_bot(auth, "Bots cannot list custom avatar assets")
     target_owner_id = owner_id if owner_id is not None else auth.user.id
     rows = (
         await db.execute(
@@ -205,6 +190,8 @@ async def create_avatar_asset(
             detail="Avatar asset ID already exists",
         )
 
+    # Serialize the per-user asset cap check against concurrent registrations.
+    await db.execute(select(User.id).where(User.id == auth.user.id).with_for_update())
     owned_count = (
         await db.execute(
             select(func.count(CustomAvatarAsset.id)).where(
@@ -270,8 +257,10 @@ async def upload_avatar_asset_blob(
             detail="Only the asset owner can upload this blob",
         )
 
+    owner_id = auth.user.id
+    _, user_quota_bytes = await get_upload_limits(db)
     quota_remaining = await _get_user_avatar_quota_remaining(
-        db, auth.user.id, exclude_asset_id=asset_id
+        db, owner_id, exclude_asset_id=asset_id
     )
     expected_sha384 = row.blob_sha384
     old_path = row.storage_uuid_path
@@ -293,12 +282,25 @@ async def upload_avatar_asset_blob(
 
     session_factory = request.app.state.db_session_factory
     async with session_factory() as update_db:
+        # Serialize unified quota checks per user inside the post-stream commit transaction.
+        await update_db.execute(select(User.id).where(User.id == owner_id).with_for_update())
         refreshed = await update_db.get(CustomAvatarAsset, asset_id)
         if refreshed is None:
+            await update_db.rollback()
             await asyncio.to_thread(safe_unlink_upload, cfg.uploads_dir, rel_path)
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="Custom avatar asset not found",
+            )
+        used_now = await get_user_used_bytes(
+            update_db, owner_id, exclude_avatar_asset_id=asset_id
+        )
+        if used_now + total_bytes > user_quota_bytes:
+            await update_db.rollback()
+            await asyncio.to_thread(safe_unlink_upload, cfg.uploads_dir, rel_path)
+            raise HTTPException(
+                status_code=status.HTTP_507_INSUFFICIENT_STORAGE,
+                detail="User storage quota exceeded",
             )
         refreshed.storage_uuid_path = rel_path
         refreshed.ciphertext_byte_size = total_bytes

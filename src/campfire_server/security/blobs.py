@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, Final
@@ -27,6 +28,7 @@ from campfire_server.routers.attachments import (
 
 DOWNLOAD_SECURITY_HEADERS: Final[dict[str, str]] = dict(_DOWNLOAD_SECURITY_HEADERS)
 HEX_SHA384_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-fA-F]{96}$")
+MIN_FREE_DISK_RESERVE_BYTES: Final[int] = 64 * 1024 * 1024  # 64 MiB safety margin
 
 
 def normalize_sha384_hex(value: str, field_name: str = "sha384") -> str:
@@ -94,6 +96,23 @@ def iter_file_chunks(path: Path) -> Iterator[bytes]:
             yield chunk
 
 
+def _ensure_free_disk_space(
+    uploads_dir: Path,
+    incoming_bytes: int = 0,
+    min_free_bytes: int = MIN_FREE_DISK_RESERVE_BYTES,
+) -> None:
+    """Verify ``uploads_dir`` filesystem retains ``min_free_bytes`` after ``incoming_bytes``."""
+    base_dir = uploads_dir.resolve()
+    base_dir.mkdir(parents=True, exist_ok=True)
+    usage = shutil.disk_usage(base_dir)
+    required = max(0, incoming_bytes) + min_free_bytes
+    if usage.free < required:
+        raise HTTPException(
+            status_code=status.HTTP_507_INSUFFICIENT_STORAGE,
+            detail="Insufficient server disk space to store upload",
+        )
+
+
 def _atomic_install(tmp_path: Path, target_path: Path) -> None:
     target_path.parent.mkdir(parents=True, exist_ok=True)
     os.replace(tmp_path, target_path)
@@ -143,6 +162,12 @@ async def stream_request_to_verified_blob(
             status_code=status.HTTP_507_INSUFFICIENT_STORAGE,
             detail=quota_detail,
         )
+
+    await asyncio.to_thread(
+        _ensure_free_disk_space,
+        uploads_dir,
+        content_length if content_length is not None else 0,
+    )
 
     tmp_path, handle = await asyncio.to_thread(_open_temp_upload_file, uploads_dir)
     total_bytes = 0
@@ -211,6 +236,7 @@ async def stream_request_to_verified_blob(
 __all__ = [
     "DOWNLOAD_SECURITY_HEADERS",
     "HEX_SHA384_RE",
+    "MIN_FREE_DISK_RESERVE_BYTES",
     "build_download_headers",
     "iter_file_chunks",
     "normalize_sha384_hex",

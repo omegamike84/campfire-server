@@ -272,6 +272,10 @@ async def create_jukebox_track(
         payload.epoch,
         payload.duration_ms,
         blob_sha384,
+        title_ciphertext=title_ct,
+        title_nonce=title_nonce,
+        wrapped_fek=wrapped_fek,
+        nonce=nonce,
     )
     if not await sig_verify_async(
         sender_key.ik_sig_pub,

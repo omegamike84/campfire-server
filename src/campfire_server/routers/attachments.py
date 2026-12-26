@@ -27,7 +27,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from campfire_server.config import Settings
-from campfire_server.db.models import Attachment, ServerSettings, User
+from campfire_server.db.models import Attachment, CustomAvatarAsset, ServerSettings, User
 from campfire_server.routers.channels import ensure_channel_access
 from campfire_server.routers.friends import ensure_dm_not_blocked
 from campfire_server.routers.schemas import AttachmentSummary
@@ -190,22 +190,43 @@ def _parse_requested_attachment_id(
     return parsed_header or parsed_query  # type: ignore[return-value]
 
 
-async def _get_limits(db: AsyncSession) -> tuple[int, int]:
+async def get_upload_limits(db: AsyncSession) -> tuple[int, int]:
+    """Return ``(max_upload_bytes, user_quota_bytes)`` from server settings or defaults."""
     server_cfg = await db.get(ServerSettings, 1)
     if server_cfg is None:
         return DEFAULT_MAX_UPLOAD_BYTES, DEFAULT_USER_QUOTA_BYTES
     return int(server_cfg.max_upload_bytes), int(server_cfg.user_quota_bytes)
 
 
-async def _get_user_used_bytes(db: AsyncSession, user_id: UUID) -> int:
-    total = (
+async def _get_limits(db: AsyncSession) -> tuple[int, int]:
+    return await get_upload_limits(db)
+
+
+async def get_user_used_bytes(
+    db: AsyncSession,
+    user_id: UUID,
+    *,
+    exclude_avatar_asset_id: UUID | None = None,
+) -> int:
+    """Return total stored ciphertext bytes across both attachments and custom avatar assets."""
+    att_total = (
         await db.execute(
             select(func.coalesce(func.sum(Attachment.ciphertext_byte_size), 0)).where(
                 Attachment.uploader_id == user_id
             )
         )
     ).scalar_one()
-    return int(total or 0)
+    asset_stmt = select(func.coalesce(func.sum(CustomAvatarAsset.ciphertext_byte_size), 0)).where(
+        CustomAvatarAsset.owner_id == user_id
+    )
+    if exclude_avatar_asset_id is not None:
+        asset_stmt = asset_stmt.where(CustomAvatarAsset.id != exclude_avatar_asset_id)
+    asset_total = (await db.execute(asset_stmt)).scalar_one()
+    return int(att_total or 0) + int(asset_total or 0)
+
+
+async def _get_user_used_bytes(db: AsyncSession, user_id: UUID) -> int:
+    return await get_user_used_bytes(db, user_id)
 
 
 def _open_temp_upload_file(uploads_dir: Path) -> tuple[Path, BinaryIO]:

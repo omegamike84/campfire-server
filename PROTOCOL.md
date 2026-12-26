@@ -926,9 +926,11 @@ All Phase 6 additions preserve the zero-plaintext server invariant and advertise
 
 #### Hybrid PQ Signature Domains
 * **Custom Room Pack:** `ROOM_PACK_SIG_DOMAIN = b"campfire-room-pack-sig-v1|"`
-  * Payload: `scene_id || "|" || source || "|" || renderer || "|" || scene_sha384_hex_lower || "|" || workshop_id_or_empty`
+  * Payload: `scene_id || "|" || source || "|" || renderer || "|" || scene_sha384_hex_lower || "|" || workshop_id_or_empty || "|" || manifest_sha384_hex_lower || "|" || wrapped_fek_sha384_or_empty || "|" || nonce_sha384_or_empty`
+  * `manifest_sha384_hex_lower` is the lowercase SHA-384 hex digest of compact sorted JSON (`sort_keys=True, separators=(",", ":")`) over the submitted `manifest` object; `wrapped_fek_sha384_or_empty` and `nonce_sha384_or_empty` are lowercase SHA-384 hex digests of the decoded bytes (empty string for `workshop` rooms when omitted).
 * **Jukebox Track:** `JUKEBOX_SIG_DOMAIN = b"campfire-jukebox-sig-v1|"`
-  * Payload: `track_id || "|" || channel_id_or_empty || "|" || epoch || "|" || duration_ms || "|" || blob_sha384_hex_lower`
+  * Payload: `track_id || "|" || channel_id_or_empty || "|" || epoch || "|" || duration_ms || "|" || blob_sha384_hex_lower || "|" || title_ct_sha384_or_empty || "|" || title_nonce_sha384_or_empty || "|" || wrapped_fek_sha384_or_empty || "|" || nonce_sha384_or_empty`
+  * `title_ct_sha384`, `title_nonce_sha384`, `wrapped_fek_sha384`, and `nonce_sha384` are lowercase SHA-384 hex digests of the decoded `title_ciphertext`, `title_nonce`, `wrapped_fek`, and `nonce` byte arrays.
 * **Custom Avatar Asset:** `AVATAR_ASSET_SIG_DOMAIN = b"campfire-avatar-asset-sig-v1|"`
   * Payload: `asset_id || "|" || owner_id || "|" || asset_kind || "|" || blob_sha384_hex_lower`
 
@@ -960,22 +962,44 @@ All Phase 6 additions preserve the zero-plaintext server invariant and advertise
   * Block checks in `ensure_dm_not_blocked()` apply strictly to 1:1 DMs (`is_group = false`).
 
 #### Canonical `toy_event` Plaintext Payloads (Encrypted inside `message_type: "default"`)
-Interactive room toys are transported strictly as end-to-end encrypted message ciphertexts (`message_type: "default"`) sent by either human users or channel-granted bots. The server never sees or parses the JSON below:
-* **Dice Tray (`"toy": "dice_tray"`):**
+Interactive room toys are transported strictly as end-to-end encrypted message ciphertexts (`message_type: "default"`) sent by either human users or channel-granted bots. The server never sees or parses the JSON below. All toy events use the single unified canonical nested envelope:
+
+```json
+{
+  "v": 1,
+  "kind": "toy_event",
+  "body": "<summary <= 512 chars>",
+  "toy": {
+    "toy_id": "dice_tray | turn_tracker | whiteboard | timer",
+    "action": "...",
+    "data": { ... }
+  }
+}
+```
+
+* **Dice Tray (`"toy_id": "dice_tray"`):**
+  * `action`: `"roll" | "clear"`
+  * Bounds: `1..100` dice, `2..1000` sides, `modifier` in `-999..999`, `total == sum(results) + modifier`, history cap `50`.
   ```json
-  { "v": 1, "kind": "toy_event", "toy": "dice_tray", "roll_id": "<UUID>", "notation": "2d6+3", "results": [4, 6], "modifier": 3, "total": 13 }
+  { "v": 1, "kind": "toy_event", "body": "Rolled 2d6+3 = 13", "toy": { "toy_id": "dice_tray", "action": "roll", "data": { "roll_id": "<UUID>", "count": 2, "sides": 6, "modifier": 3, "results": [4, 6], "total": 13 } } }
   ```
-* **Turn Tracker (`"toy": "turn_tracker"`):**
+* **Turn Tracker (`"toy_id": "turn_tracker"`):**
+  * `action`: `"add" | "remove" | "sort_desc" | "next" | "set" | "start" | "advance" | "reset" | "clear"`
+  * Entries: `{ "id": "<id>", "label": "Alice", "score": 14 }` with `score` in `-99..999`, max `32` entries.
   ```json
-  { "v": 1, "kind": "toy_event", "toy": "turn_tracker", "tracker_id": "<UUID>", "action": "start|advance|set|reset", "order": [{ "id": "<id>", "label": "Alice", "score": 14 }], "active_index": 0, "round": 1 }
+  { "v": 1, "kind": "toy_event", "body": "Turn tracker updated", "toy": { "toy_id": "turn_tracker", "action": "advance", "data": { "tracker_id": "<UUID>", "entries": [{ "id": "<id>", "label": "Alice", "score": 14 }], "active_index": 0, "round": 1 } } }
   ```
-* **Whiteboard (`"toy": "whiteboard"`):**
+* **Whiteboard (`"toy_id": "whiteboard"`):**
+  * `action`: `"stroke" | "undo" | "clear"`
+  * Bounds: `points` as `[[x, y]]` finite floats in `[0..1]`, max `128` points per stroke × `200` strokes, `width` in `1..10`, `color_slot` in `{"accent", "text_primary", "success", "warning", "danger"}`.
   ```json
-  { "v": 1, "kind": "toy_event", "toy": "whiteboard", "board_id": "<UUID>", "action": "stroke|erase|clear", "stroke_id": "<UUID>", "color": "#ff9e3d", "width": 3, "points": [[0.1, 0.2], [0.3, 0.4]] }
+  { "v": 1, "kind": "toy_event", "body": "Whiteboard stroke", "toy": { "toy_id": "whiteboard", "action": "stroke", "data": { "board_id": "<UUID>", "stroke_id": "<UUID>", "color_slot": "accent", "width": 3, "points": [[0.1, 0.2], [0.3, 0.4]] } } }
   ```
-* **Timer (`"toy": "timer"`):**
+* **Timer (`"toy_id": "timer"`):**
+  * `action`: `"start" | "pause" | "reset"`
+  * Bounds: duration `10_000..10_800_000` ms (`10s..180m`), `ends_at_ms` as UTC epoch milliseconds (or `null` when paused/reset).
   ```json
-  { "v": 1, "kind": "toy_event", "toy": "timer", "timer_id": "<UUID>", "action": "start|pause|resume|reset", "duration_ms": 300000, "remaining_ms": 240000, "ends_at": "<ISO-8601 UTC|null>" }
+  { "v": 1, "kind": "toy_event", "body": "Started 5m timer", "toy": { "toy_id": "timer", "action": "start", "data": { "timer_id": "<UUID>", "duration_ms": 300000, "remaining_ms": 300000, "ends_at_ms": 1766776800000 } } }
   ```
 
 ---

@@ -300,6 +300,9 @@ async def create_custom_room(
         payload.renderer,
         scene_sha384,
         workshop_id,
+        manifest=payload.manifest,
+        wrapped_fek=wrapped_fek,
+        nonce=nonce,
     )
     if not await sig_verify_async(
         sender_key.ik_sig_pub,
@@ -500,7 +503,9 @@ async def delete_custom_room(
             detail="Built-in rooms cannot be deleted",
         )
     row = (
-        await db.execute(select(CustomRoom).where(CustomRoom.scene_id == scene_id))
+        await db.execute(
+            select(CustomRoom).where(CustomRoom.scene_id == scene_id).with_for_update()
+        )
     ).scalar_one_or_none()
     if row is None:
         raise HTTPException(

@@ -23,6 +23,8 @@ from sqlalchemy import create_engine, inspect, select, text
 from campfire_server.config import Settings
 from campfire_server.db import (
     Channel,
+    CustomAvatarAsset,
+    CustomJukeboxTrack,
     CustomRoom,
     DmParticipant,
     DmThread,
@@ -406,10 +408,20 @@ def test_custom_rooms_e2ee_and_workshop_flow(env: dict[str, Any]) -> None:
     blob = os.urandom(2048)
     blob_sha = _sha384_hex(blob)
     wrapped_fek_b64, nonce_b64 = _make_encrypted_fek()
+    wrapped_fek_bytes = base64.b64decode(wrapped_fek_b64)
+    nonce_bytes = base64.b64decode(nonce_b64)
+    collision_manifest = {"seats": [{"id": "log_1"}]}
     collision_sig = sig_sign(
         owner["ik"].private_key,
         build_room_pack_sig_payload(
-            "retro_forest_camp_2d_v1", "server_e2ee", "2d", blob_sha, None
+            "retro_forest_camp_2d_v1",
+            "server_e2ee",
+            "2d",
+            blob_sha,
+            None,
+            manifest=collision_manifest,
+            wrapped_fek=wrapped_fek_bytes,
+            nonce=nonce_bytes,
         ),
         domain_prefix=ROOM_PACK_SIG_DOMAIN,
     )
@@ -423,7 +435,7 @@ def test_custom_rooms_e2ee_and_workshop_flow(env: dict[str, Any]) -> None:
             "display_name": "Collision",
             "theme_tag": "forest",
             "max_occupants": 8,
-            "manifest": {"seats": [{"id": "log_1"}]},
+            "manifest": collision_manifest,
             "scene_sha384": blob_sha,
             "wrapped_fek_b64": wrapped_fek_b64,
             "nonce_b64": nonce_b64,
@@ -435,9 +447,24 @@ def test_custom_rooms_e2ee_and_workshop_flow(env: dict[str, Any]) -> None:
 
     # Register server_e2ee custom room
     scene_id = "mystic_cabin_2d_v1"
+    room_manifest = {
+        "spawns": [{"id": "spawn_door"}],
+        "seats": [{"id": "armchair_1"}, {"id": "sofa_2"}],
+        "screens": [{"id": "wall_tv"}],
+        "audio_zones": [{"id": "hearth"}],
+    }
     sig = sig_sign(
         owner["ik"].private_key,
-        build_room_pack_sig_payload(scene_id, "server_e2ee", "2d", blob_sha, None),
+        build_room_pack_sig_payload(
+            scene_id,
+            "server_e2ee",
+            "2d",
+            blob_sha,
+            None,
+            manifest=room_manifest,
+            wrapped_fek=wrapped_fek_bytes,
+            nonce=nonce_bytes,
+        ),
         domain_prefix=ROOM_PACK_SIG_DOMAIN,
     )
     r_create = client.post(
@@ -452,12 +479,7 @@ def test_custom_rooms_e2ee_and_workshop_flow(env: dict[str, Any]) -> None:
             "tile_size": 32,
             "mood_preset": "warm_dusk",
             "max_occupants": 12,
-            "manifest": {
-                "spawns": [{"id": "spawn_door"}],
-                "seats": [{"id": "armchair_1"}, {"id": "sofa_2"}],
-                "screens": [{"id": "wall_tv"}],
-                "audio_zones": [{"id": "hearth"}],
-            },
+            "manifest": room_manifest,
             "scene_sha384": blob_sha,
             "wrapped_fek_b64": wrapped_fek_b64,
             "nonce_b64": nonce_b64,
@@ -583,9 +605,12 @@ def test_custom_rooms_e2ee_and_workshop_flow(env: dict[str, Any]) -> None:
     ws_id = "steam_workshop.item-42"
     ws_sha = _sha384_hex(b"workshop-pack-digest")
     ws_scene_id = "ws_tavern_3d_v1"
+    ws_manifest = {"seats": [{"id": "barstool_1"}]}
     ws_sig = sig_sign(
         owner["ik"].private_key,
-        build_room_pack_sig_payload(ws_scene_id, "workshop", "3d", ws_sha, ws_id),
+        build_room_pack_sig_payload(
+            ws_scene_id, "workshop", "3d", ws_sha, ws_id, manifest=ws_manifest
+        ),
         domain_prefix=ROOM_PACK_SIG_DOMAIN,
     )
     r_ws = client.post(
@@ -598,7 +623,7 @@ def test_custom_rooms_e2ee_and_workshop_flow(env: dict[str, Any]) -> None:
             "display_name": "Workshop Tavern",
             "theme_tag": "tavern",
             "max_occupants": 16,
-            "manifest": {"seats": [{"id": "barstool_1"}]},
+            "manifest": ws_manifest,
             "workshop_id": ws_id,
             "scene_sha384": ws_sha,
             "sender_device_id": str(owner["device_id"]),
@@ -627,9 +652,12 @@ def test_custom_room_loaded_on_restart(env: dict[str, Any]) -> None:
     client: TestClient = env["client"]
     owner = env["owner"]
     sha = _sha384_hex(b"persisted-room")
+    restarted_manifest = {"seats": [{"id": "bench_a"}]}
     sig = sig_sign(
         owner["ik"].private_key,
-        build_room_pack_sig_payload("restarted_room_2d", "workshop", "2d", sha, "ws_99"),
+        build_room_pack_sig_payload(
+            "restarted_room_2d", "workshop", "2d", sha, "ws_99", manifest=restarted_manifest
+        ),
         domain_prefix=ROOM_PACK_SIG_DOMAIN,
     )
     r = client.post(
@@ -642,7 +670,7 @@ def test_custom_room_loaded_on_restart(env: dict[str, Any]) -> None:
             "display_name": "Restarted Room",
             "theme_tag": "retro",
             "max_occupants": 6,
-            "manifest": {"seats": [{"id": "bench_a"}]},
+            "manifest": restarted_manifest,
             "workshop_id": "ws_99",
             "scene_sha384": sha,
             "sender_device_id": str(owner["device_id"]),
@@ -711,7 +739,17 @@ def test_jukebox_tracks_upload_scoping_and_delete(env: dict[str, Any]) -> None:
     wrapped_fek_b64, nonce_b64 = _make_encrypted_fek()
     sig = sig_sign(
         owner["ik"].private_key,
-        build_jukebox_sig_payload(str(track_id), str(priv_ch_id), 1, 185_000, audio_sha),
+        build_jukebox_sig_payload(
+            str(track_id),
+            str(priv_ch_id),
+            1,
+            185_000,
+            audio_sha,
+            title_ciphertext=title_ct,
+            title_nonce=title_nonce,
+            wrapped_fek=base64.b64decode(wrapped_fek_b64),
+            nonce=base64.b64decode(nonce_b64),
+        ),
         domain_prefix=JUKEBOX_SIG_DOMAIN,
     )
 
@@ -957,6 +995,8 @@ def test_custom_avatar_assets_cap_ownership_and_bot_rejection(env: dict[str, Any
         },
     )
     assert r_bot_av.status_code == 403
+    r_bot_list = client.get("/api/v1/avatars/assets", headers=bot_headers)
+    assert r_bot_list.status_code == 403
 
 
 # ---------------------------------------------------------------------------
@@ -1222,22 +1262,34 @@ def test_toy_event_roundtrip_human_and_bot(env: dict[str, Any]) -> None:
     human_toy = {
         "v": 1,
         "kind": "toy_event",
-        "toy": "dice_tray",
-        "roll_id": str(uuid4()),
-        "notation": "2d6+3",
-        "results": [4, 6],
-        "modifier": 3,
-        "total": 13,
+        "body": "Rolled 2d6+3 = 13",
+        "toy": {
+            "toy_id": "dice_tray",
+            "action": "roll",
+            "data": {
+                "roll_id": str(uuid4()),
+                "count": 2,
+                "sides": 6,
+                "modifier": 3,
+                "results": [4, 6],
+                "total": 13,
+            },
+        },
     }
     bot_toy = {
         "v": 1,
         "kind": "toy_event",
-        "toy": "timer",
-        "timer_id": str(uuid4()),
-        "action": "start",
-        "duration_ms": 300000,
-        "remaining_ms": 300000,
-        "ends_at": None,
+        "body": "Started 5m timer",
+        "toy": {
+            "toy_id": "timer",
+            "action": "start",
+            "data": {
+                "timer_id": str(uuid4()),
+                "duration_ms": 300000,
+                "remaining_ms": 300000,
+                "ends_at_ms": None,
+            },
+        },
     }
 
     r1 = client.post(
@@ -1313,3 +1365,414 @@ def test_caddyfile_blob_upload_matchers(filename: str) -> None:
     ):
         assert path in content, f"{filename} missing {path}"
     assert "55MB" in content
+
+
+# ---------------------------------------------------------------------------
+# 8. Phase 6 Security & QA Audit Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_audit_delete_me_cleans_avatar_assets_and_notifies_group_dm(env: dict[str, Any]) -> None:
+    client: TestClient = env["client"]
+    sqlite_db: _SqliteTestDb = env["db"]
+    uploads_dir: Path = env["uploads_dir"]
+    ws_hub: _RecordingWsHub = env["ws_hub"]
+    alice = env["alice"]
+    bob = env["bob"]
+    carol = env["carol"]
+
+    # Alice creates & uploads a custom avatar asset
+    blob = os.urandom(512)
+    blob_sha = _sha384_hex(blob)
+    asset_id = uuid4()
+    sig = sig_sign(
+        alice["ik"].private_key,
+        build_avatar_asset_sig_payload(str(asset_id), str(alice["user_id"]), "glb_3d", blob_sha),
+        domain_prefix=AVATAR_ASSET_SIG_DOMAIN,
+    )
+    assert (
+        client.post(
+            "/api/v1/avatars/assets",
+            headers=alice["headers"],
+            json={
+                "id": str(asset_id),
+                "asset_kind": "glb_3d",
+                "blob_sha384": blob_sha,
+                "wrapped_key_meta": {"v": 1},
+                "sender_device_id": str(alice["device_id"]),
+                "sender_sig_b64": _b64(sig),
+            },
+        ).status_code
+        == 201
+    )
+    assert (
+        client.post(
+            f"/api/v1/avatars/assets/{asset_id}/blob",
+            headers={**alice["headers"], "Content-Type": "application/octet-stream"},
+            content=blob,
+        ).status_code
+        == 200
+    )
+    avatar_blob_path = uploads_dir / "avatars" / f"{asset_id}.enc"
+    assert avatar_blob_path.is_file()
+
+    # Alice creates a group DM with bob & carol
+    r_grp = client.post(
+        "/api/v1/dms/group",
+        headers=alice["headers"],
+        json={"member_user_ids": [str(bob["user_id"]), str(carol["user_id"])]},
+    )
+    assert r_grp.status_code == 201, r_grp.text
+    dm_id = UUID(r_grp.json()["dm_id"])
+    ws_hub.user_events.clear()
+
+    # Alice deletes her account
+    r_del = client.request(
+        "DELETE",
+        "/api/v1/auth/me",
+        headers=alice["headers"],
+        json={
+            "auth_secret_b64": alice["password_auth_secret_b64"],
+            "confirm_username": alice["username"],
+        },
+    )
+    assert r_del.status_code == 200, r_del.text
+
+    # CustomAvatarAsset row & disk .enc blob are removed
+    assert not avatar_blob_path.exists()
+    with sqlite_db.sync_session() as db:
+        assert db.get(CustomAvatarAsset, asset_id) is None
+        dm_row = db.get(DmThread, dm_id)
+        assert dm_row is not None and dm_row.owner_id in (bob["user_id"], carol["user_id"])
+        expected_owner = str(dm_row.owner_id)
+
+    # Surviving group DM participants received dm_members_updated with transferred owner_id
+    for survivor in (bob, carol):
+        ev = [
+            payload
+            for uid, ev_type, payload in ws_hub.user_events
+            if uid == str(survivor["user_id"]).lower() and ev_type == "dm_members_updated"
+        ]
+        assert ev, f"missing dm_members_updated for {survivor['username']}"
+        latest = ev[-1]
+        assert latest["dm_id"] == str(dm_id)
+        assert latest["owner_id"] == expected_owner
+        assert {p["id"] for p in latest["participants"]} == {
+            str(bob["user_id"]),
+            str(carol["user_id"]),
+        }
+
+
+def test_audit_delete_channel_unlinks_jukebox_blobs(env: dict[str, Any]) -> None:
+    client: TestClient = env["client"]
+    sqlite_db: _SqliteTestDb = env["db"]
+    uploads_dir: Path = env["uploads_dir"]
+    owner = env["owner"]
+
+    ch = client.post(
+        "/api/v1/channels",
+        headers=owner["headers"],
+        json={"name": "jb-cleanup", "type": "text"},
+    ).json()
+    ch_id = UUID(ch["id"])
+
+    track_id = uuid4()
+    audio_blob = os.urandom(1024)
+    audio_sha = _sha384_hex(audio_blob)
+    title_nonce = os.urandom(12)
+    title_ct = aead_encrypt(os.urandom(32), title_nonce, b"EPHEMERAL_TRACK")
+    wrapped_fek_b64, nonce_b64 = _make_encrypted_fek()
+    sig = sig_sign(
+        owner["ik"].private_key,
+        build_jukebox_sig_payload(
+            str(track_id),
+            str(ch_id),
+            1,
+            30_000,
+            audio_sha,
+            title_ciphertext=title_ct,
+            title_nonce=title_nonce,
+            wrapped_fek=base64.b64decode(wrapped_fek_b64),
+            nonce=base64.b64decode(nonce_b64),
+        ),
+        domain_prefix=JUKEBOX_SIG_DOMAIN,
+    )
+    assert (
+        client.post(
+            "/api/v1/admin/jukebox/tracks",
+            headers=owner["headers"],
+            json={
+                "id": str(track_id),
+                "channel_id": str(ch_id),
+                "title_ciphertext_b64": _b64(title_ct),
+                "title_nonce_b64": _b64(title_nonce),
+                "duration_ms": 30_000,
+                "epoch": 1,
+                "wrapped_fek_b64": wrapped_fek_b64,
+                "nonce_b64": nonce_b64,
+                "blob_sha384": audio_sha,
+                "sender_device_id": str(owner["device_id"]),
+                "sender_sig_b64": _b64(sig),
+            },
+        ).status_code
+        == 201
+    )
+    assert (
+        client.post(
+            f"/api/v1/admin/jukebox/tracks/{track_id}/blob",
+            headers={**owner["headers"], "Content-Type": "application/octet-stream"},
+            content=audio_blob,
+        ).status_code
+        == 200
+    )
+    jb_path = uploads_dir / "jukebox" / f"{track_id}.ogg.enc"
+    assert jb_path.is_file()
+
+    assert client.delete(f"/api/v1/channels/{ch_id}", headers=owner["headers"]).status_code == 204
+    assert not jb_path.exists()
+    with sqlite_db.sync_session() as db:
+        assert db.get(CustomJukeboxTrack, track_id) is None
+
+
+def test_audit_unified_quota_counts_avatar_and_attachments(env: dict[str, Any]) -> None:
+    client: TestClient = env["client"]
+    sqlite_db: _SqliteTestDb = env["db"]
+    owner = env["owner"]
+    alice = env["alice"]
+
+    ch = client.post(
+        "/api/v1/channels",
+        headers=owner["headers"],
+        json={"name": "quota-ch", "type": "text"},
+    ).json()
+    ch_id = ch["id"]
+
+    # Set a tight 1000-byte user quota in server_settings
+    with sqlite_db.sync_session() as db:
+        db.execute(text("UPDATE server_settings SET user_quota_bytes = 1000 WHERE id = 1"))
+        db.commit()
+
+    # Upload 600 B custom avatar asset (600 / 1000 used)
+    av_blob = os.urandom(600)
+    av_sha = _sha384_hex(av_blob)
+    asset_id = uuid4()
+    sig = sig_sign(
+        alice["ik"].private_key,
+        build_avatar_asset_sig_payload(str(asset_id), str(alice["user_id"]), "sheet_2d", av_sha),
+        domain_prefix=AVATAR_ASSET_SIG_DOMAIN,
+    )
+    assert (
+        client.post(
+            "/api/v1/avatars/assets",
+            headers=alice["headers"],
+            json={
+                "id": str(asset_id),
+                "asset_kind": "sheet_2d",
+                "blob_sha384": av_sha,
+                "wrapped_key_meta": {},
+                "sender_device_id": str(alice["device_id"]),
+                "sender_sig_b64": _b64(sig),
+            },
+        ).status_code
+        == 201
+    )
+    assert (
+        client.post(
+            f"/api/v1/avatars/assets/{asset_id}/blob",
+            headers={**alice["headers"], "Content-Type": "application/octet-stream"},
+            content=av_blob,
+        ).status_code
+        == 200
+    )
+
+    # Attempt 500 B attachment upload -> 600 + 500 = 1100 > 1000 -> 507
+    r_att_over = client.post(
+        f"/api/v1/channels/{ch_id}/attachments",
+        headers={**alice["headers"], "Content-Type": "application/octet-stream"},
+        content=os.urandom(500),
+    )
+    assert r_att_over.status_code == 507, r_att_over.text
+
+    # 300 B attachment succeeds -> 600 + 300 = 900 <= 1000
+    r_att_ok = client.post(
+        f"/api/v1/channels/{ch_id}/attachments",
+        headers={**alice["headers"], "Content-Type": "application/octet-stream"},
+        content=os.urandom(300),
+    )
+    assert r_att_ok.status_code == 201, r_att_ok.text
+
+    # Second 200 B avatar asset -> 900 + 200 = 1100 > 1000 -> 507
+    av2_blob = os.urandom(200)
+    av2_sha = _sha384_hex(av2_blob)
+    asset2_id = uuid4()
+    sig2 = sig_sign(
+        alice["ik"].private_key,
+        build_avatar_asset_sig_payload(str(asset2_id), str(alice["user_id"]), "vrm_3d", av2_sha),
+        domain_prefix=AVATAR_ASSET_SIG_DOMAIN,
+    )
+    assert (
+        client.post(
+            "/api/v1/avatars/assets",
+            headers=alice["headers"],
+            json={
+                "id": str(asset2_id),
+                "asset_kind": "vrm_3d",
+                "blob_sha384": av2_sha,
+                "wrapped_key_meta": {},
+                "sender_device_id": str(alice["device_id"]),
+                "sender_sig_b64": _b64(sig2),
+            },
+        ).status_code
+        == 201
+    )
+    r_av2_over = client.post(
+        f"/api/v1/avatars/assets/{asset2_id}/blob",
+        headers={**alice["headers"], "Content-Type": "application/octet-stream"},
+        content=av2_blob,
+    )
+    assert r_av2_over.status_code == 507, r_av2_over.text
+
+
+def test_audit_pq_sig_binds_manifest_wrapped_fek_and_title(env: dict[str, Any]) -> None:
+    client: TestClient = env["client"]
+    owner = env["owner"]
+
+    # Room pack: tampering manifest or wrapped_fek invalidates sender_sig
+    blob_sha = _sha384_hex(b"room-pack")
+    wrapped_fek_b64, nonce_b64 = _make_encrypted_fek()
+    manifest = {"seats": [{"id": "seat_1"}]}
+    room_sig = sig_sign(
+        owner["ik"].private_key,
+        build_room_pack_sig_payload(
+            "tamper_room_2d",
+            "server_e2ee",
+            "2d",
+            blob_sha,
+            None,
+            manifest=manifest,
+            wrapped_fek=base64.b64decode(wrapped_fek_b64),
+            nonce=base64.b64decode(nonce_b64),
+        ),
+        domain_prefix=ROOM_PACK_SIG_DOMAIN,
+    )
+    base_room_body = {
+        "scene_id": "tamper_room_2d",
+        "source": "server_e2ee",
+        "renderer": "2d",
+        "display_name": "Tamper Room",
+        "theme_tag": "forest",
+        "max_occupants": 8,
+        "manifest": manifest,
+        "scene_sha384": blob_sha,
+        "wrapped_fek_b64": wrapped_fek_b64,
+        "nonce_b64": nonce_b64,
+        "sender_device_id": str(owner["device_id"]),
+        "sender_sig_b64": _b64(room_sig),
+    }
+    r_tamper_manifest = client.post(
+        "/api/v1/admin/custom-rooms",
+        headers=owner["headers"],
+        json={**base_room_body, "manifest": {"seats": [{"id": "seat_evil"}]}},
+    )
+    assert r_tamper_manifest.status_code == 400, r_tamper_manifest.text
+
+    alt_fek_b64, _ = _make_encrypted_fek()
+    r_tamper_fek = client.post(
+        "/api/v1/admin/custom-rooms",
+        headers=owner["headers"],
+        json={**base_room_body, "wrapped_fek_b64": alt_fek_b64},
+    )
+    assert r_tamper_fek.status_code == 400, r_tamper_fek.text
+
+    # Jukebox track: tampering title_ciphertext or wrapped_fek invalidates sender_sig
+    track_id = uuid4()
+    audio_sha = _sha384_hex(b"audio-bytes")
+    title_nonce = os.urandom(12)
+    title_ct = aead_encrypt(os.urandom(32), title_nonce, b"Legit Title")
+    jb_fek_b64, jb_nonce_b64 = _make_encrypted_fek()
+    jb_sig = sig_sign(
+        owner["ik"].private_key,
+        build_jukebox_sig_payload(
+            str(track_id),
+            None,
+            1,
+            30_000,
+            audio_sha,
+            title_ciphertext=title_ct,
+            title_nonce=title_nonce,
+            wrapped_fek=base64.b64decode(jb_fek_b64),
+            nonce=base64.b64decode(jb_nonce_b64),
+        ),
+        domain_prefix=JUKEBOX_SIG_DOMAIN,
+    )
+    base_jb_body = {
+        "id": str(track_id),
+        "channel_id": None,
+        "title_ciphertext_b64": _b64(title_ct),
+        "title_nonce_b64": _b64(title_nonce),
+        "duration_ms": 30_000,
+        "epoch": 1,
+        "wrapped_fek_b64": jb_fek_b64,
+        "nonce_b64": jb_nonce_b64,
+        "blob_sha384": audio_sha,
+        "sender_device_id": str(owner["device_id"]),
+        "sender_sig_b64": _b64(jb_sig),
+    }
+    tampered_title_ct = aead_encrypt(os.urandom(32), title_nonce, b"Evil Title!")
+    r_tamper_title = client.post(
+        "/api/v1/admin/jukebox/tracks",
+        headers=owner["headers"],
+        json={**base_jb_body, "title_ciphertext_b64": _b64(tampered_title_ct)},
+    )
+    assert r_tamper_title.status_code == 400, r_tamper_title.text
+
+    alt_jb_fek_b64, _ = _make_encrypted_fek()
+    r_tamper_jb_fek = client.post(
+        "/api/v1/admin/jukebox/tracks",
+        headers=owner["headers"],
+        json={**base_jb_body, "wrapped_fek_b64": alt_jb_fek_b64},
+    )
+    assert r_tamper_jb_fek.status_code == 400, r_tamper_jb_fek.text
+
+
+def test_audit_disk_reserve_check_returns_507(
+    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+    from collections import namedtuple
+
+    client: TestClient = env["client"]
+    alice = env["alice"]
+
+    blob = os.urandom(256)
+    blob_sha = _sha384_hex(blob)
+    asset_id = uuid4()
+    sig = sig_sign(
+        alice["ik"].private_key,
+        build_avatar_asset_sig_payload(str(asset_id), str(alice["user_id"]), "vrm_3d", blob_sha),
+        domain_prefix=AVATAR_ASSET_SIG_DOMAIN,
+    )
+    assert (
+        client.post(
+            "/api/v1/avatars/assets",
+            headers=alice["headers"],
+            json={
+                "id": str(asset_id),
+                "asset_kind": "vrm_3d",
+                "blob_sha384": blob_sha,
+                "wrapped_key_meta": {},
+                "sender_device_id": str(alice["device_id"]),
+                "sender_sig_b64": _b64(sig),
+            },
+        ).status_code
+        == 201
+    )
+
+    Usage = namedtuple("Usage", ["total", "used", "free"])
+    monkeypatch.setattr(shutil, "disk_usage", lambda _p: Usage(100, 99, 1024))
+    r = client.post(
+        f"/api/v1/avatars/assets/{asset_id}/blob",
+        headers={**alice["headers"], "Content-Type": "application/octet-stream"},
+        content=blob,
+    )
+    assert r.status_code == 507, r.text

@@ -23,6 +23,7 @@ from campfire_server.db.models import (
     ChannelKeyEnvelope,
     ChannelKeyEpoch,
     ChannelMember,
+    CustomJukeboxTrack,
     ServerSettings,
     User,
     UserIdentityKey,
@@ -781,6 +782,18 @@ async def delete_channel(
             files_to_unlink.append(storage_path)
         if preview_path:
             files_to_unlink.append(preview_path)
+
+    jukebox_paths = (
+        await db.execute(
+            select(CustomJukeboxTrack.storage_uuid_path).where(
+                CustomJukeboxTrack.channel_id == channel.id,
+                CustomJukeboxTrack.storage_uuid_path.is_not(None),
+            )
+        )
+    ).scalars().all()
+    for jb_path in jukebox_paths:
+        if jb_path:
+            files_to_unlink.append(jb_path)
 
     cfg: Settings = request.app.state.settings
     await db.delete(channel)
