@@ -1,10 +1,10 @@
-# Campfire Protocol Specification — v0.9 (Phase 7 Wave 1)
+# Campfire Protocol Specification — v0.10 (Phase 8 Federation)
 
-> **Status:** Draft v0.9 (Phase 7 Wave 1: Opt-In BYOK AI Agent Rails, Encrypted Secrets, SSRF Guard & Memory Privacy Controls)  
+> **Status:** Draft v0.10 (Phase 8: Post-Quantum Trusted-Server Federation, "Campfire Portals", Guest Passports & Federated Friends/DMs)  
 > **Suite Version:** `mlkem768-mldsa65-aes256gcm-v1`  
 > **Transport Baseline:** TLS 1.3 with Post-Quantum Hybrid Key Exchange (`X25519MLKEM768`)
 
-This document defines the public wire contract between `campfire-server` and native clients (`campfire-client` or compatible third-party clients/bots) for Phase 0, Phase 1, Phase 2, Phase 3 Wave 1, Phase 5, Phase 5.1, Phase 5.5, Phase 6 Wave 1, and Phase 7 Wave 1. All byte layouts, domain-separation labels, and HTTP/WebSocket schemas in this spec are normative and verified by cross-language test vectors in `tests/vectors/pqc_v1_vectors.json`.
+This document defines the public wire contract between `campfire-server` and native clients (`campfire-client` or compatible third-party clients/bots) for Phase 0, Phase 1, Phase 2, Phase 3 Wave 1, Phase 5, Phase 5.1, Phase 5.5, Phase 6 Wave 1, Phase 7 Wave 1, and Phase 8. All byte layouts, domain-separation labels, and HTTP/WebSocket schemas in this spec are normative and verified by cross-language test vectors in `tests/vectors/pqc_v1_vectors.json`.
 
 ---
 
@@ -1120,3 +1120,99 @@ invite-code       = 1*128( ALPHA / DIGIT / "-" / "_" )
   * `campfire://join/chat.example.org:8443/AB12-CD34-EF56`
 * Clients MUST strip query strings/fragments if absent from grammar, validate host/port strictly before dialing, and always negotiate TLS 1.3 (`X25519MLKEM768`) with TOFU pinning of `server_sig_fingerprint_sha384`.
 * Account claim and password reset links follow analogous formats: `campfire://claim/<home_domain>/<claim_token>` and `campfire://reset-password/<home_domain>/<reset_token>`.
+
+---
+
+## 10. Phase 8 Post-Quantum Trusted-Server Federation (`federation_v1`)
+
+Federation is **safe default-deny**: although `server_settings.federation_enabled` defaults to `true` (flipping to `false` acts as a global kill-switch), servers ship with **zero peered servers**, `dm_federation_policy = "peered_only"`, and all channels set to `federation_access = "local_only"`.
+
+### 10.1 Discovery (`GET /.well-known/campfire-server`)
+
+Proxied via Caddy (`@api_paths` includes `/.well-known/campfire-server`). Returns:
+
+```json
+{
+  "domain": "alpha.example",
+  "api_base_url": "https://alpha.example",
+  "api_version": "v1",
+  "pqc_suite_version": "mlkem768-mldsa65-aes256gcm-v1",
+  "server_sig_fingerprint_sha384": "<96-char hex SHA-384>",
+  "federation_enabled": true
+}
+```
+
+Peers verify `GET /api/v1/info` returns a matching `pqc_suite_version`, valid 1984-byte `Ed25519 + ML-DSA-65` `server_sig_public_key`, and matching SHA-384 fingerprint.
+
+### 10.2 Domain-Separation & Deterministic DM Constants
+
+| Constant | Value |
+| --- | --- |
+| `FED_S2S_SIG_DOMAIN` | `b"campfire-fed-s2s-v1|"` |
+| `GUEST_PASSPORT_SIG_DOMAIN` | `b"campfire-guest-passport-v1|"` |
+| `FEDERATED_DM_NAMESPACE_UUID` | `6f4e6a9c-3b2a-4c11-9d8e-7a5b2c1d0e8f` |
+
+* **Federated 1:1 DM UUID:** `uuid5(FEDERATED_DM_NAMESPACE_UUID, f"campfire-fed-dm-v1|{h_low}|{h_high}")` where `(h_low, h_high) = sorted((handle_a.lower(), handle_b.lower()))`.
+* **Federated 1:1 DM `pair_key`:** `f"fed:{sha384(f'{h_low}:{h_high}').hexdigest()[:64]}"`.
+* **Shadow user `username`:** `f"fed_{sha384(canonical_handle).hexdigest()[:24]}"` (`<= 28` chars lowercase, collision-immune); `users.id` ALWAYS binds to the remote server's canonical `user_id` UUID (`409 Conflict` on collision) so `build_message_aad()` matches byte-for-byte on both servers.
+* **Federated Group DMs:** Explicitly unsupported in V1 (`400 federated_group_dms_not_supported`).
+
+### 10.3 Signed S2S Request Authentication
+
+Every server-to-server request carries 6 headers signed with `FED_S2S_SIG_DOMAIN`:
+
+* `X-Campfire-Origin-Domain`, `X-Campfire-Target-Domain`
+* `X-Campfire-Timestamp` (Unix seconds; max skew `±300s`)
+* `X-Campfire-Nonce` (atomic replay protection via `federation_replay_nonces`)
+* `X-Campfire-Key-Id` (96-char hex SHA-384 of origin server key)
+* `X-Campfire-Signature` (base64 of 3373-byte Hybrid `Ed25519 + ML-DSA-65` signature)
+
+Canonical signing string:
+`f"{METHOD}|{path_with_query}|{origin_domain}|{target_domain}|{timestamp}|{nonce}|{sha384_hex(raw_body)}"`.
+
+Outbound HTTP uses DNS-pinned `httpcore` transport with `follow_redirects=False`, timeout `<= 10s`, response cap `<= 2 MiB`, blocking loopback/private/CGNAT/link-local/metadata/obfuscated IPs unless explicitly listed in `CAMPFIRE_FEDERATION_ALLOWLIST`.
+
+### 10.4 Compact PQ Guest Passports (`cfp1.<hdr>.<payload>.<sig>`)
+
+* Header: `{"alg": "Ed25519+ML-DSA-65", "typ": "cf-passport+jwt", "kid": "<server_sig_fp_sha384>"}`
+* Payload: `iss`, `aud`, `sub`, `username`, `handle`, `display_name`, `device_id`, `ik_sig_pub`, `dk_kem_pub`, `device_self_sig`, `fingerprint_sha384`, `iat`, `exp` (`exp - iat <= 300`), `jti` (single-use), optional `channel_id`.
+* Signing input: `f"{b64url_header}.{b64url_payload}"` with `GUEST_PASSPORT_SIG_DOMAIN`.
+* Exchange via `POST /api/v1/federation/guest/exchange` verifies pinned peer key, `aud`, `kid`, TTL, `jti` replay, and `device_self_sig`, issuing a **non-refreshable** 1-hour `role="guest"` session (`is_remote=true`).
+
+### 10.5 Default-Deny Channel Access & Zero-History E2EE Floor
+
+A guest can see/enter a channel **only** if ALL hold:
+1. `federation_enabled == true`
+2. `channel.type != "dm"` and `channel.is_private == false`
+3. `channel.federation_access != "local_only"`
+4. Home peer `status == "peered"`
+5. If `federated_allowlist`, `(channel.id, peer_domain)` is in `channel_federation_peers`
+6. Channel type allowed (`text` -> `peer.allow_text_channels`, `campfire`/`video` -> `peer.allow_campfires`)
+
+On `POST /api/v1/channels/{id}/guest/enter`:
+* Computes `min_epoch = current_key_epoch + 1` if ANY messages exist in `current_key_epoch`, else `current_key_epoch`.
+* Guests can NEVER read messages or fetch/receive CEK envelopes below `min_epoch` (upload and fetch both enforce it).
+* Leaving, kicking, banning, or suspending a peer deletes grants + guest envelopes, disconnects guest WS sockets (`4403`), sets `cek_rotation_pending = true`, and emits `cek_rotation_required`.
+
+### 10.6 Endpoints Summary
+
+| Method & Path | Auth | Purpose |
+| --- | --- | --- |
+| `GET /.well-known/campfire-server` | Public | Federation discovery & PQ key fingerprint. |
+| `GET /api/v1/federation/users/{username}/keys` | S2S signed | Remote user profile & active PQ device keys. |
+| `GET /api/v1/federation/users/{username}/avatar` | S2S signed | Remote user avatar proxy fetch. |
+| `POST /api/v1/federation/friend-requests` | S2S signed | Receive cross-server friend request / accept / remove. |
+| `POST /api/v1/federation/dm/deliver` | S2S signed | Store-and-forward delivery of encrypted 1:1 DM messages & CEK envelopes. |
+| `GET /api/v1/federation/peers` | Local human | List active peered servers. |
+| `POST /api/v1/federation/passports` | Local human | Mint short-lived `cfp1.*` PQ Guest Passport (`<= 300s`). |
+| `POST /api/v1/federation/guest/exchange` | Passport | Exchange passport for non-refreshable guest JWT (`1h`). |
+| `POST /api/v1/channels/{id}/guest/enter` | Guest | Acquire zero-history `FederatedGuestGrant`, emit `guest_entered` (+ `cek_rotation_required`). |
+| `POST /api/v1/channels/{id}/guest/leave` | Guest | Revoke grant & envelopes, emit `guest_left` + `cek_rotation_required`. |
+| `GET/PATCH /api/v1/admin/federation/settings` | `owner`, `admin` | Toggle `federation_enabled` & `dm_federation_policy`. |
+| `GET/POST /api/v1/admin/federation/peers` | `owner`, `admin` | List or discover+pin a peer server. |
+| `PATCH/DELETE /api/v1/admin/federation/peers/{domain}` | `owner`, `admin` | Update capabilities/caps or remove peer. |
+| `POST /api/v1/admin/federation/peers/{domain}/suspend` / `unsuspend` | `owner`, `admin` | One-click peer suspension & eviction / reactivation. |
+| `GET /api/v1/admin/federation/domain-rules` / `PUT/DELETE .../domain-rules/{domain}` | `owner`, `admin` | Domain allow/block rules (encrypted reason at rest). |
+| `GET/PUT /api/v1/admin/channels/{id}/federation-peers` | `owner`, `admin` | Manage `federated_allowlist` peer domains per channel. |
+| `POST/DELETE /api/v1/admin/federation/guests/{handle}/ban` | `owner`, `admin` | Ban or unban a remote guest handle. |
+| `GET /api/v1/admin/federation/outbox` / `POST .../outbox/retry` | `owner`, `admin` | Inspect and retry pending/failed store-and-forward S2S deliveries. |

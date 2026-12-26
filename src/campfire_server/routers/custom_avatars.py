@@ -37,6 +37,7 @@ from campfire_server.security.blobs import (
 from campfire_server.security.deps import (
     AuthContext,
     ensure_not_bot,
+    ensure_not_guest,
     get_current_auth,
     get_db,
 )
@@ -120,6 +121,7 @@ async def list_avatar_assets(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> list[AvatarAssetPublic]:
     ensure_not_bot(auth, "Bots cannot list custom avatar assets")
+    ensure_not_guest(auth, "Guests cannot use custom avatar assets")
     target_owner_id = owner_id if owner_id is not None else auth.user.id
     rows = (
         await db.execute(
@@ -139,6 +141,7 @@ async def create_avatar_asset(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> AvatarAssetPublic:
     ensure_not_bot(auth, "Bots cannot upload custom avatar assets")
+    ensure_not_guest(auth, "Guests cannot use custom avatar assets")
     check_rate_limit(
         request,
         "avatar_asset_create",
@@ -238,6 +241,7 @@ async def upload_avatar_asset_blob(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> AvatarAssetPublic:
     ensure_not_bot(auth, "Bots cannot upload custom avatar assets")
+    ensure_not_guest(auth, "Guests cannot use custom avatar assets")
     check_rate_limit(
         request,
         "avatar_asset_blob_upload",
@@ -322,6 +326,7 @@ async def get_avatar_asset_blob(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> StreamingResponse:
     ensure_not_bot(auth, "Bots cannot download custom avatar assets")
+    ensure_not_guest(auth, "Guests cannot use custom avatar assets")
     row = await db.get(CustomAvatarAsset, asset_id)
     if row is None or not row.storage_uuid_path:
         raise HTTPException(
@@ -351,6 +356,7 @@ async def delete_avatar_asset(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> Response:
     ensure_not_bot(auth, "Bots cannot delete custom avatar assets")
+    ensure_not_guest(auth, "Guests cannot use custom avatar assets")
     row = await db.get(CustomAvatarAsset, asset_id)
     if row is None:
         raise HTTPException(

@@ -42,12 +42,15 @@ from campfire_server.db.models import (
     AccountClaimToken,
     Attachment,
     CustomRoom,
+    FederationReplayNonce,
     PasswordResetToken,
     RecoveryResetChallenge,
     ServerSettings,
     Session,
 )
 from campfire_server.db.session import create_engine_and_sessionmaker
+from campfire_server.federation.service import flush_federation_outbox
+from campfire_server.federation.transport import FederationClientProtocol, HttpFederationClient
 from campfire_server.logging_config import configure_logging
 from campfire_server.pqc import (
     HYBRID_SIG_PRIV_LEN,
@@ -79,6 +82,7 @@ from campfire_server.routers import (
     custom_rooms,
     dms,
     emojis,
+    federation,
     friends,
     invites,
     jukebox,
@@ -127,6 +131,9 @@ class ServerInfoResponse(BaseModel):
     server_sig_public_key: str
     server_sig_fingerprint_sha384: str
     community_name: str
+    home_domain: str = "campfire.local"
+    federation_enabled: bool = True
+    dm_federation_policy: Literal["local_only", "peered_only", "open"] = "peered_only"
     require_invite: bool
     max_stream_bitrate_kbps: int = 6000
     max_concurrent_streams: int = 4
@@ -263,6 +270,7 @@ async def run_maintenance_sweep(
     recovery_challenges_deleted = 0
     password_reset_tokens_deleted = 0
     account_claim_tokens_deleted = 0
+    federation_nonces_deleted = 0
     orphan_attachments_deleted = 0
 
     if session_factory is not None:
@@ -299,6 +307,14 @@ async def run_maintenance_sweep(
             ),
             batch_size=batch_size,
         )
+        async with session_factory() as db:
+            nonce_res = await db.execute(
+                delete(FederationReplayNonce).where(
+                    FederationReplayNonce.expires_at < now
+                )
+            )
+            await db.commit()
+            federation_nonces_deleted = int(nonce_res.rowcount or 0)
 
         while True:
             async with session_factory() as db:
@@ -344,6 +360,7 @@ async def run_maintenance_sweep(
         "recovery_challenges_deleted": recovery_challenges_deleted,
         "password_reset_tokens_deleted": password_reset_tokens_deleted,
         "account_claim_tokens_deleted": account_claim_tokens_deleted,
+        "federation_nonces_deleted": federation_nonces_deleted,
         "orphan_attachments_deleted": orphan_attachments_deleted,
         "rooms_pruned": rooms_pruned,
     }
@@ -357,6 +374,7 @@ def create_app(
     room_manifests: RoomManifestRegistry | None = None,
     room_state: RoomStateManager | None = None,
     ws_hub: AppWsHub | None = None,
+    federation_client: FederationClientProtocol | None = None,
 ) -> FastAPI:
     """Construct the FastAPI application with optional injected services."""
     cfg = settings or Settings()
@@ -431,6 +449,11 @@ def create_app(
                         cfg.uploads_dir,
                         app.state.room_state,
                     )
+                    outbox_summary = await flush_federation_outbox(
+                        app.state,
+                        app.state.db_session_factory,
+                    )
+                    summary.update({f"outbox_{k}": v for k, v in outbox_summary.items()})
                     logger.info("maintenance sweep completed", extra=summary)
                 except asyncio.CancelledError:
                     raise
@@ -495,6 +518,7 @@ def create_app(
     app.state.room_state = room_state or RoomStateManager()
     app.state.ws_hub = ws_hub or AppWsHub()
     app.state.livekit_service = livekit_service or LiveKitService(cfg)
+    app.state.federation_client = federation_client or HttpFederationClient()
 
     @app.get("/api/v1/info", response_model=ServerInfoResponse, tags=["discovery"])
     async def get_server_info() -> ServerInfoResponse:
@@ -566,6 +590,13 @@ def create_app(
             server_sig_public_key=server_pub_b64,
             server_sig_fingerprint_sha384=server_fp_hex,
             community_name=server_cfg.community_name if server_cfg else cfg.community_name,
+            home_domain=cfg.home_domain.strip().lower(),
+            federation_enabled=(
+                bool(server_cfg.federation_enabled) if server_cfg is not None else True
+            ),
+            dm_federation_policy=(
+                server_cfg.dm_federation_policy if server_cfg is not None else "peered_only"
+            ),  # type: ignore[arg-type]
             require_invite=server_cfg.require_invite if server_cfg else cfg.require_invite,
             max_stream_bitrate_kbps=server_cfg.max_stream_bitrate_kbps if server_cfg else 6000,
             max_concurrent_streams=server_cfg.max_concurrent_streams if server_cfg else 4,
@@ -727,6 +758,7 @@ def create_app(
     app.include_router(bots.router)
     app.include_router(ai_agents.router)
     app.include_router(admin.router)
+    app.include_router(federation.router)
 
     if cfg.dev_mode:
 

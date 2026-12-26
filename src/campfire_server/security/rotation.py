@@ -33,6 +33,7 @@ from sqlalchemy.orm import Session as SyncSession
 
 from campfire_server.db.models import (
     AiAgentConfig,
+    FederatedDomainRule,
     ModerationLog,
     ServerSettings,
     User,
@@ -84,6 +85,7 @@ class RotationSummary:
     backup_codes_invalidated: bool
     jwt_access_tokens_invalidated: bool = True
     ai_agent_secrets_rotated: int = 0
+    federated_domain_rules_rotated: int = 0
 
 
 def parse_secret_key_hex(raw_hex: str, *, label: str) -> bytes:
@@ -207,6 +209,7 @@ def rotate_server_secret_key(
     totp_secrets_rotated = 0
     emails_rotated = 0
     ai_agent_secrets_rotated = 0
+    federated_domain_rules_rotated = 0
 
     try:
         with SyncSession(bind=engine) as session:
@@ -352,6 +355,25 @@ def rotate_server_secret_key(
                     )
                     ai_agent_secrets_rotated += 1
 
+            # 5c. FederatedDomainRule.reason_encrypted (uses mod_log subkey)
+            fed_rule_rows = (
+                session.execute(
+                    select(FederatedDomainRule).where(
+                        FederatedDomainRule.reason_encrypted.is_not(None)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for fed_rule in fed_rule_rows:
+                note_text, is_opaque = decrypt_mod_log_note(
+                    old_key_bytes, fed_rule.reason_encrypted
+                )
+                if is_opaque or note_text is None:
+                    continue
+                fed_rule.reason_encrypted = encrypt_mod_log_note(new_key_bytes, note_text)
+                federated_domain_rules_rotated += 1
+
             # 6. Inspect UserMfaBackupCode counts (HMAC-SHA384 keyed by CAMPFIRE_SECRET_KEY)
             users_with_backup_codes = int(
                 session.execute(
@@ -420,4 +442,5 @@ def rotate_server_secret_key(
         backup_codes_invalidated=backup_code_rows > 0,
         jwt_access_tokens_invalidated=True,
         ai_agent_secrets_rotated=ai_agent_secrets_rotated,
+        federated_domain_rules_rotated=federated_domain_rules_rotated,
     )

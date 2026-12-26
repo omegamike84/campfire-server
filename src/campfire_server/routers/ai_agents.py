@@ -50,6 +50,7 @@ from campfire_server.routers.schemas import AiAgentBadgePublic
 from campfire_server.security.deps import (
     AuthContext,
     ensure_not_bot,
+    ensure_not_guest,
     get_current_auth,
     get_current_auth_allow_unregistered_bot,
     get_db,
@@ -1502,6 +1503,7 @@ async def get_my_ai_memories(
 ) -> AiMemoryRequestPublic:
     """Return latest ``view`` memory request for caller, or enqueue one and notify the bot."""
     ensure_not_bot(auth, "Bots cannot request AI agent memories")
+    ensure_not_guest(auth, "Guests cannot access AI agent memory controls")
     check_rate_limit(
         request,
         "ai_agent_memories_view",
@@ -1602,6 +1604,7 @@ async def forget_my_ai_memories(
 ) -> AiMemoryRequestPublic:
     """Create a ``forget`` memory purge request and emit ``ai_memory_forget`` to the bot."""
     ensure_not_bot(auth, "Bots cannot request AI agent memory deletion")
+    ensure_not_guest(auth, "Guests cannot access AI agent memory controls")
     check_rate_limit(
         request,
         "ai_agent_memories_forget",

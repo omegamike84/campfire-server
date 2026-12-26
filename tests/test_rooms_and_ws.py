@@ -552,6 +552,7 @@ async def test_join_jwt_invariants_and_30s_reservation_cap() -> None:
             "avatar_recipe",
             "seat_id",
             "toast_active",
+            "home_domain",
         }
         assert len(attrs["ik_fingerprint"]) == 96
         assert attrs["seat_id"] == ""

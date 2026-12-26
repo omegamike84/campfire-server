@@ -25,11 +25,20 @@ from campfire_server.db.models import (
     ChannelKeyEpoch,
     ChannelMember,
     ChannelReadState,
+    DmParticipant,
+    DmThread,
     Message,
     MessageReaction,
     ModerationLog,
     Poll,
     User,
+    UserIdentityKey,
+    effective_username,
+)
+from campfire_server.federation.service import (
+    enqueue_federation_outbox,
+    flush_federation_outbox,
+    get_active_guest_grant,
 )
 from campfire_server.pqc import (
     AES256GCM_NONCE_LEN,
@@ -272,6 +281,18 @@ async def post_message(
             )
         await ensure_staff_mfa_enrolled(db, auth)
     channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    if auth.role == "guest" or auth.user.is_remote:
+        grant = await get_active_guest_grant(db, auth.user.id, channel.id)
+        if grant is None:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Active guest grant required to post messages",
+            )
+        if payload.epoch < int(grant.min_epoch):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Cannot post message below guest min_epoch",
+            )
     await ensure_dm_not_blocked(db, channel, auth.user.id)
     room_state = getattr(request.app.state, "room_state", None)
     if room_state is not None and room_state.is_kicked_excluded(channel.id, auth.user.id):
@@ -441,6 +462,64 @@ async def post_message(
         excluded_user_ids=excluded_ids,
         now=now,
     )
+    fed_outbox_id: UUID | None = None
+    if channel.type == "dm":
+        remote_peer = (
+            await db.execute(
+                select(User)
+                .join(DmParticipant, DmParticipant.user_id == User.id)
+                .join(DmThread, DmThread.id == DmParticipant.dm_thread_id)
+                .where(
+                    DmParticipant.dm_thread_id == channel.id,
+                    DmThread.is_group.is_(False),
+                    User.id != auth.user.id,
+                    User.is_remote.is_(True),
+                )
+            )
+        ).scalar_one_or_none()
+        if remote_peer is not None:
+            caller_keys = (
+                await db.execute(
+                    select(UserIdentityKey).where(
+                        UserIdentityKey.user_id == auth.user.id,
+                        UserIdentityKey.revoked_at.is_(None),
+                    )
+                )
+            ).scalars().all()
+            outbox_row = await enqueue_federation_outbox(
+                db,
+                target_domain=remote_peer.home_domain.lower(),
+                endpoint_path="/api/v1/federation/dm/deliver",
+                payload={
+                    "kind": "message",
+                    "dm_id": str(channel.id),
+                    "id": str(msg.id),
+                    "from_user_id": str(auth.user.id),
+                    "from_username": auth.user.username.lower(),
+                    "from_domain": auth.user.home_domain.lower(),
+                    "from_display_name": auth.user.display_name,
+                    "avatar_sha256": auth.user.avatar_sha256,
+                    "to_username": effective_username(remote_peer).lower(),
+                    "sender_device_id": str(msg.sender_device_id),
+                    "epoch": int(msg.epoch),
+                    "reply_to_id": str(msg.reply_to_id) if msg.reply_to_id else None,
+                    "message_type": msg.message_type,
+                    "nonce": b64_encode(nonce),
+                    "ciphertext": b64_encode(ciphertext),
+                    "sender_sig": b64_encode(sender_sig),
+                    "devices": [
+                        {
+                            "device_id": str(k.device_id),
+                            "ik_sig_pub": b64_encode(k.ik_sig_pub),
+                            "dk_kem_pub": b64_encode(k.dk_kem_pub),
+                            "device_self_sig": b64_encode(k.device_self_sig),
+                            "fingerprint_sha384": k.fingerprint_sha384,
+                        }
+                        for k in caller_keys
+                    ],
+                },
+            )
+            fed_outbox_id = outbox_row.id
     try:
         await db.commit()
     except IntegrityError as exc:
@@ -451,8 +530,21 @@ async def post_message(
         ) from exc
     await db.refresh(msg)
     public_msg = _message_to_public(msg, attachments=attached_summaries)
-    # Release DB connection back to pool before WS fan-out.
+    # Release DB connection back to pool before WS fan-out / best-effort S2S flush.
     await db.close()
+
+    if fed_outbox_id is not None and getattr(request.app.state, "db_session_factory", None):
+        try:
+            await flush_federation_outbox(
+                request.app.state,
+                request.app.state.db_session_factory,
+                only_ids={fed_outbox_id},
+            )
+        except Exception as exc:
+            logger.debug(
+                "best-effort federated DM flush deferred to retry sweep",
+                extra={"error": type(exc).__name__},
+            )
 
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
     if ws_hub is not None:
@@ -504,6 +596,18 @@ async def edit_message(
         extra_key=str(auth.user.id),
     )
     channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    if auth.role == "guest" or auth.user.is_remote:
+        grant = await get_active_guest_grant(db, auth.user.id, channel.id)
+        if grant is None:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Active guest grant required to post messages",
+            )
+        if payload.epoch < int(grant.min_epoch):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Cannot post message below guest min_epoch",
+            )
     await ensure_dm_not_blocked(db, channel, auth.user.id)
     room_state = getattr(request.app.state, "room_state", None)
     if room_state is not None and room_state.is_kicked_excluded(channel.id, auth.user.id):
@@ -728,12 +832,23 @@ async def list_messages(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> list[MessagePublic] | MessagePageResponse:
     channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    guest_min_epoch: int | None = None
+    if auth.role == "guest" or auth.user.is_remote:
+        grant = await get_active_guest_grant(db, auth.user.id, channel.id)
+        if grant is None:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Active guest grant required to read messages",
+            )
+        guest_min_epoch = int(grant.min_epoch)
     cursor_id = before or before_id
 
     stmt = select(Message).where(
         Message.channel_id == channel.id,
         Message.deleted_at.is_(None),
     )
+    if guest_min_epoch is not None:
+        stmt = stmt.where(Message.epoch >= guest_min_epoch)
     if before_created_at is not None and cursor_id is not None:
         stmt = stmt.where(
             (Message.created_at < before_created_at)

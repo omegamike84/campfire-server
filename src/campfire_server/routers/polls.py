@@ -44,6 +44,7 @@ from campfire_server.security.deps import (
     STAFF_ROLES,
     AuthContext,
     check_moderation_hierarchy,
+    ensure_not_guest,
     ensure_staff_mfa_enrolled,
     get_current_auth,
     get_db,
@@ -231,6 +232,7 @@ async def create_poll(
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> PollSummary:
+    ensure_not_guest(auth, "Guests cannot create polls")
     check_rate_limit(
         request,
         "channel_poll",
@@ -469,6 +471,7 @@ async def vote_poll(
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> PollSummary:
+    ensure_not_guest(auth, "Guests cannot create polls")
     check_rate_limit(
         request,
         "poll_vote",
@@ -587,6 +590,7 @@ async def close_poll(
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> PollSummary:
+    ensure_not_guest(auth, "Guests cannot close polls")
     poll = await db.get(Poll, poll_id)
     if poll is None:
         raise HTTPException(

@@ -30,6 +30,7 @@ DEFAULT_CAPABILITIES: Final[list[str]] = [
     "reactions",
     "custom_emojis",
     "encrypted_attachments",
+    "federation_v1",
 ]
 
 # Known .env.example / development placeholders rejected when CAMPFIRE_DEV_MODE=false
@@ -110,6 +111,12 @@ class Settings(BaseSettings):
     # Empty by default so all non-allowlisted HTTP / private-IP endpoints stay blocked.
     ollama_allowlist: str = Field(default="")
 
+    # Phase 8 federation settings: optional canonical public base URL for .well-known
+    # discovery, and optional comma-separated host allowlist permitting http:// or
+    # private/loopback addresses for local/LAN/test federation peers.
+    public_base_url: str | None = Field(default=None)
+    federation_allowlist: str = Field(default="")
+
     log_level: str = Field(default="INFO")
 
     @field_validator("default_campfire_scene_id")
@@ -188,3 +195,9 @@ class Settings(BaseSettings):
         from campfire_server.security.ssrf import parse_ollama_allowlist
 
         return parse_ollama_allowlist(self.ollama_allowlist)
+
+    @property
+    def federation_allowlist_hosts(self) -> tuple[str, ...]:
+        from campfire_server.security.ssrf import parse_ollama_allowlist
+
+        return parse_ollama_allowlist(self.federation_allowlist)

@@ -657,8 +657,8 @@ def test_friends_request_accept_remove_and_block_invariants(env: Any) -> None:
         headers=alice["headers"],
         json={"handle": "eve@other.example"},
     )
-    assert fed_res.status_code == 400
-    assert fed_res.json()["detail"] == "federated_friends_not_enabled"
+    assert fed_res.status_code == 403
+    assert fed_res.json()["detail"] == "peer_not_trusted"
     assert (
         client.post(
             "/api/v1/friends/request",
@@ -846,8 +846,8 @@ def test_dm_e2ee_roundtrip_blocking_and_strict_admin_isolation(env: Any) -> None
         headers=alice["headers"],
         json={"peer_handle": "eve@remote.example"},
     )
-    assert fed_dm.status_code == 400
-    assert fed_dm.json()["detail"] == "federated_dms_not_enabled"
+    assert fed_dm.status_code == 403
+    assert fed_dm.json()["detail"] == "peer_not_trusted"
 
     # Alice creates DM with Bob.
     hub.user_events.clear()

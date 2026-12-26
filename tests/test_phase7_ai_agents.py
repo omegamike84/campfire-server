@@ -333,13 +333,14 @@ def test_alembic_0015_single_head_roundtrip_and_pg_ddl(tmp_path: Path) -> None:
     cfg.set_main_option("script_location", str(_SERVER_ROOT / "alembic"))
 
     script = ScriptDirectory.from_config(cfg)
-    assert script.get_heads() == ["0015_phase7_ai_agents"]
+    assert len(script.get_heads()) == 1
+    assert script.get_heads() == ["0016_phase8_federation"]
 
     db_path = tmp_path / "mig0015.db"
     db_url = f"sqlite:///{db_path}"
     cfg.set_main_option("sqlalchemy.url", db_url)
 
-    command.upgrade(cfg, "head")
+    command.upgrade(cfg, "0015_phase7_ai_agents")
     sync_engine = create_engine(db_url)
     with sync_engine.connect() as conn:
         insp = inspect(conn)

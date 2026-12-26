@@ -8,7 +8,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
-RoleType = Literal["owner", "admin", "moderator", "member"]
+RoleType = Literal["owner", "admin", "moderator", "member", "guest"]
 ChannelType = Literal["text", "video", "campfire"]
 FederationAccessType = Literal["local_only", "federated_public", "federated_allowlist"]
 MessageType = Literal["default", "poll", "system"]
@@ -34,6 +34,7 @@ class UserPublic(BaseModel):
     handle: str
     role: RoleType
     is_bot: bool = False
+    is_remote: bool = False
     has_avatar: bool = False
     avatar_sha256: str | None = None
     mfa_enabled: bool
@@ -83,6 +84,8 @@ class ChannelDeviceKeyPublic(BaseModel):
     device_self_sig: str
     fingerprint_sha384: str
     is_bot: bool = False
+    home_domain: str | None = None
+    is_guest: bool = False
 
 
 class ReactionSummary(BaseModel):

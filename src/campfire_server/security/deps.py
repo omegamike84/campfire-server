@@ -26,6 +26,7 @@ from campfire_server.security.tokens import (
 _BEARER_SCHEME = HTTPBearer(auto_error=False)
 
 ROLE_RANK: Final[dict[str, int]] = {
+    "guest": -1,
     "member": 0,
     "moderator": 1,
     "admin": 2,
@@ -35,8 +36,8 @@ STAFF_ROLES: Final[frozenset[str]] = frozenset({"owner", "admin", "moderator"})
 
 
 def role_rank(role: str) -> int:
-    """Return numeric privilege rank (``owner=3 > admin=2 > moderator=1 > member=0``)."""
-    return ROLE_RANK.get(role, -1)
+    """Return numeric privilege rank (``owner=3 > admin=2 > moderator=1 > member=0 > guest=-1``)."""
+    return ROLE_RANK.get(role, -2)
 
 
 def check_moderation_hierarchy(actor_role: str, target_role: str, action: str) -> None:
@@ -69,6 +70,11 @@ def check_role_assignment_allowed(actor_role: str, target_role: str, new_role: s
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Only owners and admins can assign roles",
+        )
+    if target_role == "guest" or new_role == "guest":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Cannot assign or promote federated guest accounts",
         )
     if new_role == "owner":
         raise HTTPException(
@@ -109,6 +115,18 @@ class AuthContext:
 def ensure_not_bot(auth: AuthContext, detail: str = "Bots cannot access this endpoint") -> None:
     """Reject bot accounts with ``403 Forbidden`` on human-only endpoints."""
     if auth.user.is_bot or auth.is_bot_token:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=detail,
+        )
+
+
+def ensure_not_guest(
+    auth: AuthContext,
+    detail: str = "Guests cannot access this endpoint",
+) -> None:
+    """Reject remote/federated guest accounts with ``403 Forbidden``."""
+    if auth.role == "guest" or getattr(auth.user, "is_remote", False):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=detail,

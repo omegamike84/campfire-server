@@ -9,10 +9,17 @@ from pydantic import BaseModel, ConfigDict
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from campfire_server.db.models import AiAgentConfig, Friendship, User
+from campfire_server.db.models import (
+    AiAgentConfig,
+    Friendship,
+    User,
+    effective_username,
+    format_user_handle,
+)
 from campfire_server.routers.schemas import AiAgentBadgePublic, RoleType
 from campfire_server.security.deps import (
     AuthContext,
+    ensure_not_guest,
     get_current_auth,
     get_current_auth_allow_unregistered_bot,
     get_db,
@@ -39,6 +46,7 @@ class UserDirectoryEntry(BaseModel):
     display_name: str
     role: RoleType
     is_bot: bool = False
+    is_remote: bool = False
     has_avatar: bool = False
     avatar_sha256: str | None = None
     ai_agent: AiAgentBadgePublic | None = None
@@ -66,12 +74,13 @@ def _user_to_profile(
     has_avatar = bool(user.avatar_sha256)
     return UserDirectoryEntry(
         id=user.id,
-        username=user.username,
+        username=effective_username(user),
         home_domain=user.home_domain,
-        handle=f"{user.username}@{user.home_domain}",
+        handle=format_user_handle(user),
         display_name=user.display_name,
         role=user.role,  # type: ignore[arg-type]
         is_bot=user.is_bot,
+        is_remote=bool(user.is_remote),
         has_avatar=has_avatar,
         avatar_sha256=user.avatar_sha256 if has_avatar else None,
         ai_agent=ai_agent,
@@ -186,12 +195,13 @@ async def list_users(
         result.append(
             UserDirectoryWithPresence(
                 id=user.id,
-                username=user.username,
+                username=effective_username(user),
                 home_domain=user.home_domain,
-                handle=f"{user.username}@{user.home_domain}",
+                handle=format_user_handle(user),
                 display_name=user.display_name,
                 role=user.role,  # type: ignore[arg-type]
                 is_bot=user.is_bot,
+                is_remote=bool(user.is_remote),
                 has_avatar=has_avatar,
                 avatar_sha256=user.avatar_sha256 if has_avatar else None,
                 ai_agent=ai_badge_map.get(user.id),
@@ -209,6 +219,7 @@ async def upload_my_avatar(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> UserDirectoryEntry:
     """Upload or replace the caller's profile avatar (PNG/WebP, 16..256 px, <= 256 KiB)."""
+    ensure_not_guest(auth, "Guests cannot modify avatars on this server")
     check_rate_limit(
         request,
         "user_avatar_update",
@@ -262,6 +273,7 @@ async def delete_my_avatar(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> UserDirectoryEntry:
     """Clear the caller's profile avatar."""
+    ensure_not_guest(auth, "Guests cannot modify avatars on this server")
     check_rate_limit(
         request,
         "user_avatar_delete",

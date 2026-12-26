@@ -43,6 +43,8 @@ class LiveKitServiceProtocol(Protocol):
         avatar_recipe: str = "",
         seat_id: str = "",
         toast_active: bool = False,
+        home_domain: str = "",
+        is_guest: bool = False,
         ttl_seconds: int = LIVEKIT_TOKEN_TTL_SECONDS,
     ) -> str: ...
 
@@ -122,6 +124,8 @@ class LiveKitService:
         avatar_recipe: str = "",
         seat_id: str = "",
         toast_active: bool = False,
+        home_domain: str = "",
+        is_guest: bool = False,
         ttl_seconds: int = LIVEKIT_TOKEN_TTL_SECONDS,
     ) -> str:
         """Mint a 10-minute LiveKit JWT with ``canUpdateOwnMetadata = false``.
@@ -142,6 +146,10 @@ class LiveKitService:
             "seat_id": seat_id,
             "toast_active": "true" if toast_active else "false",
         }
+        if home_domain:
+            attributes["home_domain"] = home_domain.strip().lower()
+        if is_guest:
+            attributes["is_guest"] = "true"
         grants = livekit_api.VideoGrants(
             room_join=True,
             room=room_name,

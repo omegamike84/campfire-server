@@ -48,6 +48,8 @@ from campfire_server.db.models import (
     UserIdentityKey,
     UserKeyBackup,
     UserMfaBackupCode,
+    effective_username,
+    format_user_handle,
 )
 from campfire_server.pqc import (
     ARGON2_HASH_LEN,
@@ -74,7 +76,13 @@ from campfire_server.routers.schemas import (
     KeyBackupPublic,
     UserPublic,
 )
-from campfire_server.security.deps import STAFF_ROLES, AuthContext, get_current_auth, get_db
+from campfire_server.security.deps import (
+    STAFF_ROLES,
+    AuthContext,
+    ensure_not_guest,
+    get_current_auth,
+    get_db,
+)
 from campfire_server.security.rate_limit import (
     SlidingWindowRateLimiter,
     check_rate_limit,
@@ -373,12 +381,13 @@ def _user_to_public(user: User) -> UserPublic:
     has_avatar = bool(user.avatar_sha256)
     return UserPublic(
         id=user.id,
-        username=user.username,
+        username=effective_username(user),
         display_name=user.display_name,
         home_domain=user.home_domain,
-        handle=f"{user.username}@{user.home_domain}",
+        handle=format_user_handle(user),
         role=user.role,  # type: ignore[arg-type]
         is_bot=user.is_bot,
+        is_remote=bool(user.is_remote),
         has_avatar=has_avatar,
         avatar_sha256=user.avatar_sha256 if has_avatar else None,
         mfa_enabled=user.mfa_enabled,
@@ -877,7 +886,7 @@ async def login_challenge(
     user = (
         await db.execute(select(User).where(User.username == username_lower))
     ).scalar_one_or_none()
-    if user is not None and user.status == "active":
+    if user is not None and user.status == "active" and not user.is_remote:
         backup = await db.get(UserKeyBackup, user.id)
         kdf_params = (
             dict(backup.kdf_params_json) if backup is not None else dict(DEFAULT_KDF_PARAMS)
@@ -919,7 +928,7 @@ async def login(
         else _DUMMY_ARGON2_HASH
     )
     pw_ok = await verify_auth_secret_async(stored_hash, auth_secret)
-    if user is None or not pw_ok:
+    if user is None or user.is_remote or not pw_ok:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid username or credentials",
@@ -1116,6 +1125,13 @@ async def refresh_session(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Account is inactive or banned",
         )
+    if user.is_remote or user.role == "guest":
+        session_row.revoked_at = now
+        await db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Guest sessions are non-refreshable",
+        )
 
     revoked_device = (
         await db.execute(
@@ -1258,6 +1274,7 @@ async def delete_me(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> AccountDeleteResponse:
     """Permanently delete (anonymize & wipe credentials of) the caller's account."""
+    ensure_not_guest(auth, "Guests cannot delete accounts on this server")
     check_rate_limit(
         request,
         "auth_delete_me",
@@ -1266,6 +1283,7 @@ async def delete_me(
         extra_key=str(auth.user.id),
     )
     settings: Settings = request.app.state.settings
+    ensure_not_guest(auth, "Guests cannot configure recovery email on this server")
     auth_secret = decode_b64_bytes(
         payload.auth_secret_b64, field_name="auth_secret_b64", exact_len=ARGON2_HASH_LEN
     )
@@ -1712,7 +1730,7 @@ async def recovery_challenge(
         else _DUMMY_ARGON2_HASH
     )
     ok = await verify_auth_secret_async(stored_hash, recovery_secret)
-    if user is None or not ok or user.is_banned or user.status != "active":
+    if user is None or user.is_remote or not ok or user.is_banned or user.status != "active":
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid recovery credentials",
@@ -2199,6 +2217,7 @@ async def mfa_enroll(
         window_seconds=300,
         extra_key=str(auth.user.id),
     )
+    ensure_not_guest(auth, "Guests cannot enroll MFA on this server")
     settings: Settings = request.app.state.settings
     server_cfg = await db.get(ServerSettings, 1)
     issuer = server_cfg.community_name if server_cfg is not None else settings.community_name
@@ -2225,6 +2244,7 @@ async def mfa_confirm(
 ) -> MfaConfirmResponse:
     settings: Settings = request.app.state.settings
     _check_mfa_user_rate_limit(request, auth.user.id)
+    ensure_not_guest(auth, "Guests cannot enroll MFA on this server")
 
     user = auth.user
     if user.mfa_enabled:
@@ -2275,6 +2295,7 @@ async def mfa_disable(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> MfaDisableResponse:
     settings: Settings = request.app.state.settings
+    ensure_not_guest(auth, "Guests cannot modify MFA settings on this server")
     user = auth.user
     server_cfg = await db.get(ServerSettings, 1)
     if (
@@ -2345,6 +2366,7 @@ async def mfa_regenerate_backup_codes(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> MfaBackupCodesResponse:
     settings: Settings = request.app.state.settings
+    ensure_not_guest(auth, "Guests cannot modify MFA settings on this server")
     user = auth.user
     if not user.mfa_enabled:
         raise HTTPException(
@@ -2576,6 +2598,7 @@ async def set_recovery_email(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> EmailUpdateResponse:
     settings: Settings = request.app.state.settings
+    ensure_not_guest(auth, "Guests cannot configure recovery email on this server")
     normalized = _normalize_and_validate_email(payload.email)
     auth_secret = decode_b64_bytes(
         payload.auth_secret_b64, field_name="auth_secret_b64", exact_len=ARGON2_HASH_LEN
@@ -2630,6 +2653,7 @@ async def delete_recovery_email(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> Response:
     settings: Settings = request.app.state.settings
+    ensure_not_guest(auth, "Guests cannot configure recovery email on this server")
     auth_secret = decode_b64_bytes(
         payload.auth_secret_b64, field_name="auth_secret_b64", exact_len=ARGON2_HASH_LEN
     )

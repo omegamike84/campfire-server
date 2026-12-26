@@ -28,6 +28,7 @@ import weakref
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Final
+from uuid import UUID
 
 import argon2
 from argon2.low_level import Type as Argon2Type
@@ -126,6 +127,9 @@ RECOVERY_RESET_SIG_DOMAIN_V2: Final[bytes] = b"campfire-recovery-reset-v2|"
 CEK_ENVELOPE_AAD_PREFIX: Final[bytes] = b"campfire-cek-env-aad-v1|"
 CEK_ENVELOPE_SIG_DOMAIN: Final[bytes] = b"campfire-cek-env-sig-v1|"
 SERVER_SECRET_INFO_PREFIX: Final[bytes] = b"campfire-server-secret-v1|"
+FED_S2S_SIG_DOMAIN: Final[bytes] = b"campfire-fed-s2s-v1|"
+GUEST_PASSPORT_SIG_DOMAIN: Final[bytes] = b"campfire-guest-passport-v1|"
+FEDERATED_DM_NAMESPACE_UUID: Final[UUID] = UUID("6f4e6a9c-3b2a-4c11-9d8e-7a5b2c1d0e8f")
 
 
 class PqcError(Exception):
@@ -1655,6 +1659,20 @@ async def verify_plain_password_async(stored_hash: str, password: str) -> bool:
     async with _get_argon2_semaphore():
         return await loop.run_in_executor(
             _CRYPTO_EXECUTOR, verify_plain_password, stored_hash, password
+        )
+
+
+async def sig_sign_async(
+    ik_sig_priv: bytes,
+    message: bytes,
+    domain_prefix: bytes = MSG_SIG_DOMAIN,
+) -> bytes:
+    """Offload Hybrid ``Ed25519 + ML-DSA-65`` signing to the crypto executor."""
+    loop = asyncio.get_running_loop()
+    async with _get_sig_verify_semaphore():
+        return await loop.run_in_executor(
+            _CRYPTO_EXECUTOR,
+            functools.partial(sig_sign, ik_sig_priv, message, domain_prefix=domain_prefix),
         )
 
 

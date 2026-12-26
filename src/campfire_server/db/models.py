@@ -48,7 +48,13 @@ class ServerSettings(Base):
     """Singleton server configuration row (``id = 1``)."""
 
     __tablename__ = "server_settings"
-    __table_args__ = (CheckConstraint("id = 1", name="singleton_id"),)
+    __table_args__ = (
+        CheckConstraint("id = 1", name="singleton_id"),
+        CheckConstraint(
+            "dm_federation_policy IN ('local_only','peered_only','open')",
+            name="dm_federation_policy_valid",
+        ),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
     community_name: Mapped[str] = mapped_column(String(120), nullable=False)
@@ -91,6 +97,17 @@ class ServerSettings(Base):
     ai_agents_enabled: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=text("false")
     )
+    # Phase 8 federation kill-switch (safe default-deny: zero peers, peered_only DMs,
+    # and all channels local_only until explicitly opened by an admin)
+    federation_enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=text("true")
+    )
+    dm_federation_policy: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default="peered_only",
+        server_default=text("'peered_only'"),
+    )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
@@ -106,7 +123,7 @@ class User(Base):
     __tablename__ = "users"
     __table_args__ = (
         CheckConstraint(
-            "role IN ('owner','admin','moderator','member')",
+            "role IN ('owner','admin','moderator','member','guest')",
             name="role_valid",
         ),
         CheckConstraint(
@@ -114,19 +131,29 @@ class User(Base):
             name="status_valid",
         ),
         CheckConstraint(
-            "status IN ('pending_claim','deleted') OR is_bot = true OR password_hash IS NOT NULL",
+            "status IN ('pending_claim','deleted') OR is_bot = true OR is_remote = true "
+            "OR password_hash IS NOT NULL",
             name="password_hash_required_when_active",
         ),
         CheckConstraint(
-            "status IN ('pending_claim','deleted') OR is_bot = true OR recovery_salt IS NOT NULL",
+            "status IN ('pending_claim','deleted') OR is_bot = true OR is_remote = true "
+            "OR recovery_salt IS NOT NULL",
             name="recovery_salt_required_when_active",
         ),
         CheckConstraint(
-            "status IN ('pending_claim','deleted') OR is_bot = true "
+            "status IN ('pending_claim','deleted') OR is_bot = true OR is_remote = true "
             "OR recovery_auth_hash IS NOT NULL",
             name="recovery_auth_hash_required_when_active",
         ),
         CheckConstraint("username = lower(username)", name="username_lowercase"),
+        Index(
+            "uq_users_remote_identity",
+            "remote_username",
+            "home_domain",
+            unique=True,
+            postgresql_where=text("is_remote IS TRUE"),
+            sqlite_where=text("is_remote = 1"),
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
@@ -146,6 +173,10 @@ class User(Base):
     is_bot: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=text("false")
     )
+    is_remote: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    remote_username: Mapped[str | None] = mapped_column(String(64), nullable=True)
     mfa_enabled: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=text("false")
     )
@@ -163,6 +194,16 @@ class User(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
     )
+
+
+def effective_username(user: User) -> str:
+    """Return canonical display username (``remote_username`` for federated shadow users)."""
+    return user.remote_username or user.username
+
+
+def format_user_handle(user: User) -> str:
+    """Return canonical lowercase ``<username>@<home_domain>`` handle for ``user``."""
+    return f"{effective_username(user).lower()}@{user.home_domain.lower()}"
 
 
 class UserMfaBackupCode(Base):
@@ -1137,3 +1178,178 @@ class AiMemoryRequest(Base):
         DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
     )
     fulfilled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+# ---------------------------------------------------------------------------
+# Phase 8: Post-Quantum Trusted-Server Federation ("Campfire Portals" & DMs)
+# ---------------------------------------------------------------------------
+
+
+class FederatedPeer(Base):
+    """Explicitly pinned remote Campfire server peer and its guest capabilities."""
+
+    __tablename__ = "federated_peers"
+    __table_args__ = (
+        CheckConstraint("domain = lower(domain)", name="domain_lowercase"),
+        CheckConstraint("status IN ('peered','suspended')", name="status_valid"),
+        CheckConstraint("max_concurrent_guests >= 0", name="max_concurrent_guests_non_negative"),
+    )
+
+    domain: Mapped[str] = mapped_column(String(255), primary_key=True)
+    base_url: Mapped[str] = mapped_column(String(512), nullable=False)
+    community_name: Mapped[str] = mapped_column(String(120), nullable=False)
+    server_sig_public_key: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    fingerprint_sha384: Mapped[str] = mapped_column(String(96), nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="peered", server_default=text("'peered'")
+    )
+    allow_campfires: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    allow_text_channels: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    allow_stream_broadcast: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    max_concurrent_guests: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=4, server_default=text("4")
+    )
+    created_by: Mapped[UUID | None] = mapped_column(
+        _UUID, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    verified_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=_utcnow,
+        onupdate=_utcnow,
+        server_default=func.now(),
+    )
+
+
+class FederatedDomainRule(Base):
+    """Admin allow/block policy entry for federated DM/friend domains."""
+
+    __tablename__ = "federated_domain_rules"
+    __table_args__ = (
+        CheckConstraint("domain = lower(domain)", name="domain_lowercase"),
+        CheckConstraint("rule IN ('allow','block')", name="rule_valid"),
+    )
+
+    domain: Mapped[str] = mapped_column(String(255), primary_key=True)
+    rule: Mapped[str] = mapped_column(String(16), nullable=False)
+    reason_encrypted: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    created_by: Mapped[UUID | None] = mapped_column(
+        _UUID, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=_utcnow,
+        onupdate=_utcnow,
+        server_default=func.now(),
+    )
+
+
+class ChannelFederationPeer(Base):
+    """Allowlist mapping for ``federation_access = 'federated_allowlist'`` channels."""
+
+    __tablename__ = "channel_federation_peers"
+
+    channel_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("channels.id", ondelete="CASCADE"), primary_key=True
+    )
+    peer_domain: Mapped[str] = mapped_column(
+        String(255), ForeignKey("federated_peers.domain", ondelete="CASCADE"), primary_key=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+
+
+class FederatedGuestGrant(Base):
+    """Zero-history scoped channel grant for a visiting federated guest."""
+
+    __tablename__ = "federated_guest_grants"
+    __table_args__ = (
+        CheckConstraint("min_epoch >= 1", name="min_epoch_positive"),
+        Index("ix_federated_guest_grants_channel_id", "channel_id"),
+        Index("ix_federated_guest_grants_peer_domain", "peer_domain"),
+    )
+
+    user_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    channel_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("channels.id", ondelete="CASCADE"), primary_key=True
+    )
+    peer_domain: Mapped[str] = mapped_column(String(255), nullable=False)
+    min_epoch: Mapped[int] = mapped_column(Integer, nullable=False)
+    granted_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class FederationReplayNonce(Base):
+    """Atomic replay-protection cache for S2S request nonces and guest passport JTIs."""
+
+    __tablename__ = "federation_replay_nonces"
+    __table_args__ = (Index("ix_federation_replay_nonces_expires_at", "expires_at"),)
+
+    origin_domain: Mapped[str] = mapped_column(String(255), primary_key=True)
+    nonce: Mapped[str] = mapped_column(String(128), primary_key=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+
+
+class FederationDmOutbox(Base):
+    """Store-and-forward S2S delivery queue for federated friend requests & E2EE DM envelopes."""
+
+    __tablename__ = "federation_dm_outbox"
+    __table_args__ = (
+        CheckConstraint("status IN ('pending','delivered','failed')", name="status_valid"),
+        CheckConstraint("attempts >= 0", name="attempts_non_negative"),
+        CheckConstraint("max_attempts >= 1", name="max_attempts_positive"),
+        Index("ix_federation_dm_outbox_target_domain", "target_domain"),
+        Index("ix_federation_dm_outbox_next_attempt_at", "next_attempt_at"),
+    )
+
+    id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
+    target_domain: Mapped[str] = mapped_column(String(255), nullable=False)
+    endpoint_path: Mapped[str] = mapped_column(String(255), nullable=False)
+    payload_json: Mapped[dict[str, Any]] = mapped_column(_JSONB, nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="pending", server_default=text("'pending'")
+    )
+    attempts: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    max_attempts: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=8, server_default=text("8")
+    )
+    next_attempt_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+    last_error: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=_utcnow,
+        onupdate=_utcnow,
+        server_default=func.now(),
+    )

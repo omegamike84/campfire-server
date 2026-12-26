@@ -294,3 +294,124 @@ def validate_provider_endpoint_url(
         resolve_dns=resolve_dns,
     )
     return normalized
+
+
+def validate_and_resolve_federation_url(
+    url: str,
+    *,
+    allowlist: tuple[str, ...] | set[str] | frozenset[str] = (),
+    resolve_dns: bool = True,
+) -> tuple[str, tuple[str, ...]]:
+    """Validate an outbound federation peer URL and return ``(normalized_url, resolved_ips)``.
+
+    - Requires ``https://`` by default.
+    - Forbids userinfo (``user:pass@``), fragments (``#``), control chars, non-HTTP(S) schemes.
+    - Blocks loopback, private, CGNAT (``100.64.0.0/10``), link-local, multicast, reserved,
+      unspecified, and cloud metadata IPs on both literal (including obfuscated IPv4) and
+      resolved DNS answers.
+    - Permits ``http://`` and private/loopback hosts ONLY when the normalized hostname is
+      explicitly in ``allowlist``. Cloud metadata and link-local remain blocked even when
+      allowlisted.
+    """
+    if not isinstance(url, str):
+        raise SsrfValidationError("Federation URL must be a string")
+    raw = url.strip()
+    if not raw:
+        raise SsrfValidationError("Federation URL cannot be empty")
+    if _has_control_or_whitespace(raw):
+        raise SsrfValidationError(
+            "Federation URL must not contain control characters or whitespace"
+        )
+    if "#" in raw:
+        raise SsrfValidationError("Federation URL must not contain fragments (#)")
+
+    try:
+        parsed = urlsplit(raw)
+    except ValueError as exc:
+        raise SsrfValidationError("Federation URL is malformed") from exc
+
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
+        raise SsrfValidationError("Federation URL must use https:// (or allowlisted http://)")
+    if parsed.fragment:
+        raise SsrfValidationError("Federation URL must not contain fragments (#)")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise SsrfValidationError("Federation URL must not contain userinfo credentials")
+
+    raw_host = parsed.hostname
+    if not raw_host:
+        raise SsrfValidationError("Federation URL must specify a hostname")
+
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise SsrfValidationError("Federation URL contains an invalid port") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise SsrfValidationError("Federation URL port must be between 1 and 65535")
+
+    norm_host = _normalize_hostname(raw_host)
+    if not norm_host:
+        raise SsrfValidationError("Federation URL must specify a valid hostname")
+
+    norm_allowlist = {_normalize_hostname(h) for h in allowlist if _normalize_hostname(h)}
+    is_allowlisted = norm_host in norm_allowlist
+
+    if scheme == "http" and not is_allowlisted:
+        raise SsrfValidationError(
+            "Plaintext http:// federation URLs are forbidden except for allowlisted hosts"
+        )
+
+    resolved_ips: list[str] = []
+    literal_ip = _parse_literal_ip(norm_host)
+    if literal_ip is not None:
+        unwrapped = _unwrap_ip(literal_ip)
+        if unwrapped in _CLOUD_METADATA_IPS:
+            raise SsrfValidationError(f"Federation IP {unwrapped} is blocked (cloud metadata)")
+        _check_ip_allowed(literal_ip, allow_private=is_allowlisted)
+        formatted_host = (
+            f"[{literal_ip}]"
+            if isinstance(literal_ip, ipaddress.IPv6Address)
+            else str(literal_ip)
+        )
+        resolved_ips.append(str(unwrapped))
+    else:
+        is_localhost = norm_host == "localhost" or norm_host.endswith(".localhost")
+        if is_localhost and not is_allowlisted:
+            raise SsrfValidationError("Federation hostname 'localhost' is blocked")
+        if resolve_dns:
+            lookup_port = port if port is not None else (443 if scheme == "https" else 80)
+            try:
+                infos = socket.getaddrinfo(norm_host, lookup_port, type=socket.SOCK_STREAM)
+            except socket.gaierror as exc:
+                raise SsrfValidationError(
+                    f"Could not resolve federation hostname '{norm_host}'"
+                ) from exc
+            if not infos:
+                raise SsrfValidationError(
+                    f"Federation hostname '{norm_host}' resolved to no addresses"
+                )
+            seen_ips: set[str] = set()
+            for info in infos:
+                sockaddr = info[4]
+                if not sockaddr:
+                    continue
+                ip_text = str(sockaddr[0]).split("%", 1)[0]
+                resolved_ip = _parse_literal_ip(ip_text)
+                if resolved_ip is None:
+                    raise SsrfValidationError(
+                        f"Federation hostname '{norm_host}' resolved to an invalid IP"
+                    )
+                _check_ip_allowed(resolved_ip, allow_private=is_allowlisted)
+                canon = str(_unwrap_ip(resolved_ip))
+                if canon not in seen_ips:
+                    seen_ips.add(canon)
+                    resolved_ips.append(canon)
+            if not resolved_ips:
+                raise SsrfValidationError(
+                    f"Federation hostname '{norm_host}' resolved to no valid addresses"
+                )
+        formatted_host = norm_host
+
+    netloc = f"{formatted_host}:{port}" if port is not None else formatted_host
+    normalized = urlunsplit((scheme, netloc, parsed.path, parsed.query, ""))
+    return normalized, tuple(resolved_ips)

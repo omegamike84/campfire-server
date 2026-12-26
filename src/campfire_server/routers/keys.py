@@ -16,11 +16,14 @@ from campfire_server.db.models import (
     BotChannelGrant,
     Channel,
     ChannelMember,
+    FederatedGuestGrant,
     ModerationLog,
     Session,
     User,
     UserIdentityKey,
+    effective_username,
 )
+from campfire_server.federation.service import can_guest_access_channel
 from campfire_server.pqc import (
     HYBRID_KEM_PUB_LEN,
     HYBRID_SIG_LEN,
@@ -32,6 +35,7 @@ from campfire_server.routers.schemas import ChannelDeviceKeyPublic, DeviceKeyPub
 from campfire_server.security.deps import (
     AuthContext,
     check_moderation_hierarchy,
+    ensure_not_guest,
     ensure_staff_mfa_enrolled,
     get_current_auth,
     get_current_auth_allow_unregistered_bot,
@@ -103,6 +107,7 @@ async def register_device(
     auth: AuthContext = Depends(get_current_auth_allow_unregistered_bot),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> DeviceKeyPublic:
+    ensure_not_guest(auth, "Guests cannot register devices")
     check_rate_limit(
         request,
         "keys_register_device",
@@ -199,6 +204,7 @@ async def list_my_devices_me(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> list[MyDevicePublic]:
     """List all devices (active and revoked) belonging to the authenticated user."""
+    ensure_not_guest(auth, "Guests cannot manage devices")
     stmt = (
         select(UserIdentityKey)
         .where(UserIdentityKey.user_id == auth.user.id)
@@ -224,6 +230,7 @@ async def list_my_devices(
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> list[DeviceKeyPublic]:
+    ensure_not_guest(auth, "Guests cannot manage devices")
     stmt = select(UserIdentityKey).where(UserIdentityKey.user_id == auth.user.id)
     if not include_revoked:
         stmt = stmt.where(UserIdentityKey.revoked_at.is_(None))
@@ -363,6 +370,7 @@ async def revoke_device(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> DeviceRevokeResponse:
     """Revoke a device owned by the caller, or (as admin/owner) another user's device."""
+    ensure_not_guest(auth, "Guests cannot revoke devices")
     row = (
         await db.execute(
             select(UserIdentityKey).where(UserIdentityKey.device_id == device_id)
@@ -406,6 +414,7 @@ async def revoke_my_device(
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> Response:
+    ensure_not_guest(auth, "Guests cannot revoke devices")
     row = (
         await db.execute(
             select(UserIdentityKey).where(
@@ -475,6 +484,13 @@ async def get_channel_keys(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Bot is not granted access to this channel",
             )
+    if (auth.role == "guest" or auth.user.is_remote) and not await can_guest_access_channel(
+        db, auth.user, channel
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Guest access to this channel is not permitted",
+        )
     if channel.is_private or channel.type == "dm":
         if not auth.user.is_bot:
             membership = await db.get(ChannelMember, (channel.id, auth.user.id))
@@ -497,7 +513,7 @@ async def get_channel_keys(
                 | (User.is_bot.is_(True) & User.id.in_(granted_bot_subq))
             )
         stmt = (
-            select(UserIdentityKey, User.username, User.is_bot)
+            select(UserIdentityKey, User)
             .join(User, User.id == UserIdentityKey.user_id)
             .where(
                 user_filter,
@@ -511,11 +527,20 @@ async def get_channel_keys(
         granted_bot_subq = select(BotChannelGrant.bot_user_id).where(
             BotChannelGrant.channel_id == channel.id
         )
+        now_utc = datetime.now(UTC)
+        granted_guest_subq = select(FederatedGuestGrant.user_id).where(
+            FederatedGuestGrant.channel_id == channel.id,
+            FederatedGuestGrant.expires_at > now_utc,
+        )
         stmt = (
-            select(UserIdentityKey, User.username, User.is_bot)
+            select(UserIdentityKey, User)
             .join(User, User.id == UserIdentityKey.user_id)
             .where(
-                User.is_bot.is_(False) | User.id.in_(granted_bot_subq),
+                (
+                    (User.is_bot.is_(False) & User.is_remote.is_(False))
+                    | (User.is_bot.is_(True) & User.id.in_(granted_bot_subq))
+                    | (User.is_remote.is_(True) & User.id.in_(granted_guest_subq))
+                ),
                 User.is_banned.is_(False),
                 User.status == "active",
                 UserIdentityKey.revoked_at.is_(None),
@@ -532,14 +557,16 @@ async def get_channel_keys(
     return [
         ChannelDeviceKeyPublic(
             user_id=key.user_id,
-            username=username,
+            username=effective_username(user),
             device_id=key.device_id,
             ik_sig_pub=b64_encode(key.ik_sig_pub),
             dk_kem_pub=b64_encode(key.dk_kem_pub),
             device_self_sig=b64_encode(key.device_self_sig),
             fingerprint_sha384=key.fingerprint_sha384,
-            is_bot=bool(is_bot),
+            is_bot=bool(user.is_bot),
+            home_domain=user.home_domain.lower(),
+            is_guest=bool(user.is_remote or user.role == "guest"),
         )
-        for key, username, is_bot in rows
+        for key, user in rows
         if str(key.user_id).lower() not in excluded_ids
     ]

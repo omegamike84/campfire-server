@@ -42,7 +42,7 @@
 	}
 
 	@api_paths {
-		path /api/* /healthz
+		path /api/* /healthz /.well-known/campfire-server
 	}
 	handle @api_paths {
 		request_body {

@@ -18,11 +18,17 @@ from campfire_server.db.models import (
     AccountClaimToken,
     Channel,
     ChannelMember,
+    FederatedPeer,
     ModerationLog,
     ServerSettings,
     Session,
     User,
     UserIdentityKey,
+    format_user_handle,
+)
+from campfire_server.federation.service import (
+    get_active_guest_grant,
+    revoke_guest_channel_grant,
 )
 from campfire_server.rooms.livekit_service import (
     LIVEKIT_TOKEN_TTL_SECONDS,
@@ -278,6 +284,46 @@ async def join_channel(
             detail="You were recently kicked from this channel and cannot rejoin yet",
         )
     device_key = await require_active_device(db, auth.user.id, auth.device_id)
+    is_guest = bool(auth.role == "guest" or auth.user.is_remote)
+    home_domain = auth.user.home_domain.strip().lower()
+    if is_guest:
+        grant = await get_active_guest_grant(db, auth.user.id, channel.id)
+        if grant is None:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Active guest grant required; call guest/enter first",
+            )
+        peer = await db.get(FederatedPeer, home_domain)
+        if peer is None or peer.status != "peered":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Peer server is no longer trusted",
+            )
+        current_occupants = room_state.occupant_ids(channel.id)
+        if str(auth.user.id).lower() not in current_occupants:
+            occ_uuids: list[UUID] = []
+            for raw_uid in current_occupants:
+                try:
+                    occ_uuids.append(UUID(raw_uid))
+                except ValueError:
+                    continue
+            peer_guest_count = 0
+            if occ_uuids:
+                occ_rows = (
+                    await db.execute(
+                        select(User.id).where(
+                            User.id.in_(occ_uuids),
+                            User.is_remote.is_(True),
+                            User.home_domain == home_domain,
+                        )
+                    )
+                ).scalars().all()
+                peer_guest_count = len(occ_rows)
+            if peer_guest_count >= int(peer.max_concurrent_guests):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="peer_guest_limit_reached",
+                )
     avatar_recipe_str = _compact_avatar_recipe_json(
         payload.avatar_recipe if payload is not None else None
     )
@@ -334,6 +380,8 @@ async def join_channel(
             avatar_recipe=avatar_recipe_str,
             seat_id="",
             toast_active=False,
+            home_domain=home_domain,
+            is_guest=is_guest,
             ttl_seconds=LIVEKIT_TOKEN_TTL_SECONDS,
         )
     except LiveKitNotConfiguredError as exc:
@@ -378,8 +426,47 @@ async def leave_channel(
     ch_id = channel.id
     max_occupants = channel.max_occupants
     user_id = auth.user.id
+    is_guest = bool(auth.role == "guest" or auth.user.is_remote)
+    guest_had_grant = False
+    guest_epoch = int(channel.current_key_epoch)
+    guest_handle = format_user_handle(auth.user) if is_guest else ""
+    guest_domain = auth.user.home_domain.lower() if is_guest else ""
+    if is_guest:
+        guest_had_grant, guest_epoch = await revoke_guest_channel_grant(
+            db, user_id=user_id, channel=channel, reason="guest_left"
+        )
+        await db.commit()
     # Release DB connection before WS fan-out.
     await db.close()
+
+    if is_guest:
+        ws_hub.revoke_guest_channel(user_id, ch_id)
+        if guest_had_grant:
+            await ws_hub.broadcast_channel(
+                ch_id,
+                member_ids,
+                "guest_left",
+                {
+                    "channel_id": str(ch_id),
+                    "user_id": str(user_id),
+                    "handle": guest_handle,
+                    "home_domain": guest_domain,
+                },
+            )
+            await ws_hub.broadcast_channel(
+                ch_id,
+                member_ids,
+                "cek_rotation_required",
+                {
+                    "channel_id": str(ch_id),
+                    "current_epoch": guest_epoch,
+                    "next_epoch": guest_epoch + 1,
+                    "reason": "guest_left",
+                    "excluded_user_id": str(user_id),
+                    "excluded_device_id": None,
+                },
+                exclude_user_id=user_id,
+            )
 
     result = await room_state.mark_left(ch_id, user_id)
     if result.released_surface_id is not None:
@@ -804,6 +891,13 @@ async def kick_member(
                 ChannelMember.user_id == target_id,
             )
         )
+    if target.is_remote or target.role == "guest":
+        await revoke_guest_channel_grant(
+            db,
+            user_id=target_id,
+            channel=channel,
+            reason="guest_kicked",
+        )
 
     await db.execute(
         update(Channel)
@@ -1140,6 +1234,13 @@ async def start_stream(
     )
     req = payload or StartStreamRequest()
     channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    if auth.role == "guest" or auth.user.is_remote:
+        peer = await db.get(FederatedPeer, auth.user.home_domain.strip().lower())
+        if peer is None or peer.status != "peered" or not peer.allow_stream_broadcast:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="guest_stream_broadcast_forbidden",
+            )
     if channel.type not in ("video", "campfire"):
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -1336,6 +1437,13 @@ async def stop_stream(
         extra_key=str(auth.user.id),
     )
     channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    if auth.role == "guest" or auth.user.is_remote:
+        peer = await db.get(FederatedPeer, auth.user.home_domain.strip().lower())
+        if peer is None or peer.status != "peered" or not peer.allow_stream_broadcast:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="guest_stream_broadcast_forbidden",
+            )
     if channel.type not in ("video", "campfire"):
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,

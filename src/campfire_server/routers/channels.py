@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Annotated
 from uuid import UUID
 
@@ -25,9 +25,20 @@ from campfire_server.db.models import (
     ChannelKeyEpoch,
     ChannelMember,
     CustomJukeboxTrack,
+    DmParticipant,
+    DmThread,
+    FederatedGuestGrant,
     ServerSettings,
     User,
     UserIdentityKey,
+    effective_username,
+)
+from campfire_server.federation.service import (
+    can_guest_access_channel,
+    enqueue_federation_outbox,
+    flush_federation_outbox,
+    get_active_guest_grant,
+    list_guest_accessible_channels,
 )
 from campfire_server.pqc import (
     AES256GCM_NONCE_LEN,
@@ -52,6 +63,7 @@ from campfire_server.security.deps import (
     STAFF_ROLES,
     AuthContext,
     check_moderation_hierarchy,
+    ensure_not_guest,
     ensure_staff_mfa_enrolled,
     get_current_auth,
     get_db,
@@ -338,6 +350,8 @@ async def ensure_channel_access(
     if is_bot is None:
         user = await db.get(User, user_id)
         is_bot = bool(user is not None and user.is_bot)
+    else:
+        user = None
     if is_bot:
         if channel.type == "dm":
             raise HTTPException(
@@ -349,6 +363,15 @@ async def ensure_channel_access(
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Bot is not granted access to this channel",
+            )
+        return channel
+    if user is None:
+        user = await db.get(User, user_id)
+    if user is not None and (user.is_remote or user.role == "guest"):
+        if not await can_guest_access_channel(db, user, channel):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Guest access to this channel is not permitted",
             )
         return channel
     if channel.is_private or channel.type == "dm":
@@ -400,6 +423,9 @@ async def list_channels(
             )
             .order_by(Channel.position.asc(), Channel.created_at.asc())
         )
+        rows = (await db.execute(stmt)).scalars().all()
+    elif auth.role == "guest" or auth.user.is_remote:
+        rows = await list_guest_accessible_channels(db, auth.user)
     else:
         member_channel_ids = select(ChannelMember.channel_id).where(
             ChannelMember.user_id == auth.user.id
@@ -412,7 +438,7 @@ async def list_channels(
             )
             .order_by(Channel.position.asc(), Channel.created_at.asc())
         )
-    rows = (await db.execute(stmt)).scalars().all()
+        rows = (await db.execute(stmt)).scalars().all()
     row_ids = [row.id for row in rows]
     bots_by_channel = await _load_channel_bots_map(db, row_ids)
     ai_agents_by_channel = await _load_channel_ai_agents_map(db, row_ids)
@@ -1288,6 +1314,7 @@ async def create_channel_epoch(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="sender_device_id must match the authenticated device",
         )
+    ensure_not_guest(auth, "Guests cannot create channel key epochs")
     channel = await ensure_channel_access(db, channel_id, auth.user.id)
     if channel.type == "dm":
         await ensure_dm_not_blocked(db, channel, auth.user.id)
@@ -1396,6 +1423,7 @@ async def upload_cek_envelopes(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="sender_device_id must match the authenticated device",
         )
+    ensure_not_guest(auth, "Guests cannot upload channel key envelopes")
     channel = await ensure_channel_access(db, channel_id, auth.user.id)
     if channel.type == "dm":
         await ensure_dm_not_blocked(db, channel, auth.user.id)
@@ -1560,6 +1588,51 @@ async def upload_cek_envelopes(
                         detail="Bot recipient is not granted access to this channel",
                     )
 
+    # Zero-history floor for visiting federated guests: reject wrapping below min_epoch
+    # or for guests without an active channel grant.
+    all_rec_user_ids = {row.user_id for row in recipient_keys_by_device.values()}
+    guest_rec_ids = set(
+        (
+            await db.execute(
+                select(User.id).where(
+                    User.id.in_(all_rec_user_ids),
+                    (User.is_remote.is_(True)) | (User.role == "guest"),
+                )
+            )
+        ).scalars().all()
+    )
+    if guest_rec_ids and channel.type != "dm":
+        now_utc = datetime.now(UTC)
+        grant_rows = (
+            await db.execute(
+                select(FederatedGuestGrant).where(
+                    FederatedGuestGrant.channel_id == channel.id,
+                    FederatedGuestGrant.user_id.in_(guest_rec_ids),
+                )
+            )
+        ).scalars().all()
+        grants_by_uid = {g.user_id: g for g in grant_rows}
+        for rec_id in recipient_device_ids:
+            rec_uid = recipient_keys_by_device[rec_id].user_id
+            if rec_uid not in guest_rec_ids:
+                continue
+            grant = grants_by_uid.get(rec_uid)
+            if grant is None or grant.expires_at.replace(
+                tzinfo=UTC if grant.expires_at.tzinfo is None else grant.expires_at.tzinfo
+            ) <= now_utc:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Guest recipient does not have an active grant for this channel",
+                )
+            if payload.epoch < int(grant.min_epoch):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=(
+                        f"Cannot wrap envelope for guest at epoch {payload.epoch} "
+                        f"below guest min_epoch {grant.min_epoch}"
+                    ),
+                )
+
     # Bulk query 3: reject duplicates already stored for (channel_id, epoch).
     existing_rec_rows = (
         await db.execute(
@@ -1618,6 +1691,67 @@ async def upload_cek_envelopes(
     ]
 
     db.add_all(to_insert)
+    fed_outbox_ids: set[UUID] = set()
+    if channel.type == "dm":
+        remote_peer = (
+            await db.execute(
+                select(User)
+                .join(DmParticipant, DmParticipant.user_id == User.id)
+                .join(DmThread, DmThread.id == DmParticipant.dm_thread_id)
+                .where(
+                    DmParticipant.dm_thread_id == channel.id,
+                    DmThread.is_group.is_(False),
+                    User.id != auth.user.id,
+                    User.is_remote.is_(True),
+                )
+            )
+        ).scalar_one_or_none()
+        if remote_peer is not None:
+            caller_keys = (
+                await db.execute(
+                    select(UserIdentityKey).where(
+                        UserIdentityKey.user_id == auth.user.id,
+                        UserIdentityKey.revoked_at.is_(None),
+                    )
+                )
+            ).scalars().all()
+            devices_payload = [
+                {
+                    "device_id": str(k.device_id),
+                    "ik_sig_pub": b64_encode(k.ik_sig_pub),
+                    "dk_kem_pub": b64_encode(k.dk_kem_pub),
+                    "device_self_sig": b64_encode(k.device_self_sig),
+                    "fingerprint_sha384": k.fingerprint_sha384,
+                }
+                for k in caller_keys
+            ]
+            for rec_id, kem_ct, wrapped_cek, sender_sig, _ in decoded_items:
+                if recipient_keys_by_device[rec_id].user_id != remote_peer.id:
+                    continue
+                ob_row = await enqueue_federation_outbox(
+                    db,
+                    target_domain=remote_peer.home_domain.lower(),
+                    endpoint_path="/api/v1/federation/dm/deliver",
+                    payload={
+                        "kind": "cek_envelope",
+                        "dm_id": str(channel.id),
+                        "epoch": int(payload.epoch),
+                        "from_user_id": str(auth.user.id),
+                        "from_username": auth.user.username.lower(),
+                        "from_domain": auth.user.home_domain.lower(),
+                        "from_display_name": auth.user.display_name,
+                        "avatar_sha256": auth.user.avatar_sha256,
+                        "to_username": effective_username(remote_peer).lower(),
+                        "sender_device_id": str(payload.sender_device_id),
+                        "recipient_device_id": str(rec_id),
+                        "kem_ciphertext": b64_encode(kem_ct),
+                        "wrapped_cek": b64_encode(wrapped_cek),
+                        "sender_sig": b64_encode(sender_sig),
+                        "rotation_reason": epoch_row.rotation_reason,
+                        "devices": devices_payload,
+                    },
+                )
+                fed_outbox_ids.add(ob_row.id)
     try:
         await db.commit()
     except IntegrityError as exc:
@@ -1626,6 +1760,19 @@ async def upload_cek_envelopes(
             status_code=status.HTTP_409_CONFLICT,
             detail="One or more envelopes already exist for this epoch",
         ) from exc
+    if fed_outbox_ids and getattr(request.app.state, "db_session_factory", None):
+        await db.close()
+        try:
+            await flush_federation_outbox(
+                request.app.state,
+                request.app.state.db_session_factory,
+                only_ids=fed_outbox_ids,
+            )
+        except Exception as exc:
+            logger.debug(
+                "best-effort federated CEK envelope flush deferred",
+                extra={"error": type(exc).__name__},
+            )
     return UploadEnvelopesResponse(
         channel_id=channel.id,
         epoch=payload.epoch,
@@ -1643,6 +1790,17 @@ async def get_my_envelopes(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> list[EnvelopePublic]:
     channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    guest_min_epoch: int | None = None
+    if auth.role == "guest" or auth.user.is_remote:
+        grant = await get_active_guest_grant(db, auth.user.id, channel.id)
+        if grant is None:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Active guest grant required to fetch channel key envelopes",
+            )
+        guest_min_epoch = int(grant.min_epoch)
+        if epoch is not None and (epoch < guest_min_epoch or epoch != channel.current_key_epoch):
+            return []
     target_device_id = device_id or auth.device_id
 
     # Enforce that callers can only fetch envelopes addressed to their own device.
@@ -1675,6 +1833,11 @@ async def get_my_envelopes(
             ChannelKeyEnvelope.recipient_device_id == target_device_id,
         )
     )
+    if guest_min_epoch is not None:
+        stmt = stmt.where(
+            ChannelKeyEnvelope.epoch >= guest_min_epoch,
+            ChannelKeyEnvelope.epoch == channel.current_key_epoch,
+        )
     if epoch is not None:
         stmt = stmt.where(ChannelKeyEnvelope.epoch == epoch)
     elif since_epoch is not None:

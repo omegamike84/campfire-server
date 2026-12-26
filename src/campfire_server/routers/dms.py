@@ -27,6 +27,16 @@ from campfire_server.db.models import (
     Message,
     User,
     UserIdentityKey,
+    effective_username,
+    format_user_handle,
+)
+from campfire_server.federation.crypto import (
+    make_federated_dm_id,
+    make_federated_dm_pair_key,
+)
+from campfire_server.federation.service import (
+    check_dm_domain_allowed,
+    fetch_and_sync_remote_user,
 )
 from campfire_server.pqc import AES256GCM_NONCE_LEN, AES256GCM_TAG_LEN
 from campfire_server.routers.friends import (
@@ -35,7 +45,13 @@ from campfire_server.routers.friends import (
     parse_canonical_handle,
 )
 from campfire_server.routers.schemas import ChannelDeviceKeyPublic
-from campfire_server.security.deps import AuthContext, ensure_not_bot, get_current_auth, get_db
+from campfire_server.security.deps import (
+    AuthContext,
+    ensure_not_bot,
+    ensure_not_guest,
+    get_current_auth,
+    get_db,
+)
 from campfire_server.security.rate_limit import check_rate_limit
 from campfire_server.security.tokens import b64_encode, decode_b64_bytes
 from campfire_server.ws_hub import AppWsHub
@@ -149,12 +165,12 @@ def _build_dm_peer(peer: User, ws_hub: AppWsHub | None, *, hide_presence: bool) 
         presence = ws_hub.get_presence(peer.id) if ws_hub is not None else "offline"
     return DmPeerSummary(
         id=peer.id,
-        username=peer.username,
-        handle=format_handle(peer.username, peer.home_domain),
+        username=effective_username(peer),
+        handle=format_user_handle(peer),
         display_name=peer.display_name,
         has_avatar=has_avatar,
         avatar_sha256=peer.avatar_sha256 if has_avatar else None,
-        presence=presence,
+        presence=presence if not peer.is_remote else None,
     )
 
 
@@ -277,6 +293,7 @@ async def list_dms(
 ) -> list[DmThreadPublic]:
     """List the caller's active 1:1 and Group DM threads (hides blocked peer presence)."""
     ensure_not_bot(auth, "Bots cannot use direct message endpoints")
+    ensure_not_guest(auth, "Guests cannot use direct message endpoints")
     rows = (
         await db.execute(
             select(
@@ -392,6 +409,7 @@ async def create_or_get_dm(
 ) -> DmThreadPublic:
     """Idempotently create or fetch a 1:1 local E2EE DM thread."""
     ensure_not_bot(auth, "Bots cannot use direct message endpoints")
+    ensure_not_guest(auth, "Guests cannot use direct message endpoints")
     check_rate_limit(
         request,
         "dm_create",
@@ -412,23 +430,39 @@ async def create_or_get_dm(
     if payload.peer_handle is not None:
         username, domain, _ = parse_canonical_handle(payload.peer_handle, local_domain)
         if domain != local_domain:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="federated_dms_not_enabled",
+            allowed, deny_reason = await check_dm_domain_allowed(db, domain)
+            if not allowed:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=deny_reason or "federated_dms_disabled",
+                )
+            peer, _ = await fetch_and_sync_remote_user(
+                request,
+                db,
+                remote_username=username,
+                remote_domain=domain,
             )
-        peer = (
-            await db.execute(select(User).where(User.username == username))
-        ).scalar_one_or_none()
-        if peer is None or peer.status != "active" or peer.is_banned:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="User not found",
-            )
-        if payload.peer_user_id is not None and peer.id != payload.peer_user_id:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="peer_user_id and peer_handle do not refer to the same user",
-            )
+            if payload.peer_user_id is not None and peer.id != payload.peer_user_id:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="peer_user_id and peer_handle do not refer to the same user",
+                )
+        else:
+            peer = (
+                await db.execute(
+                    select(User).where(User.username == username, User.is_remote.is_(False))
+                )
+            ).scalar_one_or_none()
+            if peer is None or peer.status != "active" or peer.is_banned:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="User not found",
+                )
+            if payload.peer_user_id is not None and peer.id != payload.peer_user_id:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="peer_user_id and peer_handle do not refer to the same user",
+                )
     else:
         assert payload.peer_user_id is not None
         peer = await db.get(User, payload.peer_user_id)
@@ -454,8 +488,45 @@ async def create_or_get_dm(
             detail="Unable to interact with this user",
         )
 
+    is_federated_dm = bool(peer.is_remote)
+    if is_federated_dm:
+        allowed, deny_reason = await check_dm_domain_allowed(db, peer.home_domain)
+        if not allowed:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=deny_reason or "federated_dms_disabled",
+            )
+        # Anti-spam gate: require accepted friendship or existing pending edge.
+        peer_canonical = format_user_handle(peer)
+        friend_edge = (
+            await db.execute(
+                select(Friendship).where(
+                    Friendship.user_id == auth.user.id,
+                    Friendship.peer_handle == peer_canonical,
+                )
+            )
+        ).scalar_one_or_none()
+        if friend_edge is None or friend_edge.status not in (
+            "accepted",
+            "pending_in",
+            "pending_out",
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="friend_acceptance_required",
+            )
+
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
-    pair_key = make_dm_pair_key(auth.user.id, peer.id)
+    caller = await db.get(User, auth.user.id)
+    assert caller is not None
+    caller_handle = format_handle(caller.username, caller.home_domain)
+    peer_handle = format_user_handle(peer)
+    if is_federated_dm:
+        pair_key = make_federated_dm_pair_key(caller_handle, peer_handle)
+        dm_id = make_federated_dm_id(caller_handle, peer_handle)
+    else:
+        pair_key = make_dm_pair_key(auth.user.id, peer.id)
+        dm_id = uuid4()
 
     existing = (
         await db.execute(select(DmThread).where(DmThread.pair_key == pair_key))
@@ -464,11 +535,6 @@ async def create_or_get_dm(
         response.status_code = status.HTTP_200_OK
         return await _load_dm_summary_for_user(db, existing.id, auth.user.id, ws_hub)
 
-    caller = await db.get(User, auth.user.id)
-    assert caller is not None
-    caller_handle = format_handle(caller.username, caller.home_domain)
-    peer_handle = format_handle(peer.username, peer.home_domain)
-    dm_id = uuid4()
     short = pair_key.replace(":", "")[:12]
 
     channel = Channel(
@@ -531,6 +597,7 @@ async def create_group_dm(
 ) -> DmThreadPublic:
     """Create a zero-plaintext E2EE Group DM thread with 3..16 local active members."""
     ensure_not_bot(auth, "Bots cannot use direct message endpoints")
+    ensure_not_guest(auth, "Guests cannot use direct message endpoints")
     check_rate_limit(
         request,
         "group_dm_create",
@@ -572,6 +639,11 @@ async def create_group_dm(
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Cannot add bot accounts to a group DM",
+            )
+        if u.is_remote:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="federated_group_dms_not_supported",
             )
 
     all_ids = [auth.user.id, *unique_other_ids]
@@ -632,6 +704,7 @@ async def add_group_dm_member(
 ) -> DmThreadPublic:
     """Add a member to an E2EE Group DM (owner only, max 16, triggers CEK rotation)."""
     ensure_not_bot(auth, "Bots cannot use direct message endpoints")
+    ensure_not_guest(auth, "Guests cannot use direct message endpoints")
     channel = await db.get(Channel, dm_id)
     dm_thread = (
         await db.execute(select(DmThread).where(DmThread.id == dm_id).with_for_update())
@@ -684,6 +757,11 @@ async def add_group_dm_member(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Cannot add bot accounts to a group DM",
+        )
+    if target.is_remote:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="federated_group_dms_not_supported",
         )
     if await _load_blocked_peer_ids(db, payload.user_id, list(existing_ids)):
         raise HTTPException(
@@ -742,6 +820,7 @@ async def remove_group_dm_member(
 ) -> Response:
     """Leave a group DM (self) or kick a member (owner only); transfers ownership if needed."""
     ensure_not_bot(auth, "Bots cannot use direct message endpoints")
+    ensure_not_guest(auth, "Guests cannot use direct message endpoints")
     channel = await db.get(Channel, dm_id)
     dm_thread = (
         await db.execute(select(DmThread).where(DmThread.id == dm_id).with_for_update())
@@ -858,6 +937,7 @@ async def update_group_dm(
 ) -> DmThreadPublic:
     """Update encrypted group DM name (owner only)."""
     ensure_not_bot(auth, "Bots cannot use direct message endpoints")
+    ensure_not_guest(auth, "Guests cannot use direct message endpoints")
     channel = await db.get(Channel, dm_id)
     dm_thread = await db.get(DmThread, dm_id)
     if channel is None or channel.type != "dm" or dm_thread is None:
@@ -911,11 +991,13 @@ async def update_group_dm(
 @router.get("/{dm_id}/keys", response_model=list[ChannelDeviceKeyPublic])
 async def get_dm_keys(
     dm_id: UUID,
+    request: Request,
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> list[ChannelDeviceKeyPublic]:
     """Return active PQ device keys for DM participants (strictly no admin override)."""
     ensure_not_bot(auth, "Bots cannot use direct message endpoints")
+    ensure_not_guest(auth, "Guests cannot use direct message endpoints")
     channel = await db.get(Channel, dm_id)
     if channel is None or channel.type != "dm":
         raise HTTPException(
@@ -930,9 +1012,32 @@ async def get_dm_keys(
             detail="Not a participant in this DM thread",
         )
 
+    # Refresh remote participant device keys via S2S when possible.
+    remote_parts = (
+        await db.execute(
+            select(User)
+            .join(DmParticipant, DmParticipant.user_id == User.id)
+            .where(
+                DmParticipant.dm_thread_id == dm_id,
+                User.is_remote.is_(True),
+            )
+        )
+    ).scalars().all()
+    for rp in remote_parts:
+        try:
+            await fetch_and_sync_remote_user(
+                request,
+                db,
+                remote_username=effective_username(rp),
+                remote_domain=rp.home_domain,
+            )
+            await db.commit()
+        except HTTPException:
+            await db.rollback()
+
     rows = (
         await db.execute(
-            select(UserIdentityKey, User.username, User.is_bot)
+            select(UserIdentityKey, User)
             .join(User, User.id == UserIdentityKey.user_id)
             .join(DmParticipant, DmParticipant.user_id == User.id)
             .where(
@@ -947,13 +1052,15 @@ async def get_dm_keys(
     return [
         ChannelDeviceKeyPublic(
             user_id=key.user_id,
-            username=username,
+            username=effective_username(user),
             device_id=key.device_id,
             ik_sig_pub=b64_encode(key.ik_sig_pub),
             dk_kem_pub=b64_encode(key.dk_kem_pub),
             device_self_sig=b64_encode(key.device_self_sig),
             fingerprint_sha384=key.fingerprint_sha384,
-            is_bot=bool(is_bot),
+            is_bot=bool(user.is_bot),
+            home_domain=user.home_domain.lower(),
+            is_guest=bool(user.is_remote or user.role == "guest"),
         )
-        for key, username, is_bot in rows
+        for key, user in rows
     ]
