@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -120,4 +120,68 @@ class AttachmentSummary(BaseModel):
     attachment_id: UUID
     ciphertext_byte_size: int
     has_preview: bool
+
+
+class AccountDeleteRequest(BaseModel):
+    """Zero-knowledge self-service account deletion request."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    auth_secret_b64: str
+    confirm_username: Annotated[str, Field(min_length=1, max_length=64)]
+    totp_code: str | None = Field(default=None, min_length=1, max_length=32)
+
+
+class AccountDeleteResponse(BaseModel):
+    """Confirmation payload returned by ``DELETE /api/v1/auth/me``."""
+
+    ok: bool = True
+    deleted_user_id: UUID
+    affected_channels: list[UUID]
+
+
+class AdminHealthDatabase(BaseModel):
+    ok: bool
+    latency_ms: float
+    alembic_revision: str | None = None
+
+
+class AdminHealthLiveKit(BaseModel):
+    ok: bool
+    configured: bool
+    detail: Literal["reachable", "unreachable", "not_configured"]
+
+
+class AdminHealthRealtime(BaseModel):
+    active_ws_connections: int
+    active_rooms: int
+    active_occupants: int
+    active_streams: int
+
+
+class AdminHealthStorage(BaseModel):
+    uploads_bytes: int
+    uploads_file_count: int
+    disk_free_bytes: int
+    disk_total_bytes: int
+
+
+class AdminHealthCounts(BaseModel):
+    users_active: int
+    channels: int
+    active_devices: int
+
+
+class AdminHealthResponse(BaseModel):
+    """Zero-secret operational health diagnostics for ``GET /api/v1/admin/health``."""
+
+    status: Literal["healthy", "degraded"]
+    server_version: str
+    pqc_suite_version: str
+    uptime_seconds: int
+    database: AdminHealthDatabase
+    livekit: AdminHealthLiveKit
+    realtime: AdminHealthRealtime
+    storage: AdminHealthStorage
+    counts: AdminHealthCounts
 

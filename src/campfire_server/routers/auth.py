@@ -28,8 +28,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from campfire_server.config import Settings
 from campfire_server.db.models import (
     AccountClaimToken,
+    AvatarPreset,
     Channel,
     ChannelMember,
+    ChannelReadState,
     Invite,
     ModerationLog,
     PasswordResetToken,
@@ -37,6 +39,7 @@ from campfire_server.db.models import (
     ServerSettings,
     Session,
     User,
+    UserCampfireAvatar,
     UserIdentityKey,
     UserKeyBackup,
     UserMfaBackupCode,
@@ -56,8 +59,12 @@ from campfire_server.pqc import (
     verify_auth_secret_async,
     verify_plain_password_async,
 )
+from campfire_server.rooms.livekit_service import LiveKitServiceProtocol, build_room_name
+from campfire_server.rooms.state import RoomStateManager
 from campfire_server.routers.keys import MAX_ACTIVE_DEVICES_PER_USER
 from campfire_server.routers.schemas import (
+    AccountDeleteRequest,
+    AccountDeleteResponse,
     KeyBackupInput,
     KeyBackupPublic,
     UserPublic,
@@ -1232,6 +1239,320 @@ async def get_me(
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
 ) -> MeResponse:
     return MeResponse(user=_user_to_public(auth.user), device_id=auth.device_id)
+
+
+@router.delete("/me", response_model=AccountDeleteResponse)
+async def delete_me(
+    request: Request,
+    payload: AccountDeleteRequest = Body(...),  # noqa: B008
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> AccountDeleteResponse:
+    """Permanently delete (anonymize & wipe credentials of) the caller's account."""
+    check_rate_limit(
+        request,
+        "auth_delete_me",
+        limit=5,
+        window_seconds=300,
+        extra_key=str(auth.user.id),
+    )
+    settings: Settings = request.app.state.settings
+    auth_secret = decode_b64_bytes(
+        payload.auth_secret_b64, field_name="auth_secret_b64", exact_len=ARGON2_HASH_LEN
+    )
+
+    # Re-fetch and lock the User row so auth/MFA/status/role checks never use a stale snapshot.
+    user = (
+        await db.execute(select(User).where(User.id == auth.user.id).with_for_update())
+    ).scalar_one_or_none()
+    if user is None or user.is_banned or user.status != "active":
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Account is inactive or banned",
+        )
+
+    if payload.confirm_username.strip().lower() != user.username.lower():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="confirm_username does not match your username",
+        )
+
+    stored_hash = user.password_hash or _DUMMY_ARGON2_HASH
+    if not await verify_auth_secret_async(stored_hash, auth_secret):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid credentials",
+        )
+
+    totp_val: str | None = None
+    backup_val: str | None = None
+    if payload.totp_code is not None:
+        cleaned_code = payload.totp_code.strip()
+        if cleaned_code:
+            if len(cleaned_code) == 6 and cleaned_code.isascii() and cleaned_code.isdigit():
+                totp_val = cleaned_code
+            else:
+                backup_val = cleaned_code
+
+    mfa_err = await _enforce_mfa_if_enabled(
+        db=db,
+        settings=settings,
+        request=request,
+        user=user,
+        totp_code=totp_val,
+        backup_code=backup_val,
+    )
+    if mfa_err is not None:
+        return mfa_err  # type: ignore[return-value]
+
+    # Lock active owner rows when deleting an owner to prevent concurrent deletion of last owner.
+    if user.role == "owner":
+        owner_ids = (
+            await db.execute(
+                select(User.id)
+                .where(
+                    User.role == "owner",
+                    User.status == "active",
+                    User.is_banned.is_(False),
+                )
+                .with_for_update()
+            )
+        ).scalars().all()
+        if len(owner_ids) <= 1:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Cannot delete the sole active server owner; promote another owner first",
+            )
+
+    user_id = user.id
+    now = datetime.now(UTC)
+
+    # Record all channels the user belonged to, plus any channel where they hold room/stream state.
+    room_state: RoomStateManager | None = getattr(request.app.state, "room_state", None)
+    occupied_channel_uuids: set[UUID] = set()
+    if room_state is not None:
+        for raw_cid in room_state.active_channel_ids_for_user(user_id):
+            try:
+                occupied_channel_uuids.add(UUID(raw_cid))
+            except ValueError:
+                continue
+
+    member_ch_ids_subq = select(ChannelMember.channel_id).where(ChannelMember.user_id == user_id)
+    ch_condition = (Channel.is_private.is_(False)) | (Channel.id.in_(member_ch_ids_subq))
+    if occupied_channel_uuids:
+        ch_condition = ch_condition | (Channel.id.in_(occupied_channel_uuids))
+
+    affected_channels = (
+        await db.execute(
+            select(
+                Channel.id,
+                Channel.is_private,
+                Channel.current_key_epoch,
+                Channel.max_occupants,
+            ).where(ch_condition)
+        )
+    ).all()
+    affected_channel_ids = [ch_id for ch_id, _, _, _ in affected_channels]
+    affected_channel_meta: dict[UUID, tuple[bool, int, int]] = {
+        ch_id: (ch_priv, ch_epoch, ch_max_occ)
+        for ch_id, ch_priv, ch_epoch, ch_max_occ in affected_channels
+    }
+
+    if affected_channel_ids:
+        await db.execute(
+            update(Channel)
+            .where(Channel.id.in_(affected_channel_ids))
+            .values(cek_rotation_pending=True)
+        )
+
+    # Revoke all sessions and identity keys.
+    await db.execute(
+        update(Session)
+        .where(Session.user_id == user_id, Session.revoked_at.is_(None))
+        .values(revoked_at=now)
+    )
+    await db.execute(
+        update(UserIdentityKey)
+        .where(UserIdentityKey.user_id == user_id, UserIdentityKey.revoked_at.is_(None))
+        .values(revoked_at=now)
+    )
+
+    # Delete user-owned secrets, memberships, read states, avatars, and tokens.
+    await db.execute(delete(ChannelMember).where(ChannelMember.user_id == user_id))
+    await db.execute(delete(UserMfaBackupCode).where(UserMfaBackupCode.user_id == user_id))
+    await db.execute(delete(UserKeyBackup).where(UserKeyBackup.user_id == user_id))
+    await db.execute(delete(PasswordResetToken).where(PasswordResetToken.user_id == user_id))
+    await db.execute(delete(AccountClaimToken).where(AccountClaimToken.user_id == user_id))
+    await db.execute(
+        delete(RecoveryResetChallenge).where(RecoveryResetChallenge.user_id == user_id)
+    )
+    await db.execute(delete(ChannelReadState).where(ChannelReadState.user_id == user_id))
+    await db.execute(delete(UserCampfireAvatar).where(UserCampfireAvatar.user_id == user_id))
+    await db.execute(delete(AvatarPreset).where(AvatarPreset.user_id == user_id))
+    await db.flush()
+
+    private_ch_ids = [ch_id for ch_id, ch_priv, _, _ in affected_channels if ch_priv]
+    rot_member_map: dict[UUID, set[str]] = {cid: set() for cid in private_ch_ids}
+    if private_ch_ids:
+        m_rows = (
+            await db.execute(
+                select(ChannelMember.channel_id, ChannelMember.user_id).where(
+                    ChannelMember.channel_id.in_(private_ch_ids)
+                )
+            )
+        ).all()
+        for cid, uid in m_rows:
+            rot_member_map[cid].add(str(uid).lower())
+
+    # Anonymize user row & wipe all credentials (preserving signed Message FKs).
+    user.auth_salt = os.urandom(ARGON2_SALT_LEN)
+    user.password_hash = None
+    user.recovery_salt = None
+    user.recovery_auth_hash = None
+    user.totp_secret_enc = None
+    user.mfa_enabled = False
+    user.mfa_last_used_step = None
+    user.email_ciphertext = None
+    user.email_lookup_hmac = None
+    user.default_avatar_preset_id = None
+    user.display_name = "Deleted User"
+    user.username = f"deleted-{user_id.hex[:12]}"
+    user.role = "member"
+    user.status = "deleted"
+
+    db.add(
+        ModerationLog(
+            id=uuid4(),
+            action="account_deleted",
+            actor_id=user_id,
+            target_user_id=user_id,
+            notes_encrypted=encrypt_mod_log_note(
+                settings.secret_key_bytes,
+                {"user_id": str(user_id)},
+            ),
+        )
+    )
+    await db.commit()
+    # Release DB connection before external LiveKit RPCs and WS fan-out.
+    await db.close()
+
+    lk_service: LiveKitServiceProtocol | None = getattr(request.app.state, "livekit_service", None)
+    ws_hub = getattr(request.app.state, "ws_hub", None)
+
+    cleanup_channel_ids = list(dict.fromkeys([*affected_channel_ids, *occupied_channel_uuids]))
+    for ch_id in cleanup_channel_ids:
+        ch_meta = affected_channel_meta.get(ch_id)
+        ch_private = ch_meta[0] if ch_meta is not None else False
+        ch_max_occ = ch_meta[2] if ch_meta is not None else 16
+        rot_members = rot_member_map.get(ch_id, set()) if ch_private else None
+
+        leave_result = None
+        if room_state is not None:
+            leave_result = await room_state.mark_left(ch_id, user_id)
+
+        if lk_service is not None and (ch_id in occupied_channel_uuids):
+            room_name = build_room_name(ch_id)
+            try:
+                await lk_service.remove_participant(room_name, str(user_id).lower())
+            except Exception as exc:
+                logger.warning(
+                    "failed removing deleted user from LiveKit",
+                    extra={
+                        "room_name": room_name,
+                        "target_user_id": str(user_id),
+                        "error": type(exc).__name__,
+                    },
+                )
+
+        if ws_hub is not None:
+            if leave_result is not None:
+                if leave_result.released_surface_id is not None:
+                    await ws_hub.broadcast_channel(
+                        ch_id,
+                        rot_members,
+                        "stream_surface_unbound",
+                        {
+                            "channel_id": str(ch_id),
+                            "surface_id": leave_result.released_surface_id,
+                            "user_id": str(user_id),
+                        },
+                        exclude_user_id=user_id,
+                    )
+                if leave_result.stopped_stream:
+                    await ws_hub.broadcast_channel(
+                        ch_id,
+                        rot_members,
+                        "stream_stopped",
+                        {
+                            "channel_id": str(ch_id),
+                            "user_id": str(user_id),
+                            "released_surface_id": leave_result.released_surface_id,
+                        },
+                        exclude_user_id=user_id,
+                    )
+                if leave_result.released_seat_id is not None:
+                    await ws_hub.broadcast_channel(
+                        ch_id,
+                        rot_members,
+                        "seat_updated",
+                        {
+                            "channel_id": str(ch_id),
+                            "seat_id": leave_result.released_seat_id,
+                            "user_id": None,
+                        },
+                        exclude_user_id=user_id,
+                    )
+                if leave_result.released_toast:
+                    await ws_hub.broadcast_channel(
+                        ch_id,
+                        rot_members,
+                        "toast_updated",
+                        {
+                            "channel_id": str(ch_id),
+                            "active": False,
+                            "actor_id": str(user_id),
+                            "expires_at": None,
+                        },
+                        exclude_user_id=user_id,
+                    )
+                if leave_result.removed:
+                    await ws_hub.broadcast_channel(
+                        ch_id,
+                        rot_members,
+                        "occupancy_update",
+                        {
+                            "channel_id": str(ch_id),
+                            "occupant_count": leave_result.occupant_count,
+                            "max_occupants": ch_max_occ,
+                        },
+                        exclude_user_id=user_id,
+                    )
+
+            if ch_meta is not None:
+                ch_epoch = ch_meta[1]
+                await ws_hub.broadcast_channel(
+                    ch_id,
+                    rot_members,
+                    "cek_rotation_required",
+                    {
+                        "channel_id": str(ch_id),
+                        "current_epoch": ch_epoch,
+                        "next_epoch": ch_epoch + 1,
+                        "reason": "member_deleted",
+                        "excluded_user_id": str(user_id),
+                        "excluded_device_id": None,
+                    },
+                    exclude_user_id=user_id,
+                )
+
+    if ws_hub is not None:
+        await ws_hub.disconnect_user(user_id, code=4401, reason="account_deleted")
+
+    return AccountDeleteResponse(
+        ok=True,
+        deleted_user_id=user_id,
+        affected_channels=affected_channel_ids,
+    )
 
 
 @router.post("/recovery/challenge", response_model=RecoveryChallengeResponse)

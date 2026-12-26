@@ -2,18 +2,25 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import importlib.metadata
 import logging
 import os
 import re
+import shutil
 import struct
+import time
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Annotated, Any, Literal
 from uuid import UUID, uuid4
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import delete, func, or_, select, update
+from sqlalchemy import delete, func, or_, select, text, update
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from campfire_server.config import Settings
@@ -29,11 +36,19 @@ from campfire_server.db.models import (
     UserIdentityKey,
     UserMfaBackupCode,
 )
-from campfire_server.pqc import ARGON2_SALT_LEN
+from campfire_server.pqc import ARGON2_SALT_LEN, PQC_SUITE_VERSION
 from campfire_server.rooms.livekit_service import LiveKitServiceProtocol, build_room_name
 from campfire_server.rooms.manifests import RoomManifestRegistry
 from campfire_server.rooms.state import RoomStateManager
-from campfire_server.routers.schemas import RoleType
+from campfire_server.routers.schemas import (
+    AdminHealthCounts,
+    AdminHealthDatabase,
+    AdminHealthLiveKit,
+    AdminHealthRealtime,
+    AdminHealthResponse,
+    AdminHealthStorage,
+    RoleType,
+)
 from campfire_server.security.deps import (
     AuthContext,
     check_moderation_hierarchy,
@@ -60,7 +75,7 @@ logger = logging.getLogger("campfire_server.routers.admin")
 
 router = APIRouter(prefix="/api/v1/admin", tags=["admin"])
 
-UserStatusType = Literal["pending_claim", "active", "banned"]
+UserStatusType = Literal["pending_claim", "active", "banned", "deleted"]
 _USERNAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,62}[a-z0-9]$|^[a-z0-9]{2}$")
 _SMTP_JSON_FIELD = "smtp"
 _SERVER_ICON_MAX_BYTES = 262_144
@@ -258,15 +273,15 @@ def _user_to_admin_public(user: User) -> AdminUserPublic:
     )
 
 
-async def _count_active_owners(db: AsyncSession) -> int:
-    result = await db.execute(
-        select(func.count(User.id)).where(
-            User.role == "owner",
-            User.is_banned.is_(False),
-            User.status == "active",
-        )
+async def _count_active_owners(db: AsyncSession, *, for_update: bool = False) -> int:
+    stmt = select(User.id).where(
+        User.role == "owner",
+        User.is_banned.is_(False),
+        User.status == "active",
     )
-    return int(result.scalar_one())
+    if for_update:
+        stmt = stmt.with_for_update()
+    return len((await db.execute(stmt)).scalars().all())
 
 
 async def _load_server_settings(
@@ -518,11 +533,18 @@ async def update_user_role(
     auth: AuthContext = Depends(require_role("owner", "admin")),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> AdminUserPublic:
-    target = await db.get(User, user_id)
+    target = (
+        await db.execute(select(User).where(User.id == user_id).with_for_update())
+    ).scalar_one_or_none()
     if target is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="User not found",
+        )
+    if target.status == "deleted":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cannot modify role of a deleted account",
         )
     if target.id == auth.user.id:
         raise HTTPException(
@@ -533,7 +555,7 @@ async def update_user_role(
     check_role_assignment_allowed(auth.role, target.role, payload.role)
 
     if target.role == "owner" and payload.role != "owner":
-        active_owners = await _count_active_owners(db)
+        active_owners = await _count_active_owners(db, for_update=True)
         if active_owners <= 1:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -624,6 +646,11 @@ async def ban_user(
         )
     check_moderation_hierarchy(auth.role, target.role, "ban")
 
+    if target.status == "deleted":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cannot ban a deleted account",
+        )
     if target.role == "owner":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -823,6 +850,11 @@ async def unban_user(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="User not found",
+        )
+    if target.status == "deleted":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cannot unban a deleted account",
         )
     check_moderation_hierarchy(auth.role, target.role, "unban")
 
@@ -1036,6 +1068,11 @@ async def reset_user_mfa(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="User not found",
+        )
+    if target.status == "deleted":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cannot reset MFA for a deleted account",
         )
     if target.id == auth.user.id:
         raise HTTPException(
@@ -1418,3 +1455,194 @@ async def delete_server_icon(
         row.encrypted_server_secrets,
     )
     return _build_settings_response(row, secrets_dict)
+
+
+# ---------------------------------------------------------------------------
+# Admin Health Diagnostics (Zero-Secret, Owner/Admin Only)
+# ---------------------------------------------------------------------------
+
+_ADMIN_LIVEKIT_PROBE_MAX_TIMEOUT_S = 1.5
+
+
+def _resolve_server_version(cfg: Settings) -> str:
+    try:
+        return importlib.metadata.version("campfire-server")
+    except importlib.metadata.PackageNotFoundError:
+        return cfg.server_version
+
+
+def _collect_storage_stats(uploads_dir: Path) -> AdminHealthStorage:
+    """Walk ``uploads_dir`` off the event loop without following symlinks."""
+    uploads_bytes = 0
+    uploads_file_count = 0
+
+    if uploads_dir.exists() and not uploads_dir.is_symlink() and uploads_dir.is_dir():
+        stack: list[Path] = [uploads_dir]
+        while stack:
+            current = stack.pop()
+            try:
+                with os.scandir(current) as entries:
+                    for entry in entries:
+                        try:
+                            if entry.is_symlink():
+                                continue
+                            if entry.is_file(follow_symlinks=False):
+                                uploads_bytes += entry.stat(follow_symlinks=False).st_size
+                                uploads_file_count += 1
+                            elif entry.is_dir(follow_symlinks=False):
+                                stack.append(Path(entry.path))
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+
+    disk_free_bytes = 0
+    disk_total_bytes = 0
+    probe_path = uploads_dir
+    while not probe_path.exists() and probe_path.parent != probe_path:
+        probe_path = probe_path.parent
+    try:
+        usage = shutil.disk_usage(probe_path)
+        disk_free_bytes = int(usage.free)
+        disk_total_bytes = int(usage.total)
+    except OSError:
+        pass
+
+    return AdminHealthStorage(
+        uploads_bytes=uploads_bytes,
+        uploads_file_count=uploads_file_count,
+        disk_free_bytes=disk_free_bytes,
+        disk_total_bytes=disk_total_bytes,
+    )
+
+
+async def _probe_admin_livekit(
+    request: Request,
+    cfg: Settings,
+) -> AdminHealthLiveKit:
+    """Probe LiveKit HTTP endpoint with <= 1.5s timeout and zero sensitive leakage."""
+    internal_url = cfg.livekit_internal_url
+    if not internal_url:
+        return AdminHealthLiveKit(ok=True, configured=False, detail="not_configured")
+
+    probe_url = internal_url.rstrip("/") + "/"
+    timeout_s = min(float(cfg.livekit_health_timeout_s), _ADMIN_LIVEKIT_PROBE_MAX_TIMEOUT_S)
+    http_client: httpx.AsyncClient | None = getattr(request.app.state, "http_client", None)
+    try:
+        if http_client is not None:
+            resp = await http_client.get(
+                probe_url,
+                timeout=timeout_s,
+                follow_redirects=False,
+            )
+        else:
+            async with httpx.AsyncClient(follow_redirects=False) as ephemeral_client:
+                resp = await ephemeral_client.get(probe_url, timeout=timeout_s)
+        if resp.status_code < 500:
+            return AdminHealthLiveKit(ok=True, configured=True, detail="reachable")
+        return AdminHealthLiveKit(ok=False, configured=True, detail="unreachable")
+    except (httpx.HTTPError, OSError):
+        return AdminHealthLiveKit(ok=False, configured=True, detail="unreachable")
+
+
+@router.get("/health", response_model=AdminHealthResponse)
+async def get_admin_health(
+    request: Request,
+    auth: AuthContext = Depends(require_role("owner", "admin")),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> AdminHealthResponse:
+    """Return operational server health diagnostics without secrets or PII."""
+    check_rate_limit(
+        request,
+        "admin_health",
+        limit=30,
+        window_seconds=60,
+        extra_key=str(auth.user.id),
+    )
+    cfg: Settings = request.app.state.settings
+    started_at: float = float(getattr(request.app.state, "started_at", time.monotonic()))
+    uptime_seconds = max(0, int(time.monotonic() - started_at))
+
+    # Database probe + latency + counts + optional alembic_version.
+    db_ok = True
+    alembic_revision: str | None = None
+    users_active = 0
+    channels_count = 0
+    active_devices = 0
+    t0 = time.perf_counter()
+    try:
+        await db.execute(text("SELECT 1"))
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        users_active = int(
+            (
+                await db.execute(
+                    select(func.count(User.id)).where(
+                        User.status == "active",
+                        User.is_banned.is_(False),
+                    )
+                )
+            ).scalar_one()
+        )
+        channels_count = int((await db.execute(select(func.count(Channel.id)))).scalar_one())
+        active_devices = int(
+            (
+                await db.execute(
+                    select(func.count(UserIdentityKey.id)).where(
+                        UserIdentityKey.revoked_at.is_(None)
+                    )
+                )
+            ).scalar_one()
+        )
+        try:
+            async with db.begin_nested():
+                rev_row = (
+                    await db.execute(text("SELECT version_num FROM alembic_version LIMIT 1"))
+                ).first()
+            if rev_row is not None and rev_row[0] is not None:
+                alembic_revision = str(rev_row[0])
+        except SQLAlchemyError:
+            alembic_revision = None
+    except (SQLAlchemyError, OSError):
+        db_ok = False
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+    livekit_status, storage_stats = await asyncio.gather(
+        _probe_admin_livekit(request, cfg),
+        asyncio.to_thread(_collect_storage_stats, cfg.uploads_dir),
+    )
+
+    ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
+    room_state: RoomStateManager | None = getattr(request.app.state, "room_state", None)
+    room_stats = (
+        room_state.stats()
+        if room_state is not None
+        else {"active_rooms": 0, "active_occupants": 0, "active_streams": 0}
+    )
+
+    overall: Literal["healthy", "degraded"] = (
+        "healthy" if (db_ok and livekit_status.ok) else "degraded"
+    )
+    return AdminHealthResponse(
+        status=overall,
+        server_version=_resolve_server_version(cfg),
+        pqc_suite_version=PQC_SUITE_VERSION,
+        uptime_seconds=uptime_seconds,
+        database=AdminHealthDatabase(
+            ok=db_ok,
+            latency_ms=latency_ms,
+            alembic_revision=alembic_revision,
+        ),
+        livekit=livekit_status,
+        realtime=AdminHealthRealtime(
+            active_ws_connections=ws_hub.total_connections() if ws_hub is not None else 0,
+            active_rooms=room_stats["active_rooms"],
+            active_occupants=room_stats["active_occupants"],
+            active_streams=room_stats["active_streams"],
+        ),
+        storage=storage_stats,
+        counts=AdminHealthCounts(
+            users_active=users_active,
+            channels=channels_count,
+            active_devices=active_devices,
+        ),
+    )

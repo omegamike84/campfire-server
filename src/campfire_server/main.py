@@ -365,6 +365,7 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        app.state.started_at = time.monotonic()
         if active_session_factory is not None:
             try:
                 async with active_session_factory() as db_session:
@@ -442,6 +443,7 @@ def create_app(
         lifespan=lifespan,
     )
     app.state.settings = cfg
+    app.state.started_at = time.monotonic()
     app.state.server_identity = server_identity
     app.state.server_sig_public_key_b64 = server_pub_b64
     app.state.server_sig_fingerprint_sha384 = server_fp_hex

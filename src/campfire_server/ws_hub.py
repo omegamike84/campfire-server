@@ -78,6 +78,10 @@ class AppWsHub:
         bucket = self._connections.get(_norm_id(user_id))
         return len(bucket) if bucket is not None else 0
 
+    def total_connections(self) -> int:
+        """Return total number of active WebSocket connections across all users."""
+        return sum(len(bucket) for bucket in self._connections.values())
+
     def _ensure_writer(self, conn: WsConnection) -> None:
         if conn.closed or (conn.writer_task is not None and not conn.writer_task.done()):
             return

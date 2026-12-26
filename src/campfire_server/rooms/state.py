@@ -363,6 +363,44 @@ class RoomStateManager:
         self._prune_expired_reservations(room, self._clock())
         return set(room.occupants.keys()) | set(room.reservations.keys())
 
+    def active_channel_ids_for_user(self, user_id: str | UUID) -> list[str]:
+        """Return normalized channel IDs where ``user_id`` holds any room/stream state."""
+        ukey = _norm_id(user_id)
+        now = self._clock()
+        found: list[str] = []
+        for ckey, room in list(self._rooms.items()):
+            self._prune_expired_reservations(room, now)
+            if (
+                ukey in room.occupants
+                or ukey in room.reservations
+                or ukey in room.streams
+                or room.toast_user_id == ukey
+                or any(holder == ukey for holder in room.seats.values())
+                or any(holder == ukey for holder in room.surface_bindings.values())
+            ):
+                found.append(ckey)
+        return found
+
+    def stats(self) -> dict[str, int]:
+        """Return aggregate active rooms, occupants, and streams across all channels."""
+        now = self._clock()
+        active_rooms = 0
+        active_occupants = 0
+        active_streams = 0
+        for room in list(self._rooms.values()):
+            self._prune_expired_reservations(room, now)
+            occ_count = len(room.occupants)
+            stream_count = len(room.streams)
+            if occ_count > 0 or stream_count > 0:
+                active_rooms += 1
+            active_occupants += occ_count
+            active_streams += stream_count
+        return {
+            "active_rooms": active_rooms,
+            "active_occupants": active_occupants,
+            "active_streams": active_streams,
+        }
+
     def get_max_occupants(self, channel_id: str | UUID, default: int = 16) -> int:
         room = self._rooms.get(_norm_id(channel_id))
         if room is None:

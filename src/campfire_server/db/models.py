@@ -105,19 +105,19 @@ class User(Base):
             name="role_valid",
         ),
         CheckConstraint(
-            "status IN ('pending_claim','active','banned')",
+            "status IN ('pending_claim','active','banned','deleted')",
             name="status_valid",
         ),
         CheckConstraint(
-            "status = 'pending_claim' OR password_hash IS NOT NULL",
+            "status IN ('pending_claim','deleted') OR password_hash IS NOT NULL",
             name="password_hash_required_when_active",
         ),
         CheckConstraint(
-            "status = 'pending_claim' OR recovery_salt IS NOT NULL",
+            "status IN ('pending_claim','deleted') OR recovery_salt IS NOT NULL",
             name="recovery_salt_required_when_active",
         ),
         CheckConstraint(
-            "status = 'pending_claim' OR recovery_auth_hash IS NOT NULL",
+            "status IN ('pending_claim','deleted') OR recovery_auth_hash IS NOT NULL",
             name="recovery_auth_hash_required_when_active",
         ),
         CheckConstraint("username = lower(username)", name="username_lowercase"),

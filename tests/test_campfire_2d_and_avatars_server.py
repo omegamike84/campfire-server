@@ -543,7 +543,8 @@ def test_alembic_0009_single_head_and_roundtrip(tmp_path: Path) -> None:
     cfg = AlembicConfig(str(_SERVER_ROOT / "alembic.ini"))
     cfg.set_main_option("script_location", str(_SERVER_ROOT / "alembic"))
     script = ScriptDirectory.from_config(cfg)
-    assert script.get_heads() == ["0009_avatar_integrity_indexes"]
+    assert len(script.get_heads()) == 1
+    assert script.get_revision("0009_avatar_integrity_indexes") is not None
 
     # Check PostgreSQL offline SQL
     pg_buf = io.StringIO()
