@@ -68,8 +68,8 @@ class ServerSettings(Base):
     default_campfire_scene_id: Mapped[str] = mapped_column(
         String(64),
         nullable=False,
-        default="forest_camp_v1",
-        server_default=text("'forest_camp_v1'"),
+        default="retro_forest_camp_2d_v1",
+        server_default=text("'retro_forest_camp_2d_v1'"),
     )
     server_password_hash: Mapped[str | None] = mapped_column(String(255), nullable=True)
     server_sig_public_key: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)

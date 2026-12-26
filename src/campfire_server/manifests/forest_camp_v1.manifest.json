@@ -338,17 +338,6 @@
 			]
 		}
 	],
-	"keepers": [
-		{
-			"id": "Keeper_01",
-			"position": [
-				4.75,
-				0.0,
-				3.65
-			],
-			"rotation_y": -2.226
-		}
-	],
 	"colliders": [
 		"Firepit-col",
 		"Ground-col",

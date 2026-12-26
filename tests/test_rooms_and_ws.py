@@ -379,7 +379,7 @@ def test_room_manifest_registry_loads_forest_camp_v1() -> None:
     assert len(manifest.spawn_ids) == 16
     assert len(manifest.seat_ids) == 12
     assert "Seat_bench_01" in manifest.seat_ids
-    assert "Keeper_01" in manifest.keeper_ids
+    assert not hasattr(manifest, "keeper_ids")
     assert registry.valid_seat_ids("nonexistent_scene") == frozenset()
 
 

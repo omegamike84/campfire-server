@@ -45,7 +45,6 @@ class RoomManifest:
     spawn_ids: frozenset[str]
     seat_ids: frozenset[str]
     screen_ids: frozenset[str]
-    keeper_ids: frozenset[str]
     raw: dict[str, Any]
     renderer: str = "3d"
     display_name: str = ""
@@ -166,9 +165,6 @@ class RoomManifestRegistry:
                 screen_ids=_extract_ids(
                     data.get("screens"), field_name="screen", manifest_name=manifest_path.name
                 ),
-                keeper_ids=_extract_ids(
-                    data.get("keepers"), field_name="keeper", manifest_name=manifest_path.name
-                ),
                 raw=data,
                 renderer=raw_renderer,
                 display_name=display_name,
@@ -208,12 +204,12 @@ class RoomManifestRegistry:
         return sorted(self._manifests.keys())
 
     def list_manifests(self) -> list[RoomManifest]:
-        """Return manifests sorted stably (3D first, ``forest_camp_v1`` pinned, then id)."""
+        """Return manifests sorted stably (``retro_forest_camp_2d_v1`` pinned, 2D first)."""
         return sorted(
             self._manifests.values(),
             key=lambda m: (
-                0 if m.renderer == "3d" else 1,
-                0 if m.scene_id == "forest_camp_v1" else 1,
+                0 if m.scene_id == "retro_forest_camp_2d_v1" else 1,
+                0 if m.renderer == "2d" else 1,
                 m.scene_id,
             ),
         )

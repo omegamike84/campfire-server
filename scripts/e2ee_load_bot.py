@@ -641,7 +641,7 @@ async def _execute_load_scenario(
         p.user_id = UUID(data["user"]["id"])
         p.access_token = data["access_token"]
 
-    # 3. Discover target channel (default: Forest Camp).
+    # 3. Discover target channel (default: Retro Woodland Camp).
     channels_resp = await client.get("/api/v1/channels", headers=_bearer(owner.access_token))
     channels_resp.raise_for_status()
     channels = channels_resp.json()
@@ -1036,8 +1036,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--channel-name",
-        default="Forest Camp",
-        help="Target channel name (default: 'Forest Camp')",
+        default="Retro Woodland Camp",
+        help="Target channel name (default: 'Retro Woodland Camp')",
     )
     parser.add_argument(
         "--channel-id",

@@ -219,7 +219,7 @@ class AdminSettingsResponse(BaseModel):
     max_concurrent_streams: int
     require_invite: bool
     require_mfa_for_staff: bool
-    default_campfire_scene_id: str = "forest_camp_v1"
+    default_campfire_scene_id: str = "retro_forest_camp_2d_v1"
     smtp_configured: bool
     smtp_host: str | None = None
     smtp_port: int | None = None

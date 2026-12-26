@@ -16,7 +16,11 @@ _SCENE_ID_RE = re.compile(r"^[a-z0-9_]{1,64}$")
 
 API_VERSION: Final[str] = "v1"
 MIN_CLIENT_VERSION: Final[str] = "0.1.0"
-DEFAULT_SCENE_IDS: Final[list[str]] = ["forest_camp_v1"]
+DEFAULT_SCENE_IDS: Final[list[str]] = [
+    "retro_forest_camp_2d_v1",
+    "medieval_tavern_2d_v1",
+    "forest_camp_v1",
+]
 DEFAULT_CAPABILITIES: Final[list[str]] = [
     "e2ee_pqc_v1",
     "livekit_sframe_e2ee",
@@ -58,7 +62,7 @@ class Settings(BaseSettings):
     home_domain: str = Field(default="campfire.local", min_length=1, max_length=255)
     require_invite: bool = Field(default=True)
     default_campfire_scene_id: str = Field(
-        default="forest_camp_v1", min_length=1, max_length=64
+        default="retro_forest_camp_2d_v1", min_length=1, max_length=64
     )
     scene_ids: list[str] = Field(default_factory=lambda: list(DEFAULT_SCENE_IDS))
     capabilities: list[str] = Field(default_factory=lambda: list(DEFAULT_CAPABILITIES))

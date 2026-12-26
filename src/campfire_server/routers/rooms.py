@@ -445,7 +445,7 @@ async def claim_seat(
     channel = await ensure_channel_access(db, channel_id, auth.user.id)
     member_ids = await get_channel_member_ids(db, channel)
     ch_id = channel.id
-    scene_id = channel.scene_id or "forest_camp_v1"
+    scene_id = channel.scene_id or "retro_forest_camp_2d_v1"
     user_id = auth.user.id
     # Release DB connection before LiveKit RPC / WS fan-out.
     await db.close()

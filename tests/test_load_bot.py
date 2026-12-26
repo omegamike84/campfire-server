@@ -23,7 +23,7 @@ async def test_load_bot_in_process_16_occupants_and_zero_plaintext() -> None:
     summary = await _LOAD_BOT.run_load_bot(args)
 
     assert summary["mode"] == "in-process"
-    assert summary["channel_name"] == "Forest Camp"
+    assert summary["channel_name"] == "Retro Woodland Camp"
     assert summary["participants_joined"] == 16
     assert summary["max_occupants"] == 16
     assert summary["overflow_rejected_status"] == 409

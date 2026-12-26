@@ -856,7 +856,7 @@ def test_admin_settings_and_write_only_smtp_secrets(env: Any) -> None:
             "max_upload_bytes": 10 * 1024 * 1024,
             "max_stream_bitrate_kbps": 8000,
             "max_concurrent_streams": 6,
-            "default_campfire_scene_id": "forest_camp_v1",
+            "default_campfire_scene_id": "retro_forest_camp_2d_v1",
             "has_server_icon": False,
             "icon_sha256": None,
         }

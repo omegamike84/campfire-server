@@ -13,8 +13,8 @@ from campfire_server.rooms.manifests import RoomManifestRegistry
 DEFAULT_TEXT_CHANNEL_NAME = "general"
 DEFAULT_VIDEO_CHANNEL_NAME = "Lounge"
 DEFAULT_VIDEO_MAX_OCCUPANTS = 16
-DEFAULT_CAMPFIRE_CHANNEL_NAME = "Forest Camp"
-DEFAULT_CAMPFIRE_SCENE_ID = "forest_camp_v1"
+DEFAULT_CAMPFIRE_CHANNEL_NAME = "Retro Woodland Camp"
+DEFAULT_CAMPFIRE_SCENE_ID = "retro_forest_camp_2d_v1"
 DEFAULT_CAMPFIRE_THEME_TAG = "fantasy"
 DEFAULT_CAMPFIRE_MAX_OCCUPANTS = 16
 

@@ -120,7 +120,7 @@ class ServerInfoResponse(BaseModel):
     capabilities: list[str]
     scene_ids: list[str]
     scenes: list[SceneInfo] = Field(default_factory=list)
-    default_campfire_scene_id: str = "forest_camp_v1"
+    default_campfire_scene_id: str = "retro_forest_camp_2d_v1"
     has_server_icon: bool = False
     icon_sha256: str | None = None
 

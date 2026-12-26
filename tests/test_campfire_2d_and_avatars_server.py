@@ -63,27 +63,19 @@ def _preset_payload(name: str = "Ranger", *, is_default: bool = False) -> dict[s
     }
 
 
-def test_all_seven_manifests_load_and_sort_stably() -> None:
+def test_all_three_manifests_load_and_sort_stably() -> None:
     registry = RoomManifestRegistry()
     manifests = registry.list_manifests()
     assert [m.scene_id for m in manifests] == [
-        "forest_camp_v1",
-        "scifi_outpost_v1",
-        "wild_west_saloon_v1",
-        "dark_hearth_2d_v1",
         "retro_forest_camp_2d_v1",
-        "starship_bridge_2d_v1",
-        "wild_west_saloon_2d_v1",
+        "medieval_tavern_2d_v1",
+        "forest_camp_v1",
     ]
 
     expected_meta = {
-        "forest_camp_v1": ("3d", "Forest Camp", "fantasy", None, None, 12),
-        "scifi_outpost_v1": ("3d", "Sci-Fi Outpost", "scifi", None, None, 12),
-        "wild_west_saloon_v1": ("3d", "Wild West Saloon", "western", None, None, 12),
         "retro_forest_camp_2d_v1": ("2d", "Retro Woodland Camp", "fantasy", 16, "cozy_dusk", 12),
-        "dark_hearth_2d_v1": ("2d", "Dark Hearth Encampment", "dark", 16, "dark_hearth", 10),
-        "starship_bridge_2d_v1": ("2d", "Starship Deck", "scifi", 16, "starship_deck", 10),
-        "wild_west_saloon_2d_v1": ("2d", "Wild West Saloon", "western", 16, "warm_lantern", 12),
+        "medieval_tavern_2d_v1": ("2d", "Medieval Tavern", "tavern", 16, "warm_tavern", 12),
+        "forest_camp_v1": ("3d", "Forest Camp", "fantasy", None, None, 12),
     }
 
     for manifest in manifests:
@@ -100,11 +92,10 @@ def test_all_seven_manifests_load_and_sort_stably() -> None:
         assert len(manifest.spawn_ids) == 16
         for idx in range(1, 17):
             assert f"Spawn_{idx:02d}" in manifest.spawn_ids
-        assert 10 <= len(manifest.seat_ids) <= 12
         assert len(manifest.seat_ids) == seat_count
         assert all(sid.startswith("Seat_") for sid in manifest.seat_ids)
         assert manifest.screen_ids == frozenset({"Screen_main"})
-        assert manifest.keeper_ids == frozenset({"Keeper_01"})
+        assert "keepers" not in manifest.raw
 
         audio_zones = manifest.raw.get("audio_zones")
         assert isinstance(audio_zones, list) and len(audio_zones) == 2
@@ -122,34 +113,19 @@ def test_all_seven_manifests_load_and_sort_stably() -> None:
         assert audio["default_track_id"] in playlist_ids
         emitters = audio.get("ambient_emitters")
         assert isinstance(emitters, list) and len(emitters) >= 1
+        assert emitters[0]["sfx_id"] == "campfire"
 
         if renderer == "2d":
             assert manifest.raw.get("pixels_per_meter") == 16
 
-    assert (
-        registry.get("scifi_outpost_v1").raw["audio"]["ambient_emitters"][0]["sfx_id"]  # type: ignore[union-attr]
-        == "scifi_hum"
-    )
-    assert (
-        registry.get("wild_west_saloon_v1").raw["audio"]["ambient_emitters"][0]["sfx_id"]  # type: ignore[union-attr]
-        == "saloon_ambience"
-    )
-    assert (
-        registry.get("retro_forest_camp_2d_v1").raw["audio"]["ambient_emitters"][0]["sfx_id"]  # type: ignore[union-attr]
-        == "campfire"
-    )
-    assert (
-        registry.get("dark_hearth_2d_v1").raw["audio"]["ambient_emitters"][0]["sfx_id"]  # type: ignore[union-attr]
-        == "campfire"
-    )
-    assert (
-        registry.get("starship_bridge_2d_v1").raw["audio"]["ambient_emitters"][0]["sfx_id"]  # type: ignore[union-attr]
-        == "scifi_hum"
-    )
-    assert (
-        registry.get("wild_west_saloon_2d_v1").raw["audio"]["ambient_emitters"][0]["sfx_id"]  # type: ignore[union-attr]
-        == "saloon_ambience"
-    )
+    for retired in (
+        "scifi_outpost_v1",
+        "wild_west_saloon_v1",
+        "starship_bridge_2d_v1",
+        "wild_west_saloon_2d_v1",
+        "dark_hearth_2d_v1",
+    ):
+        assert registry.get(retired) is None
 
 
 def test_manifest_registry_rejects_invalid_renderer_and_tile_size(tmp_path: Path) -> None:
@@ -206,7 +182,7 @@ def test_manifest_registry_rejects_invalid_renderer_and_tile_size(tmp_path: Path
 
 def test_info_returns_scenes_and_2d_bootstrap_policy() -> None:
     db = _SqliteTestDb()
-    cfg = _make_settings(default_campfire_scene_id="retro_forest_camp_2d_v1")
+    cfg = _make_settings()
     app = create_app(cfg, session_factory=db.session_factory, livekit_service=_FakeLiveKitService())
     try:
         with TestClient(app) as client:
@@ -215,11 +191,15 @@ def test_info_returns_scenes_and_2d_bootstrap_policy() -> None:
             body = info.json()
             assert "campfire_2d" in body["capabilities"]
             assert body["default_campfire_scene_id"] == "retro_forest_camp_2d_v1"
-            assert len(body["scenes"]) == 7
-            assert body["scenes"][0]["scene_id"] == "forest_camp_v1"
-            assert body["scenes"][0]["renderer"] == "3d"
-            assert body["scene_ids"] == [s["scene_id"] for s in body["scenes"]]
-            retro = next(s for s in body["scenes"] if s["scene_id"] == "retro_forest_camp_2d_v1")
+            assert len(body["scenes"]) == 3
+            assert body["scenes"][0]["scene_id"] == "retro_forest_camp_2d_v1"
+            assert body["scenes"][0]["renderer"] == "2d"
+            assert body["scene_ids"] == [
+                "retro_forest_camp_2d_v1",
+                "medieval_tavern_2d_v1",
+                "forest_camp_v1",
+            ]
+            retro = body["scenes"][0]
             assert retro == {
                 "scene_id": "retro_forest_camp_2d_v1",
                 "display_name": "Retro Woodland Camp",
@@ -228,6 +208,16 @@ def test_info_returns_scenes_and_2d_bootstrap_policy() -> None:
                 "max_occupants": 16,
                 "tile_size": 16,
                 "mood_preset": "cozy_dusk",
+            }
+            tavern = body["scenes"][1]
+            assert tavern == {
+                "scene_id": "medieval_tavern_2d_v1",
+                "display_name": "Medieval Tavern",
+                "renderer": "2d",
+                "theme_tag": "tavern",
+                "max_occupants": 16,
+                "tile_size": 16,
+                "mood_preset": "warm_tavern",
             }
 
             with SyncSession(db.engine) as s:
@@ -244,13 +234,14 @@ def test_info_returns_scenes_and_2d_bootstrap_policy() -> None:
 
             owner = _register_user(client, db, username="owner", role="owner")
 
-            # Invalid default scene rejected with 422
-            bad_patch = client.patch(
-                "/api/v1/admin/settings",
-                headers=owner["headers"],
-                json={"default_campfire_scene_id": "moon_base_v99"},
-            )
-            assert bad_patch.status_code == 422
+            # Invalid and retired default scenes rejected with 422
+            for bad_scene in ("moon_base_v99", "starship_bridge_2d_v1", "scifi_outpost_v1"):
+                bad_patch = client.patch(
+                    "/api/v1/admin/settings",
+                    headers=owner["headers"],
+                    json={"default_campfire_scene_id": bad_scene},
+                )
+                assert bad_patch.status_code == 422
 
             # Valid PATCH updates default scene and broadcasts over WS
             with client.websocket_connect("/api/v1/ws") as ws:
@@ -260,57 +251,57 @@ def test_info_returns_scenes_and_2d_bootstrap_policy() -> None:
                 ok_patch = client.patch(
                     "/api/v1/admin/settings",
                     headers=owner["headers"],
-                    json={"default_campfire_scene_id": "starship_bridge_2d_v1"},
+                    json={"default_campfire_scene_id": "medieval_tavern_2d_v1"},
                 )
                 assert ok_patch.status_code == 200
-                assert ok_patch.json()["default_campfire_scene_id"] == "starship_bridge_2d_v1"
+                assert ok_patch.json()["default_campfire_scene_id"] == "medieval_tavern_2d_v1"
 
                 evt = _collect_until_type(ws, "server_settings_updated")
-                assert evt["payload"]["default_campfire_scene_id"] == "starship_bridge_2d_v1"
+                assert evt["payload"]["default_campfire_scene_id"] == "medieval_tavern_2d_v1"
 
             assert client.get("/api/v1/info").json()["default_campfire_scene_id"] == (
-                "starship_bridge_2d_v1"
+                "medieval_tavern_2d_v1"
             )
 
             # Creating a campfire channel with omitted scene_id uses the updated server default
             created_default = client.post(
                 "/api/v1/channels",
                 headers=owner["headers"],
-                json={"name": "Deck Alpha", "type": "campfire"},
+                json={"name": "The Prancing Stag", "type": "campfire"},
             )
             assert created_default.status_code == 201, created_default.text
             ch_default = created_default.json()
-            assert ch_default["scene_id"] == "starship_bridge_2d_v1"
-            assert ch_default["theme_tag"] == "scifi"
+            assert ch_default["scene_id"] == "medieval_tavern_2d_v1"
+            assert ch_default["theme_tag"] == "tavern"
 
             # Explicit scene_id auto-fills theme_tag when omitted
-            created_saloon = client.post(
+            created_3d = client.post(
                 "/api/v1/channels",
                 headers=owner["headers"],
                 json={
-                    "name": "High Noon",
+                    "name": "3D Clearing",
                     "type": "campfire",
-                    "scene_id": "wild_west_saloon_2d_v1",
+                    "scene_id": "forest_camp_v1",
                 },
             )
-            assert created_saloon.status_code == 201, created_saloon.text
-            ch_saloon = created_saloon.json()
-            assert ch_saloon["scene_id"] == "wild_west_saloon_2d_v1"
-            assert ch_saloon["theme_tag"] == "western"
+            assert created_3d.status_code == 201, created_3d.text
+            ch_3d = created_3d.json()
+            assert ch_3d["scene_id"] == "forest_camp_v1"
+            assert ch_3d["theme_tag"] == "fantasy"
 
             # Switching scene_id without theme_tag syncs theme_tag to new manifest
             switched = client.patch(
-                f"/api/v1/channels/{ch_saloon['id']}",
+                f"/api/v1/channels/{ch_3d['id']}",
                 headers=owner["headers"],
-                json={"scene_id": "dark_hearth_2d_v1"},
+                json={"scene_id": "medieval_tavern_2d_v1"},
             )
             assert switched.status_code == 200, switched.text
-            assert switched.json()["scene_id"] == "dark_hearth_2d_v1"
-            assert switched.json()["theme_tag"] == "dark"
+            assert switched.json()["scene_id"] == "medieval_tavern_2d_v1"
+            assert switched.json()["theme_tag"] == "tavern"
 
             # Explicit theme_tag is preserved when switching scene_id
             switched_custom = client.patch(
-                f"/api/v1/channels/{ch_saloon['id']}",
+                f"/api/v1/channels/{ch_3d['id']}",
                 headers=owner["headers"],
                 json={"scene_id": "forest_camp_v1", "theme_tag": "custom_autumn"},
             )
@@ -318,23 +309,24 @@ def test_info_returns_scenes_and_2d_bootstrap_policy() -> None:
             assert switched_custom.json()["scene_id"] == "forest_camp_v1"
             assert switched_custom.json()["theme_tag"] == "custom_autumn"
 
-            # Invalid scene_id on create & patch returns 422
-            assert (
-                client.post(
-                    "/api/v1/channels",
-                    headers=owner["headers"],
-                    json={"name": "Nope", "type": "campfire", "scene_id": "unknown_2d"},
-                ).status_code
-                == 422
-            )
-            assert (
-                client.patch(
-                    f"/api/v1/channels/{ch_saloon['id']}",
-                    headers=owner["headers"],
-                    json={"scene_id": "unknown_2d"},
-                ).status_code
-                == 422
-            )
+            # Invalid & retired scene_id on create & patch returns 422
+            for bad_scene in ("unknown_2d", "wild_west_saloon_v1", "dark_hearth_2d_v1"):
+                assert (
+                    client.post(
+                        "/api/v1/channels",
+                        headers=owner["headers"],
+                        json={"name": "Nope", "type": "campfire", "scene_id": bad_scene},
+                    ).status_code
+                    == 422
+                )
+                assert (
+                    client.patch(
+                        f"/api/v1/channels/{ch_3d['id']}",
+                        headers=owner["headers"],
+                        json={"scene_id": bad_scene},
+                    ).status_code
+                    == 422
+                )
     finally:
         db.dispose()
 
@@ -355,16 +347,16 @@ def test_per_channel_avatar_overrides_crud_and_idor_guards() -> None:
                 json={
                     "name": "Saloon",
                     "type": "campfire",
-                    "scene_id": "wild_west_saloon_2d_v1",
+                    "scene_id": "medieval_tavern_2d_v1",
                 },
             ).json()
             priv_ch = client.post(
                 "/api/v1/channels",
                 headers=owner["headers"],
                 json={
-                    "name": "Secret Deck",
+                    "name": "Secret Glade",
                     "type": "campfire",
-                    "scene_id": "starship_bridge_2d_v1",
+                    "scene_id": "forest_camp_v1",
                     "is_private": True,
                 },
             ).json()
@@ -475,9 +467,9 @@ def test_delete_avatar_preset_crud_idor_and_default_clear() -> None:
                 "/api/v1/channels",
                 headers=owner["headers"],
                 json={
-                    "name": "Saloon",
+                    "name": "Tavern",
                     "type": "campfire",
-                    "scene_id": "wild_west_saloon_2d_v1",
+                    "scene_id": "medieval_tavern_2d_v1",
                 },
             ).json()
 
@@ -795,7 +787,7 @@ def test_wave6_security_hardening_avatars_manifests_channels_and_bootstrap(tmp_p
             )
 
             # Bootstrap does NOT seed a duplicate campfire when default scene changes
-            cfg2 = _make_settings(default_campfire_scene_id="starship_bridge_2d_v1")
+            cfg2 = _make_settings(default_campfire_scene_id="medieval_tavern_2d_v1")
             pub_bytes = sig_keygen().public_key
 
             async def _reseed() -> None:
@@ -810,3 +802,68 @@ def test_wave6_security_hardening_avatars_manifests_channels_and_bootstrap(tmp_p
                 assert len(campfires) == 1
     finally:
         db.dispose()
+
+
+def test_alembic_0011_remaps_retired_scenes_and_updates_default(tmp_path: Path) -> None:
+    sqlite_path = tmp_path / "wave4_0011.db"
+    sqlite_url = f"sqlite:///{sqlite_path}"
+    sq_cfg = AlembicConfig(str(_SERVER_ROOT / "alembic.ini"))
+    sq_cfg.set_main_option("script_location", str(_SERVER_ROOT / "alembic"))
+    sq_cfg.set_main_option("sqlalchemy.url", sqlite_url)
+    command.upgrade(sq_cfg, "0010_user_deleted_status")
+
+    eng = create_engine(sqlite_url)
+    try:
+        with SyncSession(eng) as s:
+            s.add(
+                ServerSettings(
+                    id=1,
+                    community_name="Legacy",
+                    default_campfire_scene_id="starship_bridge_2d_v1",
+                    server_sig_public_key=b"\x01" * 32,
+                )
+            )
+            c_2d = Channel(
+                name="Old Deck",
+                type="campfire",
+                position=0,
+                scene_id="starship_bridge_2d_v1",
+                theme_tag="scifi",
+                max_occupants=16,
+            )
+            c_3d = Channel(
+                name="Old Outpost",
+                type="campfire",
+                position=1,
+                scene_id="scifi_outpost_v1",
+                theme_tag="scifi",
+                max_occupants=16,
+            )
+            c_keep = Channel(
+                name="Keep 3D",
+                type="campfire",
+                position=2,
+                scene_id="forest_camp_v1",
+                theme_tag="fantasy",
+                max_occupants=16,
+            )
+            s.add_all([c_2d, c_3d, c_keep])
+            s.commit()
+
+        command.upgrade(sq_cfg, "head")
+
+        with SyncSession(eng) as s:
+            ss = s.get(ServerSettings, 1)
+            assert ss is not None
+            assert ss.default_campfire_scene_id == "retro_forest_camp_2d_v1"
+            rows = {
+                c.name: (c.scene_id, c.theme_tag)
+                for c in s.execute(select(Channel)).scalars().all()
+            }
+            assert rows["Old Deck"] == ("retro_forest_camp_2d_v1", "fantasy")
+            assert rows["Old Outpost"] == ("forest_camp_v1", "fantasy")
+            assert rows["Keep 3D"] == ("forest_camp_v1", "fantasy")
+
+        command.downgrade(sq_cfg, "0010_user_deleted_status")
+    finally:
+        eng.dispose()

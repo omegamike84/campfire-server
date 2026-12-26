@@ -332,7 +332,7 @@ async def create_channel(
             scene_id = (
                 server_cfg.default_campfire_scene_id
                 if server_cfg is not None and server_cfg.default_campfire_scene_id
-                else (cfg.default_campfire_scene_id or "forest_camp_v1")
+                else (cfg.default_campfire_scene_id or "retro_forest_camp_2d_v1")
             )
         manifest = manifests.get(scene_id)
         if manifest is None:

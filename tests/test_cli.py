@@ -81,7 +81,7 @@ def test_cli_create_owner_and_create_invite(tmp_path: Path, capsys) -> None:
             assert [(c.name, c.type, c.position) for c in channels] == [
                 ("general", "text", 0),
                 ("Lounge", "video", 1),
-                ("Forest Camp", "campfire", 2),
+                ("Retro Woodland Camp", "campfire", 2),
             ]
 
             owner_inv = s.execute(
