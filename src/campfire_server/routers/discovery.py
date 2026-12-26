@@ -1,0 +1,426 @@
+"""Phase 9: "The Campsite" discovery graph, PQ Server Cards & opt-in Nexus endpoints."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi.security import HTTPAuthorizationCredentials
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from campfire_server.config import Settings
+from campfire_server.db.models import (
+    Channel,
+    FederatedDomainRule,
+    FederatedPeer,
+    FederationDirectoryCard,
+    ServerSettings,
+)
+from campfire_server.federation.crypto import (
+    S2S_HEADER_ORIGIN,
+    S2S_HEADER_SIGNATURE,
+    verify_s2s_request,
+)
+from campfire_server.federation.discovery import (
+    DISCOVERY_MAX_CACHED_CARDS,
+    SERVER_CARD_MAX_DESCRIPTION_LEN,
+    SERVER_CARD_MAX_PUBLIC_LINK_LEN,
+    SERVER_CARD_MAX_TAGS,
+    ServerCardValidationError,
+    build_and_sign_server_card,
+    checkin_to_nexus,
+    sync_peer_directory_gossip,
+    validate_discovery_tags,
+    validate_public_link,
+)
+from campfire_server.pqc import encrypt_server_secret
+from campfire_server.security.deps import (
+    AuthContext,
+    _resolve_auth,
+    ensure_not_guest,
+    get_db,
+    require_role,
+)
+from campfire_server.security.rate_limit import check_rate_limit
+from campfire_server.security.server_secrets import NEXUS_ADMIN_CONTACT_PURPOSE
+from campfire_server.security.ssrf import (
+    SsrfValidationError,
+    validate_and_resolve_federation_url,
+)
+
+router = APIRouter(tags=["discovery"])
+
+_DISCOVERY_RATE_LIMIT = 60
+_DISCOVERY_RATE_WINDOW_SECONDS = 60
+
+
+class ServerCardEnvelopeResponse(BaseModel):
+    card: dict[str, Any]
+    signature: str
+
+
+class DirectoryCardEntry(BaseModel):
+    hop_distance: int
+    card: dict[str, Any]
+    signature: str
+
+
+class FederationDirectoryResponse(BaseModel):
+    local_card: ServerCardEnvelopeResponse | None = None
+    cards: list[DirectoryCardEntry] = Field(default_factory=list)
+
+
+class DiscoverySettingsResponse(BaseModel):
+    nexus_url: str | None = None
+    nexus_list_publicly: bool = False
+    discovery_gossip_enabled: bool = False
+    telemetry_opt_in: bool = False
+    discovery_description: str = ""
+    discovery_tags: list[str] = Field(default_factory=list)
+    discovery_public_link: str | None = None
+    has_nexus_admin_contact: bool = False
+    federation_enabled: bool = True
+    cached_card_count: int = 0
+    listed_channel_count: int = 0
+
+
+class UpdateDiscoverySettingsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    nexus_url: str | None = Field(default=None, max_length=512)
+    nexus_list_publicly: bool | None = None
+    discovery_gossip_enabled: bool | None = None
+    telemetry_opt_in: bool | None = None
+    discovery_description: str | None = Field(
+        default=None, max_length=SERVER_CARD_MAX_DESCRIPTION_LEN
+    )
+    discovery_tags: list[str] | None = Field(default=None, max_length=SERVER_CARD_MAX_TAGS)
+    discovery_public_link: str | None = Field(
+        default=None, max_length=SERVER_CARD_MAX_PUBLIC_LINK_LEN
+    )
+    nexus_admin_contact: str | None = Field(default=None, max_length=254)
+
+
+class GossipSyncResponse(BaseModel):
+    enabled: bool
+    peers_queried: int
+    cards_verified: int
+    cards_upserted: int
+    cards_rejected: int
+    cards_pruned: int
+    errors: list[str] = Field(default_factory=list)
+
+
+class NexusCheckinResponse(BaseModel):
+    listed: bool
+    telemetry_sent: bool
+    listing_status_code: int | None = None
+    telemetry_status_code: int | None = None
+    errors: list[str] = Field(default_factory=list)
+
+
+async def _build_settings_response(
+    db: AsyncSession,
+    server_cfg: ServerSettings,
+) -> DiscoverySettingsResponse:
+    now = datetime.now(UTC)
+    cached_count = int(
+        (
+            await db.execute(
+                select(func.count(FederationDirectoryCard.domain)).where(
+                    FederationDirectoryCard.expires_at > now
+                )
+            )
+        ).scalar_one()
+        or 0
+    )
+    listed_count = int(
+        (
+            await db.execute(
+                select(func.count(Channel.id)).where(
+                    Channel.is_listed.is_(True),
+                    Channel.is_private.is_(False),
+                    Channel.type != "dm",
+                    Channel.federation_access != "local_only",
+                )
+            )
+        ).scalar_one()
+        or 0
+    )
+    tags = (
+        list(server_cfg.discovery_tags_json)
+        if isinstance(server_cfg.discovery_tags_json, list)
+        else []
+    )
+    return DiscoverySettingsResponse(
+        nexus_url=server_cfg.nexus_url,
+        nexus_list_publicly=bool(server_cfg.nexus_list_publicly),
+        discovery_gossip_enabled=bool(server_cfg.discovery_gossip_enabled),
+        telemetry_opt_in=bool(server_cfg.telemetry_opt_in),
+        discovery_description=server_cfg.discovery_description or "",
+        discovery_tags=tags,
+        discovery_public_link=server_cfg.discovery_public_link,
+        has_nexus_admin_contact=bool(server_cfg.nexus_admin_contact_enc),
+        federation_enabled=bool(server_cfg.federation_enabled),
+        cached_card_count=cached_count,
+        listed_channel_count=listed_count,
+    )
+
+
+def _extract_bearer_credentials(request: Request) -> HTTPAuthorizationCredentials | None:
+    auth_header = (request.headers.get("authorization") or "").strip()
+    if not auth_header:
+        return None
+    scheme, _, token = auth_header.partition(" ")
+    if not scheme or not token:
+        return None
+    return HTTPAuthorizationCredentials(scheme=scheme, credentials=token.strip())
+
+
+# ---------------------------------------------------------------------------
+# 1. Public PQ-Signed Server Card
+# ---------------------------------------------------------------------------
+
+
+@router.get("/api/v1/federation/card", response_model=ServerCardEnvelopeResponse)
+async def get_server_card(
+    request: Request,
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> ServerCardEnvelopeResponse:
+    """Return this server's PQ-signed Server Card if explicitly opted in."""
+    check_rate_limit(
+        request,
+        "federation_card",
+        limit=_DISCOVERY_RATE_LIMIT,
+        window_seconds=_DISCOVERY_RATE_WINDOW_SECONDS,
+    )
+    server_cfg = await db.get(ServerSettings, 1)
+    if (
+        server_cfg is None
+        or not server_cfg.federation_enabled
+        or (not server_cfg.nexus_list_publicly and not server_cfg.discovery_gossip_enabled)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="card_not_listed",
+        )
+    envelope = await build_and_sign_server_card(request.app.state, db)
+    return ServerCardEnvelopeResponse(
+        card=envelope["card"],
+        signature=envelope["signature"],
+    )
+
+
+# ---------------------------------------------------------------------------
+# 2. Local Auth or S2S Discovery Directory (1-2 hop gossip cache)
+# ---------------------------------------------------------------------------
+
+
+@router.get("/api/v1/federation/directory", response_model=FederationDirectoryResponse)
+async def get_federation_directory(
+    request: Request,
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> FederationDirectoryResponse:
+    """Return local card (if opted in) and cached verified 1-2 hop peer cards."""
+    check_rate_limit(
+        request,
+        "federation_directory",
+        limit=_DISCOVERY_RATE_LIMIT,
+        window_seconds=_DISCOVERY_RATE_WINDOW_SECONDS,
+    )
+
+    is_s2s = bool(
+        request.headers.get(S2S_HEADER_SIGNATURE) or request.headers.get(S2S_HEADER_ORIGIN)
+    )
+    if is_s2s:
+        await verify_s2s_request(request, db, require_peered=True)
+    else:
+        creds = _extract_bearer_credentials(request)
+        auth = await _resolve_auth(request, creds, db, allow_unregistered_bot=False)
+        ensure_not_guest(auth)
+
+    server_cfg = await db.get(ServerSettings, 1)
+    if server_cfg is None or not server_cfg.federation_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="federation_disabled",
+        )
+
+    local_card_resp: ServerCardEnvelopeResponse | None = None
+    if server_cfg.nexus_list_publicly or server_cfg.discovery_gossip_enabled:
+        env = await build_and_sign_server_card(request.app.state, db)
+        local_card_resp = ServerCardEnvelopeResponse(
+            card=env["card"],
+            signature=env["signature"],
+        )
+
+    now = datetime.now(UTC)
+    blocked_domains = {
+        str(d).strip().lower()
+        for d in (
+            await db.execute(
+                select(FederatedDomainRule.domain).where(FederatedDomainRule.rule == "block")
+            )
+        ).scalars().all()
+    }
+    suspended_domains = {
+        str(d).strip().lower()
+        for d in (
+            await db.execute(
+                select(FederatedPeer.domain).where(FederatedPeer.status == "suspended")
+            )
+        ).scalars().all()
+    }
+    excluded = blocked_domains | suspended_domains
+
+    query = select(FederationDirectoryCard).where(FederationDirectoryCard.expires_at > now)
+    if excluded:
+        query = query.where(FederationDirectoryCard.domain.notin_(excluded))
+    query = query.order_by(
+        FederationDirectoryCard.hop_distance.asc(),
+        FederationDirectoryCard.domain.asc(),
+    ).limit(DISCOVERY_MAX_CACHED_CARDS)
+
+    rows = (await db.execute(query)).scalars().all()
+    cards = [
+        DirectoryCardEntry(
+            hop_distance=int(row.hop_distance),
+            card=row.card_json,
+            signature=row.signature_b64,
+        )
+        for row in rows
+    ]
+    return FederationDirectoryResponse(local_card=local_card_resp, cards=cards)
+
+
+# ---------------------------------------------------------------------------
+# 3. Admin Discovery / Gossip / Nexus Settings & Actions
+# ---------------------------------------------------------------------------
+
+
+@router.get("/api/v1/admin/discovery/settings", response_model=DiscoverySettingsResponse)
+async def get_admin_discovery_settings(
+    _auth: AuthContext = Depends(require_role("owner", "admin")),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> DiscoverySettingsResponse:
+    """Return discovery, gossip, Nexus listing, and telemetry settings (never contact plaintext)."""
+    server_cfg = await db.get(ServerSettings, 1)
+    if server_cfg is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Server settings not initialized",
+        )
+    return await _build_settings_response(db, server_cfg)
+
+
+@router.patch("/api/v1/admin/discovery/settings", response_model=DiscoverySettingsResponse)
+async def update_admin_discovery_settings(
+    payload: UpdateDiscoverySettingsRequest,
+    request: Request,
+    _auth: AuthContext = Depends(require_role("owner", "admin")),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> DiscoverySettingsResponse:
+    """Update discovery card metadata, gossip/Nexus opt-ins, telemetry & encrypted contact."""
+    cfg: Settings = request.app.state.settings
+    server_cfg = await db.get(ServerSettings, 1)
+    if server_cfg is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Server settings not initialized",
+        )
+
+    fields = payload.model_fields_set
+
+    if "nexus_url" in fields:
+        if payload.nexus_url is None or not payload.nexus_url.strip():
+            server_cfg.nexus_url = None
+        else:
+            try:
+                normalized_url, _ = validate_and_resolve_federation_url(
+                    payload.nexus_url,
+                    allowlist=cfg.federation_allowlist_hosts,
+                    resolve_dns=False,
+                )
+            except SsrfValidationError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail=f"Invalid nexus_url: {exc}",
+                ) from exc
+            server_cfg.nexus_url = normalized_url.rstrip("/")
+
+    if "nexus_list_publicly" in fields and payload.nexus_list_publicly is not None:
+        server_cfg.nexus_list_publicly = payload.nexus_list_publicly
+
+    if "discovery_gossip_enabled" in fields and payload.discovery_gossip_enabled is not None:
+        server_cfg.discovery_gossip_enabled = payload.discovery_gossip_enabled
+
+    if "telemetry_opt_in" in fields and payload.telemetry_opt_in is not None:
+        server_cfg.telemetry_opt_in = payload.telemetry_opt_in
+
+    if "discovery_description" in fields:
+        server_cfg.discovery_description = (payload.discovery_description or "").strip()
+
+    if "discovery_tags" in fields:
+        if payload.discovery_tags is None:
+            server_cfg.discovery_tags_json = []
+        else:
+            try:
+                server_cfg.discovery_tags_json = validate_discovery_tags(payload.discovery_tags)
+            except ServerCardValidationError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail=str(exc),
+                ) from exc
+
+    if "discovery_public_link" in fields:
+        try:
+            server_cfg.discovery_public_link = validate_public_link(payload.discovery_public_link)
+        except ServerCardValidationError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=str(exc),
+            ) from exc
+
+    if "nexus_admin_contact" in fields:
+        raw_contact = payload.nexus_admin_contact
+        if raw_contact is None or not raw_contact.strip():
+            server_cfg.nexus_admin_contact_enc = None
+        else:
+            server_cfg.nexus_admin_contact_enc = encrypt_server_secret(
+                cfg.secret_key_bytes,
+                NEXUS_ADMIN_CONTACT_PURPOSE,
+                raw_contact.strip().encode("utf-8"),
+            )
+
+    await db.commit()
+    await db.refresh(server_cfg)
+    return await _build_settings_response(db, server_cfg)
+
+
+@router.post("/api/v1/admin/discovery/gossip/sync", response_model=GossipSyncResponse)
+async def trigger_gossip_sync(
+    request: Request,
+    _auth: AuthContext = Depends(require_role("owner", "admin")),  # noqa: B008
+) -> GossipSyncResponse:
+    """Trigger an immediate 1-2 hop peer directory gossip sync."""
+    summary = await sync_peer_directory_gossip(
+        request.app.state,
+        request.app.state.db_session_factory,
+    )
+    return GossipSyncResponse(**summary)
+
+
+@router.post("/api/v1/admin/discovery/nexus/checkin", response_model=NexusCheckinResponse)
+async def trigger_nexus_checkin(
+    request: Request,
+    _auth: AuthContext = Depends(require_role("owner", "admin")),  # noqa: B008
+) -> NexusCheckinResponse:
+    """Trigger an immediate opt-in Nexus listing check-in and/or anonymous telemetry ping."""
+    summary = await checkin_to_nexus(
+        request.app.state,
+        request.app.state.db_session_factory,
+    )
+    return NexusCheckinResponse(**summary)

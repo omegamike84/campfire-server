@@ -27,7 +27,7 @@ import threading
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import Final
+from typing import Any, Final
 from uuid import UUID
 
 import argon2
@@ -129,7 +129,13 @@ CEK_ENVELOPE_SIG_DOMAIN: Final[bytes] = b"campfire-cek-env-sig-v1|"
 SERVER_SECRET_INFO_PREFIX: Final[bytes] = b"campfire-server-secret-v1|"
 FED_S2S_SIG_DOMAIN: Final[bytes] = b"campfire-fed-s2s-v1|"
 GUEST_PASSPORT_SIG_DOMAIN: Final[bytes] = b"campfire-guest-passport-v1|"
+SERVER_CARD_SIG_DOMAIN: Final[bytes] = b"campfire-server-card-v1|"
 FEDERATED_DM_NAMESPACE_UUID: Final[UUID] = UUID("6f4e6a9c-3b2a-4c11-9d8e-7a5b2c1d0e8f")
+
+
+def canonical_json_compact(obj: Any) -> str:
+    """Serialize ``obj`` to canonical compact ASCII JSON with sorted keys."""
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
 
 
 class PqcError(Exception):

@@ -42,6 +42,7 @@ from campfire_server.db.models import (
     AccountClaimToken,
     Attachment,
     CustomRoom,
+    FederationDirectoryCard,
     FederationDmOutbox,
     FederationReplayNonce,
     PasswordResetToken,
@@ -50,6 +51,10 @@ from campfire_server.db.models import (
     Session,
 )
 from campfire_server.db.session import create_engine_and_sessionmaker
+from campfire_server.federation.discovery import (
+    checkin_to_nexus,
+    sync_peer_directory_gossip,
+)
 from campfire_server.federation.service import flush_federation_outbox
 from campfire_server.federation.transport import FederationClientProtocol, HttpFederationClient
 from campfire_server.logging_config import configure_logging
@@ -81,6 +86,7 @@ from campfire_server.routers import (
     channels,
     custom_avatars,
     custom_rooms,
+    discovery,
     dms,
     emojis,
     federation,
@@ -106,6 +112,7 @@ logger = logging.getLogger("campfire_server")
 _SERVER_IDENTITY_PURPOSE = "server_sig_private_key"
 _LIVEKIT_TOKEN_TTL_SECONDS = 600
 _MAINTENANCE_INTERVAL_SECONDS = 900.0
+_DISCOVERY_SYNC_INTERVAL_SECONDS = 1800.0
 _HEALTHZ_CACHE_TTL_SECONDS = 3.0
 _HEX_SHA384_RE = re.compile(r"^[0-9a-fA-F]{96}$")
 _ROLE_TYPE = Literal["owner", "admin", "moderator", "member"]
@@ -273,6 +280,7 @@ async def run_maintenance_sweep(
     account_claim_tokens_deleted = 0
     federation_nonces_deleted = 0
     federation_outbox_deleted = 0
+    directory_cards_deleted = 0
     orphan_attachments_deleted = 0
     outbox_delivered_cutoff = now - timedelta(days=7)
     outbox_failed_cutoff = now - timedelta(days=30)
@@ -319,6 +327,13 @@ async def run_maintenance_sweep(
             )
             await db.commit()
             federation_nonces_deleted = int(nonce_res.rowcount or 0)
+            dir_res = await db.execute(
+                delete(FederationDirectoryCard).where(
+                    FederationDirectoryCard.expires_at < now
+                )
+            )
+            await db.commit()
+            directory_cards_deleted = int(dir_res.rowcount or 0)
         federation_outbox_deleted = await _batch_delete_by_pk(
             session_factory,
             FederationDmOutbox,
@@ -377,6 +392,7 @@ async def run_maintenance_sweep(
         "account_claim_tokens_deleted": account_claim_tokens_deleted,
         "federation_nonces_deleted": federation_nonces_deleted,
         "federation_outbox_deleted": federation_outbox_deleted,
+        "directory_cards_deleted": directory_cards_deleted,
         "orphan_attachments_deleted": orphan_attachments_deleted,
         "rooms_pruned": rooms_pruned,
     }
@@ -455,6 +471,7 @@ def create_app(
                 )
 
         maintenance_task: asyncio.Task[None] | None = None
+        discovery_task: asyncio.Task[None] | None = None
 
         async def _maintenance_loop() -> None:
             while True:
@@ -479,12 +496,42 @@ def create_app(
                         extra={"error": type(exc).__name__},
                     )
 
+        async def _discovery_loop() -> None:
+            while True:
+                await asyncio.sleep(_DISCOVERY_SYNC_INTERVAL_SECONDS)
+                try:
+                    db_factory = app.state.db_session_factory
+                    if db_factory is None:
+                        continue
+                    async with db_factory() as db_session:
+                        s_cfg = await db_session.get(ServerSettings, 1)
+                    if s_cfg is None:
+                        continue
+                    if s_cfg.federation_enabled and s_cfg.discovery_gossip_enabled:
+                        await sync_peer_directory_gossip(app.state, db_factory)
+                    if s_cfg.nexus_url and (
+                        (s_cfg.federation_enabled and s_cfg.nexus_list_publicly)
+                        or s_cfg.telemetry_opt_in
+                    ):
+                        await checkin_to_nexus(app.state, db_factory)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning(
+                        "discovery periodic task failed",
+                        extra={"error": type(exc).__name__},
+                    )
+
         async with httpx.AsyncClient() as http_client:
             app.state.http_client = http_client
             if active_session_factory is not None:
                 maintenance_task = asyncio.create_task(
                     _maintenance_loop(),
                     name="campfire-maintenance-reaper",
+                )
+                discovery_task = asyncio.create_task(
+                    _discovery_loop(),
+                    name="campfire-discovery-sync",
                 )
             logger.info(
                 "campfire-server started",
@@ -504,6 +551,10 @@ def create_app(
                     maintenance_task.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
                         await maintenance_task
+                if discovery_task is not None:
+                    discovery_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await discovery_task
 
         lk_aclose = getattr(app.state.livekit_service, "aclose", None)
         if callable(lk_aclose):
@@ -775,6 +826,7 @@ def create_app(
     app.include_router(ai_agents.router)
     app.include_router(admin.router)
     app.include_router(federation.router)
+    app.include_router(discovery.router)
 
     if cfg.dev_mode:
 

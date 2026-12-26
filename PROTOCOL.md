@@ -1,10 +1,10 @@
-# Campfire Protocol Specification — v0.10 (Phase 8 Federation)
+# Campfire Protocol Specification — v0.11 (Phase 9 Discovery Graph & Nexus)
 
-> **Status:** Draft v0.10 (Phase 8: Post-Quantum Trusted-Server Federation, "Campfire Portals", Guest Passports & Federated Friends/DMs)  
+> **Status:** Draft v0.11 (Phase 9: "The Campsite" Discovery Graph, PQ Server Cards, 1–2 Hop Gossip & Opt-In Nexus Directory / Zero-PII Telemetry)  
 > **Suite Version:** `mlkem768-mldsa65-aes256gcm-v1`  
 > **Transport Baseline:** TLS 1.3 with Post-Quantum Hybrid Key Exchange (`X25519MLKEM768`)
 
-This document defines the public wire contract between `campfire-server` and native clients (`campfire-client` or compatible third-party clients/bots) for Phase 0, Phase 1, Phase 2, Phase 3 Wave 1, Phase 5, Phase 5.1, Phase 5.5, Phase 6 Wave 1, Phase 7 Wave 1, and Phase 8. All byte layouts, domain-separation labels, and HTTP/WebSocket schemas in this spec are normative and verified by cross-language test vectors in `tests/vectors/pqc_v1_vectors.json`.
+This document defines the public wire contract between `campfire-server` and native clients (`campfire-client` or compatible third-party clients/bots) for Phase 0, Phase 1, Phase 2, Phase 3 Wave 1, Phase 5, Phase 5.1, Phase 5.5, Phase 6 Wave 1, Phase 7 Wave 1, Phase 8, and Phase 9. All byte layouts, domain-separation labels, and HTTP/WebSocket schemas in this spec are normative and verified by cross-language test vectors in `tests/vectors/pqc_v1_vectors.json`.
 
 ---
 
@@ -1218,3 +1218,98 @@ On `POST /api/v1/channels/{id}/guest/enter`:
 | `GET/PUT /api/v1/admin/channels/{id}/federation-peers` | `owner`, `admin` | Manage `federated_allowlist` peer domains per channel. |
 | `POST/DELETE /api/v1/admin/federation/guests/{handle}/ban` | `owner`, `admin` | Ban or unban a remote guest handle. |
 | `GET /api/v1/admin/federation/outbox` / `POST .../outbox/retry` | `owner`, `admin` | Inspect and retry pending/failed store-and-forward S2S deliveries. |
+
+---
+
+## 11. Phase 9 "The Campsite" Discovery Graph & Opt-In Nexus (`discovery_v1`)
+
+Discovery, peer gossip, public Nexus listing, and anonymous telemetry are **strictly double opt-in and default-off** (`nexus_list_publicly = false`, `discovery_gossip_enabled = false`, `telemetry_opt_in = false`, and `channels.is_listed = false`).
+
+### 11.1 Unified PQ-Signed Server Card
+
+* **Domain-separation label:** `SERVER_CARD_SIG_DOMAIN = b"campfire-server-card-v1|"`
+* **Canonical signing bytes:** `canonical_json_compact(card).encode("utf-8")` = `json.dumps(card, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")`
+* **Envelope shape:**
+  ```json
+  {
+    "card": {
+      "schema_version": 1,
+      "domain": "alpha.example",
+      "api_base_url": "https://alpha.example",
+      "community_name": "Alpha Campfire",
+      "description": "Cozy late-night retro chats.",
+      "tags": ["cozy", "retro-gaming"],
+      "public_link": "https://alpha.example/welcome",
+      "require_invite": true,
+      "server_sig_public_key": "<base64 of 1984-byte Ed25519||ML-DSA-65 public key>",
+      "server_sig_fingerprint_sha384": "<96-char lowercase hex SHA-384>",
+      "listed_rooms": [
+        {
+          "channel_id": "<uuid>",
+          "name": "hearth",
+          "type": "campfire",
+          "scene_id": "retro_forest_camp_2d_v1",
+          "theme_tag": "forest",
+          "federation_access": "federated_public",
+          "occupant_count": 2,
+          "max_occupants": 16
+        }
+      ],
+      "linked_portals": ["beta.example"],
+      "issued_at": "2026-12-26T21:00:00Z",
+      "expires_at": "2026-12-26T22:00:00Z"
+    },
+    "signature": "<base64 of 3373-byte Hybrid Ed25519+ML-DSA-65 signature>"
+  }
+  ```
+
+**Strict Verification Rules:**
+1. `schema_version == 1`.
+2. `domain` is a valid lowercase hostname.
+3. `api_base_url` host matches `domain`; `https://` is required unless host is explicitly allowlisted in `CAMPFIRE_FEDERATION_ALLOWLIST`.
+4. `community_name` `1..120` chars, `description` `0..500` chars, `tags` `<= 12` matching `^[a-z0-9-]{1,24}$`, `public_link` `null` or `https://` `<= 512` chars.
+5. `issued_at <= now + 300s`, `expires_at > now`, and `0 < (expires_at - issued_at) <= 86400` (default `3600`).
+6. `server_sig_public_key` decodes to exact `1984` bytes and `SHA-384(pub).hex()` matches `server_sig_fingerprint_sha384` in constant time.
+7. Hybrid `Ed25519 + ML-DSA-65` signature verifies over `SERVER_CARD_SIG_DOMAIN || canonical_json_compact(card).encode("utf-8")`.
+8. `listed_rooms` (`<= 32`) NEVER include private, `dm`, or `local_only` channels (enforced both by DB `CheckConstraint` and SQL predicates). Zero E2EE content and zero user identities ever appear on cards. `linked_portals` (`<= 64`) list active `'peered'` lowercase domains.
+
+### 11.2 1–2 Hop Decentralized Gossip
+
+* Servers with `federation_enabled = true` and `discovery_gossip_enabled = true` fetch `GET /api/v1/federation/card` (hop 1) and signed S2S `GET /api/v1/federation/directory` (hop 2) from active `'peered'` peers using the SSRF-hardened DNS-pinned transport.
+* Every card is verified locally before upserting into `federation_directory_cards`. Blocked (`federated_domain_rules.rule = 'block'`), suspended, expired, self, tampered, and `hop_distance > 2` cards are rejected.
+* Cache bounds: max `128` cached cards, max `64` cards inspected per peer, payload cap `<= 512 KiB`.
+
+### 11.3 Opt-In Central Nexus Check-In, Domain Verification & Self-Unlist
+
+* When `nexus_list_publicly = true` (and `federation_enabled = true`) and `nexus_url` is configured, the server posts `{ "card": ..., "signature": ..., "admin_contact"?: "..." }` to `POST <nexus_url>/api/v1/nexus/checkin`.
+  * `admin_contact` is stored encrypted at rest in `server_settings.nexus_admin_contact_enc` (`AES-256-GCM` with `HKDF-SHA384(CAMPFIRE_SECRET_KEY)`, purpose `"nexus_admin_contact"`, rotated by `rotate_server_secret_key()`), never returned on any public or admin API endpoint (`has_nexus_admin_contact: bool` only).
+  * The Nexus verifies domain ownership by fetching `GET https://<domain>/.well-known/campfire-server` (and/or `/api/v1/federation/card`) and matching `server_sig_fingerprint_sha384` before publishing the listing.
+  * Self-unlist: setting `nexus_list_publicly = false` immediately makes `GET /api/v1/federation/card` return `404 card_not_listed` and halts check-ins so listings expire naturally (or are removed via signed Nexus unlist).
+
+### 11.4 Zero-PII Anonymous Telemetry (Independent Opt-In)
+
+* Sent **only** when `telemetry_opt_in = true` and `nexus_url` is configured (completely independent from `nexus_list_publicly`) to `POST <nexus_url>/api/v1/nexus/telemetry`:
+  ```json
+  {
+    "schema_version": 1,
+    "install_hash": "<first 32 hex chars of SHA-384(server_sig_public_key + b'campfire-telemetry-v1')>",
+    "server_version": "0.1.0",
+    "os_name": "linux",
+    "arch": "x86_64",
+    "active_campfire_rooms": 2,
+    "occupancy_bucket": "1-5",
+    "feature_flags": ["federation_enabled", "require_invite"]
+  }
+  ```
+* `occupancy_bucket` is one of `"0"`, `"1-5"`, `"6-15"`, `"16-50"`, `"51+"`. Contains **zero** IPs, domains, URLs, usernames, channel names, or secrets.
+
+### 11.5 Endpoints Summary
+
+| Method & Path | Auth | Purpose |
+| --- | --- | --- |
+| `GET /api/v1/federation/card` | Public (rate-limited) | Return PQ-signed Server Card, or `404 card_not_listed` when disabled/unlisted. |
+| `GET /api/v1/federation/directory` | Local non-guest Bearer or S2S signed | Return `{ local_card, cards: [{ hop_distance, card, signature }] }` excluding expired/blocked/suspended. |
+| `GET /api/v1/admin/discovery/settings` | `owner`, `admin` | Read discovery, gossip, Nexus & telemetry settings (never plaintext `nexus_admin_contact`). |
+| `PATCH /api/v1/admin/discovery/settings` | `owner`, `admin` | Update settings (SSRF-validates `nexus_url`, validates tags & `https://` link, encrypts contact). |
+| `POST /api/v1/admin/discovery/gossip/sync` | `owner`, `admin` | Trigger immediate 1–2 hop peer directory gossip sync. |
+| `POST /api/v1/admin/discovery/nexus/checkin` | `owner`, `admin` | Trigger immediate opt-in Nexus check-in and/or anonymous telemetry ping. |

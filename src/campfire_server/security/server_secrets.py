@@ -15,6 +15,7 @@ MOD_LOG_SECRET_PURPOSE: Final[str] = "mod_log"  # noqa: S105
 SERVER_SECRETS_PURPOSE: Final[str] = "server_secrets"
 AI_AGENT_API_KEY_PURPOSE: Final[str] = "ai_agent_api_key"
 AI_AGENT_SOUL_MD_PURPOSE: Final[str] = "ai_agent_soul_md"
+NEXUS_ADMIN_CONTACT_PURPOSE: Final[str] = "nexus_admin_contact"
 
 
 def encrypt_mod_log_note(secret_key_bytes: bytes, note: str | dict[str, Any]) -> bytes:

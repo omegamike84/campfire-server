@@ -31,6 +31,7 @@ DEFAULT_CAPABILITIES: Final[list[str]] = [
     "custom_emojis",
     "encrypted_attachments",
     "federation_v1",
+    "discovery_v1",
 ]
 
 # Known .env.example / development placeholders rejected when CAMPFIRE_DEV_MODE=false

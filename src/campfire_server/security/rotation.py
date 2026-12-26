@@ -48,6 +48,7 @@ from campfire_server.pqc import (
 from campfire_server.security.server_secrets import (
     AI_AGENT_API_KEY_PURPOSE,
     AI_AGENT_SOUL_MD_PURPOSE,
+    NEXUS_ADMIN_CONTACT_PURPOSE,
     SERVER_SECRETS_PURPOSE,
     decrypt_mod_log_note,
     encrypt_mod_log_note,
@@ -86,6 +87,7 @@ class RotationSummary:
     jwt_access_tokens_invalidated: bool = True
     ai_agent_secrets_rotated: int = 0
     federated_domain_rules_rotated: int = 0
+    nexus_admin_contact_rotated: bool = False
 
 
 def parse_secret_key_hex(raw_hex: str, *, label: str) -> bytes:
@@ -210,10 +212,11 @@ def rotate_server_secret_key(
     emails_rotated = 0
     ai_agent_secrets_rotated = 0
     federated_domain_rules_rotated = 0
+    nexus_admin_contact_rotated = False
 
     try:
         with SyncSession(bind=engine) as session:
-            # 2. ServerSettings.encrypted_server_secrets
+            # 2. ServerSettings.encrypted_server_secrets & nexus_admin_contact_enc
             settings_row = session.get(ServerSettings, 1)
             if settings_row is not None and settings_row.encrypted_server_secrets:
                 try:
@@ -232,6 +235,23 @@ def rotate_server_secret_key(
                     raw_secrets,
                 )
                 server_settings_rotated = True
+            if settings_row is not None and settings_row.nexus_admin_contact_enc:
+                try:
+                    raw_contact = decrypt_server_secret(
+                        old_key_bytes,
+                        NEXUS_ADMIN_CONTACT_PURPOSE,
+                        settings_row.nexus_admin_contact_enc,
+                    )
+                except (PqcDecryptionError, ValueError) as exc:
+                    raise RotationError(
+                        "Failed to decrypt server_settings.nexus_admin_contact_enc with old key"
+                    ) from exc
+                settings_row.nexus_admin_contact_enc = encrypt_server_secret(
+                    new_key_bytes,
+                    NEXUS_ADMIN_CONTACT_PURPOSE,
+                    raw_contact,
+                )
+                nexus_admin_contact_rotated = True
 
             # 3. ModerationLog.notes_encrypted (skip opaque client-E2EE blobs byte-for-byte)
             mod_rows = (
@@ -443,4 +463,5 @@ def rotate_server_secret_key(
         jwt_access_tokens_invalidated=True,
         ai_agent_secrets_rotated=ai_agent_secrets_rotated,
         federated_domain_rules_rotated=federated_domain_rules_rotated,
+        nexus_admin_contact_rotated=nexus_admin_contact_rotated,
     )

@@ -97,6 +97,7 @@ class ChannelPublic(BaseModel):
     type: ChannelType
     position: int
     is_private: bool
+    is_listed: bool = False
     federation_access: FederationAccessType
     current_key_epoch: int
     cek_rotation_pending: bool = False
@@ -122,6 +123,7 @@ class CreateChannelRequest(BaseModel):
     type: ChannelType
     position: int = Field(default=0, ge=0, le=10_000)
     is_private: bool = False
+    is_listed: bool = False
     federation_access: FederationAccessType = "local_only"
     theme_tag: str | None = Field(default=None, max_length=64)
     scene_id: str | None = Field(default=None, max_length=64)
@@ -146,6 +148,7 @@ class UpdateChannelRequest(BaseModel):
     name_ciphertext: str | None = None
     position: int | None = Field(default=None, ge=0, le=10_000)
     is_private: bool | None = None
+    is_listed: bool | None = None
     federation_access: FederationAccessType | None = None
     theme_tag: str | None = Field(default=None, max_length=64)
     scene_id: str | None = Field(default=None, max_length=64)
@@ -319,6 +322,7 @@ def _channel_to_public(
         type=row.type,  # type: ignore[arg-type]
         position=row.position,
         is_private=row.is_private,
+        is_listed=bool(row.is_listed),
         federation_access=row.federation_access,  # type: ignore[arg-type]
         current_key_epoch=row.current_key_epoch,
         cek_rotation_pending=row.cek_rotation_pending,
@@ -551,12 +555,24 @@ async def create_channel(
             detail="scene_id is only allowed on campfire channels",
         )
 
+    if payload.is_listed and (
+        payload.is_private or payload.type == "dm" or payload.federation_access == "local_only"
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=(
+                "is_listed may only be enabled on public, non-DM channels with "
+                "federation_access set to federated_public or federated_allowlist"
+            ),
+        )
+
     channel = Channel(
         name=payload.name.strip(),
         name_ciphertext=name_ct,
         type=payload.type,
         position=payload.position,
         is_private=payload.is_private,
+        is_listed=payload.is_listed,
         federation_access=payload.federation_access,
         current_key_epoch=1,
         theme_tag=theme_tag,
@@ -693,9 +709,32 @@ async def update_channel(
         if not was_private and channel.is_private:
             flipped_to_private = True
             channel.cek_rotation_pending = True
-            existing_member = await db.get(ChannelMember, (channel.id, auth.user.id))
-            if existing_member is None:
-                db.add(ChannelMember(channel_id=channel.id, user_id=auth.user.id))
+
+    if "is_listed" in fields and payload.is_listed is not None:
+        if payload.is_listed and (
+            channel.is_private
+            or channel.type == "dm"
+            or channel.federation_access == "local_only"
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=(
+                    "is_listed may only be enabled on public, non-DM channels with "
+                    "federation_access set to federated_public or federated_allowlist"
+                ),
+            )
+        channel.is_listed = payload.is_listed
+    elif (
+        channel.is_private
+        or channel.type == "dm"
+        or channel.federation_access == "local_only"
+    ):
+        channel.is_listed = False
+
+    if flipped_to_private:
+        existing_member = await db.get(ChannelMember, (channel.id, auth.user.id))
+        if existing_member is None:
+            db.add(ChannelMember(channel_id=channel.id, user_id=auth.user.id))
 
     guest_eviction_plan: GuestEvictionPlan | None = None
     if flipped_to_private or (

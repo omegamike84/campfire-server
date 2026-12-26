@@ -93,6 +93,18 @@ class ServerSettings(Base):
     telemetry_opt_in: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=text("false")
     )
+    # Phase 9 discovery card & gossip fields (strict double opt-in, default-off)
+    discovery_description: Mapped[str] = mapped_column(
+        String(500), nullable=False, default="", server_default=text("''")
+    )
+    discovery_tags_json: Mapped[list[str]] = mapped_column(
+        _JSONB, nullable=False, default=list, server_default=text("'[]'")
+    )
+    discovery_public_link: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    discovery_gossip_enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    nexus_admin_contact_enc: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
     # Phase 7 opt-in AI agents kill-switch (default-off)
     ai_agents_enabled: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=text("false")
@@ -399,6 +411,11 @@ class Channel(Base):
             "scene_source IN ('builtin','server_e2ee','workshop')",
             name="scene_source_valid",
         ),
+        CheckConstraint(
+            "NOT is_listed OR (is_private = false AND type != 'dm' "
+            "AND federation_access != 'local_only')",
+            name="is_listed_requires_public_federated",
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
@@ -409,6 +426,9 @@ class Channel(Base):
         Integer, nullable=False, default=0, server_default=text("0")
     )
     is_private: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    is_listed: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=text("false")
     )
     federation_access: Mapped[str] = mapped_column(
@@ -1352,4 +1372,32 @@ class FederationDmOutbox(Base):
         default=_utcnow,
         onupdate=_utcnow,
         server_default=func.now(),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Phase 9: "The Campsite" Discovery Graph & Opt-In Central Directory
+# ---------------------------------------------------------------------------
+
+
+class FederationDirectoryCard(Base):
+    """Cached, locally PQ-verified remote Server Cards discovered via 1-2 hop gossip."""
+
+    __tablename__ = "federation_directory_cards"
+    __table_args__ = (
+        CheckConstraint("domain = lower(domain)", name="domain_lowercase"),
+        CheckConstraint("hop_distance BETWEEN 1 AND 2", name="hop_distance_bounds"),
+        Index("ix_federation_directory_cards_expires_at", "expires_at"),
+    )
+
+    domain: Mapped[str] = mapped_column(String(255), primary_key=True)
+    hop_distance: Mapped[int] = mapped_column(Integer, nullable=False)
+    source_peer_domain: Mapped[str] = mapped_column(String(255), nullable=False)
+    server_sig_fingerprint_sha384: Mapped[str] = mapped_column(String(96), nullable=False)
+    card_json: Mapped[dict[str, Any]] = mapped_column(_JSONB, nullable=False)
+    signature_b64: Mapped[str] = mapped_column(String(5000), nullable=False)
+    issued_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    fetched_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
     )
