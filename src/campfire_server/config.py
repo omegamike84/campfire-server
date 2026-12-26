@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import secrets
 from pathlib import Path
 from typing import Final
@@ -10,6 +11,8 @@ from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from campfire_server import __version__
+
+_SCENE_ID_RE = re.compile(r"^[a-z0-9_]{1,64}$")
 
 API_VERSION: Final[str] = "v1"
 MIN_CLIENT_VERSION: Final[str] = "0.1.0"
@@ -100,6 +103,23 @@ class Settings(BaseSettings):
     smtp_tls: bool = Field(default=False)
 
     log_level: str = Field(default="INFO")
+
+    @field_validator("default_campfire_scene_id")
+    @classmethod
+    def _validate_default_campfire_scene_id(cls, value: str) -> str:
+        if not _SCENE_ID_RE.fullmatch(value):
+            raise ValueError(
+                "CAMPFIRE_DEFAULT_CAMPFIRE_SCENE_ID must match ^[a-z0-9_]{1,64}$"
+            )
+        return value
+
+    @field_validator("scene_ids")
+    @classmethod
+    def _validate_scene_ids(cls, value: list[str]) -> list[str]:
+        for sid in value:
+            if not _SCENE_ID_RE.fullmatch(sid):
+                raise ValueError(f"Invalid scene_id {sid!r}; must match ^[a-z0-9_]{{1,64}}$")
+        return value
 
     @field_validator("secret_key")
     @classmethod

@@ -156,12 +156,7 @@ async def ensure_server_initialized(
         changed = True
 
     campfire = (
-        await session.execute(
-            select(Channel).where(
-                Channel.name == campfire_name,
-                Channel.type == "campfire",
-            )
-        )
+        await session.execute(select(Channel.id).where(Channel.type == "campfire").limit(1))
     ).scalar_one_or_none()
     if campfire is None:
         session.add(
@@ -222,10 +217,7 @@ def ensure_server_initialized_sync(
         changed = True
 
     campfire = session.execute(
-        select(Channel).where(
-            Channel.name == campfire_name,
-            Channel.type == "campfire",
-        )
+        select(Channel.id).where(Channel.type == "campfire").limit(1)
     ).scalar_one_or_none()
     if campfire is None:
         session.add(

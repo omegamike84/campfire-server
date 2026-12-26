@@ -539,11 +539,11 @@ def test_delete_avatar_preset_crud_idor_and_default_clear() -> None:
         db.dispose()
 
 
-def test_alembic_0008_single_head_and_roundtrip(tmp_path: Path) -> None:
+def test_alembic_0009_single_head_and_roundtrip(tmp_path: Path) -> None:
     cfg = AlembicConfig(str(_SERVER_ROOT / "alembic.ini"))
     cfg.set_main_option("script_location", str(_SERVER_ROOT / "alembic"))
     script = ScriptDirectory.from_config(cfg)
-    assert script.get_heads() == ["0008_scenes_and_channel_avatars"]
+    assert script.get_heads() == ["0009_avatar_integrity_indexes"]
 
     # Check PostgreSQL offline SQL
     pg_buf = io.StringIO()
@@ -556,23 +556,25 @@ def test_alembic_0008_single_head_and_roundtrip(tmp_path: Path) -> None:
     with redirect_stdout(pg_buf):
         command.upgrade(
             pg_cfg,
-            "0007_scalability_indexes:0008_scenes_and_channel_avatars",
+            "0007_scalability_indexes:0009_avatar_integrity_indexes",
             sql=True,
         )
     pg_sql = pg_buf.getvalue()
     assert "default_campfire_scene_id" in pg_sql
     assert "user_campfire_avatars" in pg_sql
     assert "ix_user_campfire_avatars_channel_id" in pg_sql
+    assert "ix_user_campfire_avatars_preset_id" in pg_sql
+    assert "uq_avatar_presets_user_default" in pg_sql
 
-    # Full SQLite roundtrip: 0001 -> 0008 -> 0007 -> 0008
-    sqlite_path = tmp_path / "wave1_0008.db"
+    # Full SQLite roundtrip: 0001 -> 0009 -> 0007 -> 0009
+    sqlite_path = tmp_path / "wave6_0009.db"
     sqlite_url = f"sqlite:///{sqlite_path}"
     sq_cfg = AlembicConfig(str(_SERVER_ROOT / "alembic.ini"))
     sq_cfg.set_main_option("script_location", str(_SERVER_ROOT / "alembic"))
     sq_cfg.set_main_option("sqlalchemy.url", sqlite_url)
     command.upgrade(sq_cfg, "head")
 
-    def _inspect_state() -> tuple[set[str], set[str], set[str]]:
+    def _inspect_state() -> tuple[set[str], set[str], set[str], set[str]]:
         eng = create_engine(sqlite_url)
         try:
             insp = inspect(eng)
@@ -583,23 +585,227 @@ def test_alembic_0008_single_head_and_roundtrip(tmp_path: Path) -> None:
                 if "user_campfire_avatars" in tables
                 else set()
             )
-            return tables, ss_cols, avatar_idx
+            preset_idx = (
+                {idx["name"] for idx in insp.get_indexes("avatar_presets") if idx["name"]}
+                if "avatar_presets" in tables
+                else set()
+            )
+            return tables, ss_cols, avatar_idx, preset_idx
         finally:
             eng.dispose()
 
-    tables, ss_cols, avatar_idx = _inspect_state()
+    tables, ss_cols, avatar_idx, preset_idx = _inspect_state()
     assert "user_campfire_avatars" in tables
     assert "default_campfire_scene_id" in ss_cols
     assert "ix_user_campfire_avatars_channel_id" in avatar_idx
+    assert "ix_user_campfire_avatars_preset_id" in avatar_idx
+    assert "uq_avatar_presets_user_default" in preset_idx
 
     command.downgrade(sq_cfg, "0007_scalability_indexes")
-    tables, ss_cols, avatar_idx = _inspect_state()
+    tables, ss_cols, avatar_idx, preset_idx = _inspect_state()
     assert "user_campfire_avatars" not in tables
     assert "default_campfire_scene_id" not in ss_cols
     assert not avatar_idx
+    assert "uq_avatar_presets_user_default" not in preset_idx
 
-    command.upgrade(sq_cfg, "0008_scenes_and_channel_avatars")
-    tables, ss_cols, avatar_idx = _inspect_state()
+    command.upgrade(sq_cfg, "0009_avatar_integrity_indexes")
+    tables, ss_cols, avatar_idx, preset_idx = _inspect_state()
     assert "user_campfire_avatars" in tables
     assert "default_campfire_scene_id" in ss_cols
     assert "ix_user_campfire_avatars_channel_id" in avatar_idx
+    assert "ix_user_campfire_avatars_preset_id" in avatar_idx
+    assert "uq_avatar_presets_user_default" in preset_idx
+
+
+def test_wave6_security_hardening_avatars_manifests_channels_and_bootstrap(tmp_path: Path) -> None:
+    import asyncio
+
+    from campfire_server.db.bootstrap import ensure_server_initialized
+    from campfire_server.pqc import sig_keygen
+
+    # Manifest registry format/stem/element validation
+    bad_dir = tmp_path / "bad_manifests"
+    bad_dir.mkdir()
+    bad_id = bad_dir / "BadID.manifest.json"
+    bad_id.write_text(
+        json.dumps({"schema_version": 1, "scene_id": "BadID", "max_occupants": 8}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="invalid 'scene_id'"):
+        RoomManifestRegistry(bad_dir)
+    bad_id.unlink()
+
+    mismatch = bad_dir / "wrong_name.manifest.json"
+    mismatch.write_text(
+        json.dumps({"schema_version": 1, "scene_id": "right_name", "max_occupants": 8}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="does not match"):
+        RoomManifestRegistry(bad_dir)
+    mismatch.unlink()
+
+    bad_marker = bad_dir / "bad_marker.manifest.json"
+    bad_marker.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "scene_id": "bad_marker",
+                "max_occupants": 8,
+                "seats": [{"id": "../seat_evil"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="invalid seat id"):
+        RoomManifestRegistry(bad_dir)
+    bad_marker.unlink()
+
+    db = _SqliteTestDb()
+    cfg = _make_settings(default_campfire_scene_id="forest_camp_v1")
+    app = create_app(cfg, session_factory=db.session_factory, livekit_service=_FakeLiveKitService())
+    try:
+        with TestClient(app) as client:
+            owner = _register_user(client, db, username="owner", role="owner")
+            alice = _register_user(client, db, username="alice", role="member")
+
+            # Legacy empty slots still allowed
+            ok_legacy = client.post(
+                "/api/v1/avatars/presets",
+                headers=alice["headers"],
+                json={
+                    "name": "Legacy",
+                    "theme_tag": "fantasy",
+                    "recipe_json": {
+                        "schema_version": 1,
+                        "rig": "humanoid_v1",
+                        "archetype": "camper",
+                        "slots": {},
+                        "tints": {},
+                    },
+                    "is_default": True,
+                },
+            )
+            assert ok_legacy.status_code == 201, ok_legacy.text
+            preset_id = ok_legacy.json()["id"]
+
+            # Clearing is_default via PUT clears users.default_avatar_preset_id
+            cleared = client.put(
+                f"/api/v1/avatars/presets/{preset_id}",
+                headers=alice["headers"],
+                json={
+                    "name": "Legacy",
+                    "theme_tag": "fantasy",
+                    "recipe_json": ok_legacy.json()["recipe_json"],
+                    "is_default": False,
+                },
+            )
+            assert cleared.status_code == 200, cleared.text
+            with SyncSession(db.engine) as s:
+                user_row = s.execute(select(User).where(User.username == "alice")).scalar_one()
+                assert user_row.default_avatar_preset_id is None
+
+            # Forbidden clothing tokens & empty/none core clothing slots rejected (422)
+            for slot_key, bad_val in (
+                ("outfit", "pfpn_boxr_v01"),
+                ("outfit", "undi_base"),
+                ("bottom", "0bot_shorts"),
+                ("top", "naked_torso"),
+                ("top", "nude_skin"),
+                ("outfit", ""),
+                ("top", "none"),
+                ("bottom_3d", "NONE"),
+            ):
+                bad = client.post(
+                    "/api/v1/avatars/presets",
+                    headers=alice["headers"],
+                    json={
+                        "name": "BadLook",
+                        "recipe_json": {
+                            "schema_version": 1,
+                            "rig": "humanoid_v1",
+                            "archetype": "camper",
+                            "slots": {slot_key: bad_val},
+                            "tints": {},
+                        },
+                    },
+                )
+                assert bad.status_code == 422, f"{slot_key}={bad_val} -> {bad.status_code}"
+
+            # Blank / control-char preset name and bad theme_tag rejected (422)
+            for bad_name in ("   ", "Bad\x00Name", "Bad\nName"):
+                r = client.post(
+                    "/api/v1/avatars/presets",
+                    headers=alice["headers"],
+                    json=_preset_payload(bad_name),
+                )
+                assert r.status_code == 422
+            bad_tag_payload = _preset_payload("Valid")
+            bad_tag_payload["theme_tag"] = "../evil"
+            assert (
+                client.post(
+                    "/api/v1/avatars/presets",
+                    headers=alice["headers"],
+                    json=bad_tag_payload,
+                ).status_code
+                == 422
+            )
+
+            # Channel avatar override rejected on non-campfire channels (422)
+            channels = client.get("/api/v1/channels", headers=owner["headers"]).json()
+            text_ch = next(c for c in channels if c["type"] == "text")
+            camp_ch = next(c for c in channels if c["type"] == "campfire")
+            assert (
+                client.put(
+                    f"/api/v1/avatars/channel-overrides/{text_ch['id']}",
+                    headers=alice["headers"],
+                    json={"preset_id": preset_id},
+                ).status_code
+                == 422
+            )
+
+            # Channel scene_id guards: reject scene_id on text channel, None on campfire
+            assert (
+                client.patch(
+                    f"/api/v1/channels/{text_ch['id']}",
+                    headers=owner["headers"],
+                    json={"scene_id": "forest_camp_v1"},
+                ).status_code
+                == 422
+            )
+            assert (
+                client.patch(
+                    f"/api/v1/channels/{camp_ch['id']}",
+                    headers=owner["headers"],
+                    json={"scene_id": None},
+                ).status_code
+                == 422
+            )
+            assert (
+                client.post(
+                    "/api/v1/channels",
+                    headers=owner["headers"],
+                    json={
+                        "name": "BadText",
+                        "type": "text",
+                        "scene_id": "forest_camp_v1",
+                    },
+                ).status_code
+                == 422
+            )
+
+            # Bootstrap does NOT seed a duplicate campfire when default scene changes
+            cfg2 = _make_settings(default_campfire_scene_id="starship_bridge_2d_v1")
+            pub_bytes = sig_keygen().public_key
+
+            async def _reseed() -> None:
+                async with db.session_factory() as s:
+                    await ensure_server_initialized(s, cfg2, pub_bytes)
+
+            asyncio.run(_reseed())
+            with SyncSession(db.engine) as s:
+                campfires = (
+                    s.execute(select(Channel).where(Channel.type == "campfire")).scalars().all()
+                )
+                assert len(campfires) == 1
+    finally:
+        db.dispose()

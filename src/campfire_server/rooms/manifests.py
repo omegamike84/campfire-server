@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -12,8 +13,12 @@ logger = logging.getLogger("campfire_server.rooms.manifests")
 
 DEFAULT_MANIFESTS_DIR = Path(__file__).resolve().parent.parent / "manifests"
 
+_SCENE_ID_RE = re.compile(r"^[a-z0-9_]{1,64}$")
+_TAG_RE = re.compile(r"^[a-z0-9_-]{1,64}$")
+_ELEMENT_ID_RE = re.compile(r"^[a-zA-Z0-9_.-]{1,64}$")
 
-def _extract_ids(entries: Any) -> frozenset[str]:
+
+def _extract_ids(entries: Any, *, field_name: str, manifest_name: str) -> frozenset[str]:
     if not isinstance(entries, list):
         return frozenset()
     ids: set[str] = set()
@@ -21,6 +26,10 @@ def _extract_ids(entries: Any) -> frozenset[str]:
         if isinstance(item, dict):
             raw_id = item.get("id")
             if isinstance(raw_id, str) and raw_id:
+                if not _ELEMENT_ID_RE.fullmatch(raw_id):
+                    raise ValueError(
+                        f"Manifest {manifest_name} has invalid {field_name} id {raw_id!r}"
+                    )
                 ids.add(raw_id)
     return frozenset(ids)
 
@@ -71,6 +80,17 @@ class RoomManifestRegistry:
             if not isinstance(scene_id, str) or not scene_id.strip():
                 raise ValueError(f"Manifest {manifest_path.name} missing valid 'scene_id'")
             scene_id = scene_id.strip()
+            if not _SCENE_ID_RE.fullmatch(scene_id):
+                raise ValueError(
+                    f"Manifest {manifest_path.name} has invalid 'scene_id' {scene_id!r}"
+                )
+            expected_name = f"{scene_id}.manifest.json"
+            if manifest_path.name != expected_name:
+                raise ValueError(
+                    f"Manifest filename {manifest_path.name!r} does not match {expected_name!r}"
+                )
+            if scene_id in loaded:
+                raise ValueError(f"Duplicate scene_id {scene_id!r} in {manifest_path.name}")
 
             raw_max = data.get("max_occupants", 16)
             if (
@@ -89,6 +109,10 @@ class RoomManifestRegistry:
             theme_tag = data.get("theme_tag", "")
             if not isinstance(theme_tag, str):
                 theme_tag = ""
+            if theme_tag and not _TAG_RE.fullmatch(theme_tag):
+                raise ValueError(
+                    f"Manifest {manifest_path.name} has invalid theme_tag {theme_tag!r}"
+                )
 
             raw_renderer = data.get("renderer", "3d")
             if not isinstance(raw_renderer, str) or raw_renderer not in {"3d", "2d"}:
@@ -123,16 +147,28 @@ class RoomManifestRegistry:
                         f"Manifest {manifest_path.name} mood_preset must be a string"
                     )
                 mood_preset = raw_mood_preset.strip() or None
+                if mood_preset is not None and not _TAG_RE.fullmatch(mood_preset):
+                    raise ValueError(
+                        f"Manifest {manifest_path.name} has invalid mood_preset {mood_preset!r}"
+                    )
 
             loaded[scene_id] = RoomManifest(
                 scene_id=scene_id,
                 schema_version=schema_version,
                 theme_tag=theme_tag,
                 max_occupants=raw_max,
-                spawn_ids=_extract_ids(data.get("spawns")),
-                seat_ids=_extract_ids(data.get("seats")),
-                screen_ids=_extract_ids(data.get("screens")),
-                keeper_ids=_extract_ids(data.get("keepers")),
+                spawn_ids=_extract_ids(
+                    data.get("spawns"), field_name="spawn", manifest_name=manifest_path.name
+                ),
+                seat_ids=_extract_ids(
+                    data.get("seats"), field_name="seat", manifest_name=manifest_path.name
+                ),
+                screen_ids=_extract_ids(
+                    data.get("screens"), field_name="screen", manifest_name=manifest_path.name
+                ),
+                keeper_ids=_extract_ids(
+                    data.get("keepers"), field_name="keeper", manifest_name=manifest_path.name
+                ),
                 raw=data,
                 renderer=raw_renderer,
                 display_name=display_name,

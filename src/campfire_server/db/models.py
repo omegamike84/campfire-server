@@ -483,6 +483,15 @@ class AvatarPreset(Base):
     """Saved modular avatar recipe presets per user."""
 
     __tablename__ = "avatar_presets"
+    __table_args__ = (
+        Index(
+            "uq_avatar_presets_user_default",
+            "user_id",
+            unique=True,
+            postgresql_where=text("is_default IS TRUE"),
+            sqlite_where=text("is_default = 1"),
+        ),
+    )
 
     id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
     user_id: Mapped[UUID] = mapped_column(
@@ -518,7 +527,7 @@ class UserCampfireAvatar(Base):
         _UUID, ForeignKey("channels.id", ondelete="CASCADE"), primary_key=True, index=True
     )
     preset_id: Mapped[UUID] = mapped_column(
-        _UUID, ForeignKey("avatar_presets.id", ondelete="CASCADE"), nullable=False
+        _UUID, ForeignKey("avatar_presets.id", ondelete="CASCADE"), nullable=False, index=True
     )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),

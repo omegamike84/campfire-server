@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from datetime import datetime
 from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import delete, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -53,6 +54,8 @@ logger = logging.getLogger("campfire_server.routers.channels")
 
 router = APIRouter(prefix="/api/v1/channels", tags=["channels"])
 
+_TAG_RE = re.compile(r"^[a-z0-9_-]{1,64}$")
+
 _MIN_WRAPPED_CEK_BYTES = AES256GCM_NONCE_LEN + AES256GCM_TAG_LEN  # 28 B minimum
 _MAX_WRAPPED_CEK_BYTES = 256
 _MAX_ENVELOPE_BATCH = 256
@@ -92,6 +95,15 @@ class CreateChannelRequest(BaseModel):
     member_ids: list[UUID] = Field(default_factory=list, max_length=512)
     creator_device_id: UUID | None = None
 
+    @field_validator("theme_tag")
+    @classmethod
+    def _validate_theme_tag(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not _TAG_RE.fullmatch(value):
+            raise ValueError("theme_tag must match ^[a-z0-9_-]{1,64}$")
+        return value
+
 
 class UpdateChannelRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -104,6 +116,15 @@ class UpdateChannelRequest(BaseModel):
     theme_tag: str | None = Field(default=None, max_length=64)
     scene_id: str | None = Field(default=None, max_length=64)
     max_occupants: int | None = Field(default=None, ge=2, le=16)
+
+    @field_validator("theme_tag")
+    @classmethod
+    def _validate_theme_tag(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not _TAG_RE.fullmatch(value):
+            raise ValueError("theme_tag must match ^[a-z0-9_-]{1,64}$")
+        return value
 
 
 class ChannelMemberPublic(BaseModel):
@@ -321,6 +342,11 @@ async def create_channel(
             )
         if "theme_tag" not in payload.model_fields_set and manifest.theme_tag:
             theme_tag = manifest.theme_tag
+    elif scene_id is not None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="scene_id is only allowed on campfire channels",
+        )
 
     channel = Channel(
         name=payload.name.strip(),
@@ -413,7 +439,12 @@ async def update_channel(
     if "max_occupants" in fields and payload.max_occupants is not None:
         channel.max_occupants = payload.max_occupants
     if "scene_id" in fields:
-        if channel.type == "campfire" and payload.scene_id is not None:
+        if channel.type == "campfire":
+            if payload.scene_id is None:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail="Campfire channel requires a valid scene_id",
+                )
             manifest = manifests.get(payload.scene_id)
             if manifest is None:
                 raise HTTPException(
@@ -422,6 +453,11 @@ async def update_channel(
                 )
             if payload.scene_id != channel.scene_id and "theme_tag" not in fields:
                 channel.theme_tag = manifest.theme_tag or None
+        elif payload.scene_id is not None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="scene_id is only allowed on campfire channels",
+            )
         channel.scene_id = payload.scene_id
 
     was_private = channel.is_private

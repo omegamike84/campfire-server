@@ -8,23 +8,29 @@ from datetime import datetime
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from campfire_server.db.models import AvatarPreset, UserCampfireAvatar
+from campfire_server.db.models import AvatarPreset, User, UserCampfireAvatar
 from campfire_server.routers.channels import ensure_channel_access
 from campfire_server.security.deps import AuthContext, get_current_auth, get_db
+from campfire_server.security.rate_limit import check_rate_limit
 
 router = APIRouter(prefix="/api/v1/avatars", tags=["avatars"])
 
 _IDENT_RE = re.compile(r"^[a-zA-Z0-9_.-]{1,64}$")
+_TAG_RE = re.compile(r"^[a-z0-9_-]{1,64}$")
 _ASSET_ID_RE = re.compile(r"^(?!/)[a-zA-Z0-9_./-]{0,128}$")
 _HEX_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
+_FORBIDDEN_ASSET_TOKENS = ("boxr", "undi", "0bot", "naked", "nude")
+_CORE_CLOTHING_SLOTS = frozenset({"outfit", "top", "bottom", "top_3d", "bottom_3d", "clothes"})
 _MAX_RECIPE_BYTES = 16 * 1024
 _MAX_PRESETS_PER_USER = 32
+_AVATAR_WRITE_RATE_LIMIT = 60
+_AVATAR_WRITE_WINDOW_SECONDS = 60
 
 
 class AvatarRecipe(BaseModel):
@@ -53,6 +59,11 @@ class AvatarRecipe(BaseModel):
                 raise ValueError(f"Invalid slot name: {slot_name!r}")
             if ".." in asset_id or "://" in asset_id or not _ASSET_ID_RE.fullmatch(asset_id):
                 raise ValueError(f"Invalid asset id for slot {slot_name!r}")
+            lowered = asset_id.lower()
+            if any(tok in lowered for tok in _FORBIDDEN_ASSET_TOKENS):
+                raise ValueError(f"Forbidden asset token in slot {slot_name!r}")
+            if slot_name.lower() in _CORE_CLOTHING_SLOTS and lowered.strip() in {"", "none"}:
+                raise ValueError(f"Core clothing slot {slot_name!r} cannot be empty or 'none'")
         return value
 
     @field_validator("tints")
@@ -77,6 +88,25 @@ class AvatarPresetInput(BaseModel):
     theme_tag: str | None = Field(default=None, max_length=64)
     recipe_json: AvatarRecipe
     is_default: bool = False
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("Preset name cannot be blank")
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in stripped):
+            raise ValueError("Preset name cannot contain control characters")
+        return stripped
+
+    @field_validator("theme_tag")
+    @classmethod
+    def _validate_theme_tag(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not _TAG_RE.fullmatch(value):
+            raise ValueError("theme_tag must match ^[a-z0-9_-]{1,64}$")
+        return value
 
 
 class AvatarPresetPublic(BaseModel):
@@ -141,10 +171,21 @@ async def list_avatar_presets(
 @router.post("/presets", response_model=AvatarPresetPublic, status_code=status.HTTP_201_CREATED)
 async def create_avatar_preset(
     payload: AvatarPresetInput,
+    request: Request,
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> AvatarPresetPublic:
+    check_rate_limit(
+        request,
+        "avatars_write",
+        limit=_AVATAR_WRITE_RATE_LIMIT,
+        window_seconds=_AVATAR_WRITE_WINDOW_SECONDS,
+        extra_key=str(auth.user.id),
+    )
     recipe_dict = _dump_checked_recipe(payload.recipe_json)
+    user_row = (
+        await db.execute(select(User).where(User.id == auth.user.id).with_for_update())
+    ).scalar_one()
     existing_count = (
         await db.execute(
             select(func.count())
@@ -166,14 +207,14 @@ async def create_avatar_preset(
     preset = AvatarPreset(
         id=uuid4(),
         user_id=auth.user.id,
-        name=payload.name.strip(),
+        name=payload.name,
         theme_tag=payload.theme_tag,
         recipe_json=recipe_dict,
         is_default=payload.is_default,
     )
     db.add(preset)
     if payload.is_default:
-        auth.user.default_avatar_preset_id = preset.id
+        user_row.default_avatar_preset_id = preset.id
     try:
         await db.commit()
     except IntegrityError as exc:
@@ -190,22 +231,26 @@ async def create_avatar_preset(
 async def upsert_avatar_preset(
     preset_id: UUID,
     payload: AvatarPresetInput,
+    request: Request,
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> AvatarPresetPublic:
+    check_rate_limit(
+        request,
+        "avatars_write",
+        limit=_AVATAR_WRITE_RATE_LIMIT,
+        window_seconds=_AVATAR_WRITE_WINDOW_SECONDS,
+        extra_key=str(auth.user.id),
+    )
     recipe_dict = _dump_checked_recipe(payload.recipe_json)
+    user_row = (
+        await db.execute(select(User).where(User.id == auth.user.id).with_for_update())
+    ).scalar_one()
     preset = await db.get(AvatarPreset, preset_id)
     if preset is not None and preset.user_id != auth.user.id:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Cannot modify another user's avatar preset",
-        )
-
-    if payload.is_default:
-        await db.execute(
-            update(AvatarPreset)
-            .where(AvatarPreset.user_id == auth.user.id, AvatarPreset.is_default.is_(True))
-            .values(is_default=False)
         )
 
     if preset is None:
@@ -221,23 +266,38 @@ async def upsert_avatar_preset(
                 status_code=status.HTTP_409_CONFLICT,
                 detail=f"Maximum of {_MAX_PRESETS_PER_USER} avatar presets per user reached",
             )
+
+    if payload.is_default:
+        await db.execute(
+            update(AvatarPreset)
+            .where(
+                AvatarPreset.user_id == auth.user.id,
+                AvatarPreset.is_default.is_(True),
+                AvatarPreset.id != preset_id,
+            )
+            .values(is_default=False)
+        )
+
+    if preset is None:
         preset = AvatarPreset(
             id=preset_id,
             user_id=auth.user.id,
-            name=payload.name.strip(),
+            name=payload.name,
             theme_tag=payload.theme_tag,
             recipe_json=recipe_dict,
             is_default=payload.is_default,
         )
         db.add(preset)
     else:
-        preset.name = payload.name.strip()
+        preset.name = payload.name
         preset.theme_tag = payload.theme_tag
         preset.recipe_json = recipe_dict
         preset.is_default = payload.is_default
 
     if payload.is_default:
-        auth.user.default_avatar_preset_id = preset.id
+        user_row.default_avatar_preset_id = preset.id
+    elif user_row.default_avatar_preset_id == preset.id:
+        user_row.default_avatar_preset_id = None
 
     try:
         await db.commit()
@@ -257,9 +317,20 @@ async def upsert_avatar_preset(
 )
 async def delete_avatar_preset(
     preset_id: UUID,
+    request: Request,
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> Response:
+    check_rate_limit(
+        request,
+        "avatars_write",
+        limit=_AVATAR_WRITE_RATE_LIMIT,
+        window_seconds=_AVATAR_WRITE_WINDOW_SECONDS,
+        extra_key=str(auth.user.id),
+    )
+    user_row = (
+        await db.execute(select(User).where(User.id == auth.user.id).with_for_update())
+    ).scalar_one()
     preset = await db.get(AvatarPreset, preset_id)
     if preset is None:
         raise HTTPException(
@@ -274,8 +345,8 @@ async def delete_avatar_preset(
     await db.execute(
         delete(UserCampfireAvatar).where(UserCampfireAvatar.preset_id == preset.id)
     )
-    if auth.user.default_avatar_preset_id == preset.id:
-        auth.user.default_avatar_preset_id = None
+    if user_row.default_avatar_preset_id == preset.id:
+        user_row.default_avatar_preset_id = None
     await db.delete(preset)
     await db.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)
@@ -311,10 +382,23 @@ async def list_channel_avatar_overrides(
 async def set_channel_avatar_override(
     channel_id: UUID,
     payload: ChannelAvatarOverrideInput,
+    request: Request,
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> ChannelAvatarOverridePublic:
-    await ensure_channel_access(db, channel_id, auth.user.id)
+    check_rate_limit(
+        request,
+        "avatars_write",
+        limit=_AVATAR_WRITE_RATE_LIMIT,
+        window_seconds=_AVATAR_WRITE_WINDOW_SECONDS,
+        extra_key=str(auth.user.id),
+    )
+    channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    if channel.type != "campfire":
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Channel avatar overrides are only supported on campfire channels",
+        )
 
     preset = await db.get(AvatarPreset, payload.preset_id)
     if preset is None:
@@ -357,9 +441,17 @@ async def set_channel_avatar_override(
 )
 async def delete_channel_avatar_override(
     channel_id: UUID,
+    request: Request,
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> Response:
+    check_rate_limit(
+        request,
+        "avatars_write",
+        limit=_AVATAR_WRITE_RATE_LIMIT,
+        window_seconds=_AVATAR_WRITE_WINDOW_SECONDS,
+        extra_key=str(auth.user.id),
+    )
     override = await db.get(UserCampfireAvatar, (auth.user.id, channel_id))
     if override is None:
         raise HTTPException(
