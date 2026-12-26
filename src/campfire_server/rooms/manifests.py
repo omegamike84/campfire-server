@@ -50,6 +50,9 @@ class RoomManifest:
     display_name: str = ""
     tile_size: int | None = None
     mood_preset: str | None = None
+    scene_source: str = "builtin"
+    scene_sha384: str | None = None
+    workshop_id: str | None = None
 
 
 class RoomManifestRegistry:
@@ -58,6 +61,7 @@ class RoomManifestRegistry:
     def __init__(self, manifests_dir: Path | None = None) -> None:
         self._dir = Path(manifests_dir) if manifests_dir is not None else DEFAULT_MANIFESTS_DIR
         self._manifests: dict[str, RoomManifest] = {}
+        self._builtin_ids: set[str] = set()
         self.reload()
 
     def reload(self) -> None:
@@ -69,6 +73,7 @@ class RoomManifestRegistry:
                 extra={"path": str(self._dir)},
             )
             self._manifests = loaded
+            self._builtin_ids = set()
             return
 
         for manifest_path in sorted(self._dir.glob("*.manifest.json")):
@@ -173,6 +178,39 @@ class RoomManifestRegistry:
             )
 
         self._manifests = loaded
+        self._builtin_ids = set(loaded.keys())
+
+    def is_builtin(self, scene_id: str) -> bool:
+        """Return ``True`` if ``scene_id`` belongs to a built-in manifest loaded from disk."""
+        return scene_id in self._builtin_ids
+
+    def register_custom_manifest(self, manifest: RoomManifest) -> None:
+        """Register or replace a custom room manifest; refuses to overwrite built-in scenes."""
+        if manifest.scene_id in self._builtin_ids:
+            raise ValueError(
+                f"Cannot overwrite built-in scene manifest {manifest.scene_id!r}"
+            )
+        if manifest.scene_source not in {"server_e2ee", "workshop"}:
+            raise ValueError(
+                f"Custom manifest scene_source must be 'server_e2ee' or 'workshop', "
+                f"got {manifest.scene_source!r}"
+            )
+        existing = self._manifests.get(manifest.scene_id)
+        if existing is not None and existing.scene_source == "builtin":
+            raise ValueError(
+                f"Cannot overwrite built-in scene manifest {manifest.scene_id!r}"
+            )
+        self._manifests[manifest.scene_id] = manifest
+
+    def unregister_custom_manifest(self, scene_id: str) -> bool:
+        """Remove a custom room manifest; never removes built-in scenes."""
+        if scene_id in self._builtin_ids:
+            return False
+        existing = self._manifests.get(scene_id)
+        if existing is None or existing.scene_source == "builtin":
+            return False
+        del self._manifests[scene_id]
+        return True
 
     def get(self, scene_id: str) -> RoomManifest | None:
         """Return the loaded manifest for ``scene_id``, or ``None`` if unknown."""
@@ -213,3 +251,30 @@ class RoomManifestRegistry:
                 m.scene_id,
             ),
         )
+
+
+def manifest_from_custom_room(row: Any) -> RoomManifest:
+    """Build a ``RoomManifest`` from a ``CustomRoom`` ORM row."""
+    data = row.manifest_json if isinstance(row.manifest_json, dict) else {}
+    schema_version = data.get("schema_version", 1)
+    if isinstance(schema_version, bool) or not isinstance(schema_version, int):
+        schema_version = 1
+    return RoomManifest(
+        scene_id=row.scene_id,
+        schema_version=schema_version,
+        theme_tag=row.theme_tag,
+        max_occupants=int(row.max_occupants),
+        spawn_ids=_extract_ids(data.get("spawns"), field_name="spawn", manifest_name=row.scene_id),
+        seat_ids=_extract_ids(data.get("seats"), field_name="seat", manifest_name=row.scene_id),
+        screen_ids=_extract_ids(
+            data.get("screens"), field_name="screen", manifest_name=row.scene_id
+        ),
+        raw=data,
+        renderer=row.renderer,
+        display_name=row.display_name,
+        tile_size=row.tile_size,
+        mood_preset=row.mood_preset,
+        scene_source=row.source,
+        scene_sha384=row.scene_sha384,
+        workshop_id=row.workshop_id,
+    )

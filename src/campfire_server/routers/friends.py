@@ -14,7 +14,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from campfire_server.config import Settings
-from campfire_server.db.models import Channel, ChannelMember, Friendship, User
+from campfire_server.db.models import Channel, ChannelMember, DmThread, Friendship, User
 from campfire_server.security.deps import AuthContext, ensure_not_bot, get_current_auth, get_db
 from campfire_server.security.rate_limit import check_rate_limit
 from campfire_server.ws_hub import AppWsHub
@@ -86,8 +86,18 @@ async def is_pair_blocked(db: AsyncSession, user_a_id: UUID, user_b_id: UUID) ->
 
 
 async def ensure_dm_not_blocked(db: AsyncSession, channel: Channel, user_id: UUID) -> None:
-    """Raise HTTP 403 when ``channel`` is a DM and either participant blocked the other."""
+    """Raise HTTP 403 when ``channel`` is a 1:1 DM and either participant blocked the other."""
     if channel.type != "dm":
+        return
+    is_one_to_one = (
+        await db.execute(
+            select(DmThread.id).where(
+                DmThread.id == channel.id,
+                DmThread.is_group.is_(False),
+            )
+        )
+    ).scalar_one_or_none()
+    if is_one_to_one is None:
         return
     peer_ids = (
         await db.execute(

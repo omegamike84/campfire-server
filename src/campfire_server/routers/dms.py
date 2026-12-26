@@ -1,17 +1,18 @@
-"""Zero-plaintext 1:1 Direct Message thread endpoints (Phase 5.1).
+"""Zero-plaintext 1:1 and Group Direct Message thread endpoints (Phase 5.1 + Phase 6).
 
-DM channels are strictly private ``Channel(type='dm', is_private=True, max_occupants=2)``
-rows accessible ONLY to the 2 participants (no admin override anywhere).
+DM channels are strictly private ``Channel(type='dm', is_private=True)`` rows
+accessible ONLY to current participants (no admin override anywhere).
 """
 
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Annotated
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
-from pydantic import BaseModel, ConfigDict
-from sqlalchemy import and_, func, or_, select
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import and_, delete, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -27,6 +28,7 @@ from campfire_server.db.models import (
     User,
     UserIdentityKey,
 )
+from campfire_server.pqc import AES256GCM_NONCE_LEN, AES256GCM_TAG_LEN
 from campfire_server.routers.friends import (
     format_handle,
     is_pair_blocked,
@@ -35,10 +37,13 @@ from campfire_server.routers.friends import (
 from campfire_server.routers.schemas import ChannelDeviceKeyPublic
 from campfire_server.security.deps import AuthContext, ensure_not_bot, get_current_auth, get_db
 from campfire_server.security.rate_limit import check_rate_limit
-from campfire_server.security.tokens import b64_encode
+from campfire_server.security.tokens import b64_encode, decode_b64_bytes
 from campfire_server.ws_hub import AppWsHub
 
 router = APIRouter(prefix="/api/v1/dms", tags=["dms"])
+
+_MAX_GROUP_DM_MEMBERS = 16
+_MAX_GROUP_NAME_CIPHERTEXT_BYTES = 1024
 
 
 def make_dm_pair_key(user_a_id: UUID, user_b_id: UUID) -> str:
@@ -56,6 +61,33 @@ class CreateDmRequest(BaseModel):
     peer_handle: str | None = None
 
 
+class CreateGroupDmRequest(BaseModel):
+    """Zero-plaintext E2EE Group DM creation payload (3..16 total members)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    member_user_ids: Annotated[list[UUID], Field(min_length=2, max_length=15)]
+    name_ciphertext_b64: str | None = None
+    name_nonce_b64: str | None = None
+
+
+class AddGroupDmMemberRequest(BaseModel):
+    """Add a local active non-bot member to an existing E2EE Group DM."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    user_id: UUID
+
+
+class UpdateGroupDmRequest(BaseModel):
+    """Update encrypted group DM name (owner only)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name_ciphertext_b64: str | None = None
+    name_nonce_b64: str | None = None
+
+
 class DmPeerSummary(BaseModel):
     """Non-secret peer profile attached to DM thread listings."""
 
@@ -69,15 +101,45 @@ class DmPeerSummary(BaseModel):
 
 
 class DmThreadPublic(BaseModel):
-    """DM thread summary enriched with peer profile, epoch, and caller read state."""
+    """DM thread summary enriched with peer/participants, epoch, and caller read state."""
 
     dm_id: UUID
     channel_id: UUID
-    peer: DmPeerSummary
+    is_group: bool = False
+    owner_id: UUID | None = None
+    name_ciphertext_b64: str | None = None
+    name_nonce_b64: str | None = None
+    peer: DmPeerSummary | None = None
+    participants: list[DmPeerSummary] = Field(default_factory=list)
     current_key_epoch: int
     unread_count: int = 0
     muted: bool = False
     last_message_at: datetime | None = None
+
+
+def _decode_optional_group_name(
+    name_ct_b64: str | None,
+    name_nonce_b64: str | None,
+) -> tuple[bytes | None, bytes | None]:
+    if name_ct_b64 is None and name_nonce_b64 is None:
+        return None, None
+    if name_ct_b64 is None or name_nonce_b64 is None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="name_ciphertext_b64 and name_nonce_b64 must both be provided or both omitted",
+        )
+    name_ct = decode_b64_bytes(
+        name_ct_b64,
+        field_name="name_ciphertext_b64",
+        min_len=AES256GCM_TAG_LEN,
+        max_len=_MAX_GROUP_NAME_CIPHERTEXT_BYTES,
+    )
+    name_nonce = decode_b64_bytes(
+        name_nonce_b64,
+        field_name="name_nonce_b64",
+        exact_len=AES256GCM_NONCE_LEN,
+    )
+    return name_ct, name_nonce
 
 
 def _build_dm_peer(peer: User, ws_hub: AppWsHub | None, *, hide_presence: bool) -> DmPeerSummary:
@@ -129,6 +191,24 @@ async def _load_blocked_peer_ids(
     return blocked
 
 
+async def _any_pair_blocked(db: AsyncSession, user_ids: list[UUID]) -> bool:
+    """Return ``True`` if any distinct pair inside ``user_ids`` has a block edge."""
+    if len(user_ids) < 2:
+        return False
+    row = (
+        await db.execute(
+            select(Friendship.id)
+            .where(
+                Friendship.status == "blocked",
+                Friendship.user_id.in_(user_ids),
+                Friendship.peer_user_id.in_(user_ids),
+            )
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    return row is not None
+
+
 async def _load_dm_summary_for_user(
     db: AsyncSession,
     dm_id: UUID,
@@ -136,18 +216,28 @@ async def _load_dm_summary_for_user(
     ws_hub: AppWsHub | None,
 ) -> DmThreadPublic:
     channel = await db.get(Channel, dm_id)
-    assert channel is not None
-    peer_part = (
+    dm_thread = await db.get(DmThread, dm_id)
+    assert channel is not None and dm_thread is not None
+
+    member_users = (
         await db.execute(
             select(User)
             .join(DmParticipant, DmParticipant.user_id == User.id)
-            .where(
-                DmParticipant.dm_thread_id == dm_id,
-                DmParticipant.user_id != caller_id,
-            )
+            .where(DmParticipant.dm_thread_id == dm_id)
+            .order_by(DmParticipant.joined_at.asc(), DmParticipant.user_id.asc())
         )
-    ).scalar_one()
-    blocked = await is_pair_blocked(db, caller_id, peer_part.id)
+    ).scalars().all()
+    other_users = [u for u in member_users if u.id != caller_id]
+    blocked_ids = await _load_blocked_peer_ids(db, caller_id, [u.id for u in other_users])
+    participants = [
+        _build_dm_peer(u, ws_hub, hide_presence=(u.id in blocked_ids)) for u in member_users
+    ]
+    peer_summary: DmPeerSummary | None = None
+    if not dm_thread.is_group and other_users:
+        peer_summary = _build_dm_peer(
+            other_users[0], ws_hub, hide_presence=(other_users[0].id in blocked_ids)
+        )
+
     read_state = await db.get(ChannelReadState, (caller_id, dm_id))
     last_msg_at = (
         await db.execute(
@@ -160,7 +250,18 @@ async def _load_dm_summary_for_user(
     return DmThreadPublic(
         dm_id=dm_id,
         channel_id=dm_id,
-        peer=_build_dm_peer(peer_part, ws_hub, hide_presence=blocked),
+        is_group=bool(dm_thread.is_group),
+        owner_id=dm_thread.owner_id,
+        name_ciphertext_b64=(
+            b64_encode(dm_thread.name_ciphertext)
+            if dm_thread.name_ciphertext is not None
+            else None
+        ),
+        name_nonce_b64=(
+            b64_encode(dm_thread.name_nonce) if dm_thread.name_nonce is not None else None
+        ),
+        peer=peer_summary,
+        participants=participants,
         current_key_epoch=channel.current_key_epoch,
         unread_count=read_state.unread_count if read_state is not None else 0,
         muted=read_state.muted if read_state is not None else False,
@@ -174,11 +275,19 @@ async def list_dms(
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> list[DmThreadPublic]:
-    """List the caller's active DM threads (hides peer presence when blocked)."""
+    """List the caller's active 1:1 and Group DM threads (hides blocked peer presence)."""
     ensure_not_bot(auth, "Bots cannot use direct message endpoints")
     rows = (
         await db.execute(
-            select(DmThread.id, Channel.current_key_epoch, Channel.created_at)
+            select(
+                DmThread.id,
+                DmThread.is_group,
+                DmThread.owner_id,
+                DmThread.name_ciphertext,
+                DmThread.name_nonce,
+                Channel.current_key_epoch,
+                Channel.created_at,
+            )
             .join(DmParticipant, DmParticipant.dm_thread_id == DmThread.id)
             .join(Channel, Channel.id == DmThread.id)
             .where(
@@ -191,23 +300,24 @@ async def list_dms(
         return []
 
     dm_ids = [r[0] for r in rows]
-    epoch_by_dm = {r[0]: int(r[1]) for r in rows}
-    created_by_dm = {r[0]: r[2] for r in rows}
+    meta_by_dm = {r[0]: r for r in rows}
 
-    peer_rows = (
+    part_rows = (
         await db.execute(
             select(DmParticipant.dm_thread_id, User)
             .join(User, User.id == DmParticipant.user_id)
-            .where(
-                DmParticipant.dm_thread_id.in_(dm_ids),
-                DmParticipant.user_id != auth.user.id,
-            )
+            .where(DmParticipant.dm_thread_id.in_(dm_ids))
+            .order_by(DmParticipant.joined_at.asc(), DmParticipant.user_id.asc())
         )
     ).all()
-    peer_by_dm = {dm_id: peer for dm_id, peer in peer_rows}
-    peer_ids = [peer.id for peer in peer_by_dm.values()]
+    members_by_dm: dict[UUID, list[User]] = {dm_id: [] for dm_id in dm_ids}
+    all_other_ids: set[UUID] = set()
+    for dm_id, user in part_rows:
+        members_by_dm.setdefault(dm_id, []).append(user)
+        if user.id != auth.user.id:
+            all_other_ids.add(user.id)
 
-    blocked_ids = await _load_blocked_peer_ids(db, auth.user.id, peer_ids)
+    blocked_ids = await _load_blocked_peer_ids(db, auth.user.id, list(all_other_ids))
 
     read_states = (
         await db.execute(
@@ -234,21 +344,38 @@ async def list_dms(
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
     items: list[tuple[datetime, DmThreadPublic]] = []
     for dm_id in dm_ids:
-        peer = peer_by_dm.get(dm_id)
-        if peer is None:
+        _, is_group, owner_id, name_ct, name_nonce, epoch, created_at = meta_by_dm[dm_id]
+        member_users = members_by_dm.get(dm_id, [])
+        other_users = [u for u in member_users if u.id != auth.user.id]
+        if not is_group and not other_users:
             continue
+        participants = [
+            _build_dm_peer(u, ws_hub, hide_presence=(u.id in blocked_ids)) for u in member_users
+        ]
+        peer_summary = (
+            _build_dm_peer(
+                other_users[0], ws_hub, hide_presence=(other_users[0].id in blocked_ids)
+            )
+            if (not is_group and other_users)
+            else None
+        )
         rs = rs_by_dm.get(dm_id)
         last_msg_at = last_msg_by_dm.get(dm_id)
         item = DmThreadPublic(
             dm_id=dm_id,
             channel_id=dm_id,
-            peer=_build_dm_peer(peer, ws_hub, hide_presence=(peer.id in blocked_ids)),
-            current_key_epoch=epoch_by_dm[dm_id],
+            is_group=bool(is_group),
+            owner_id=owner_id,
+            name_ciphertext_b64=b64_encode(name_ct) if name_ct is not None else None,
+            name_nonce_b64=b64_encode(name_nonce) if name_nonce is not None else None,
+            peer=peer_summary,
+            participants=participants,
+            current_key_epoch=int(epoch),
             unread_count=rs.unread_count if rs is not None else 0,
             muted=rs.muted if rs is not None else False,
             last_message_at=last_msg_at,
         )
-        sort_key = last_msg_at or created_by_dm[dm_id]
+        sort_key = last_msg_at or created_at
         items.append((sort_key, item))
 
     items.sort(key=lambda pair: pair[0], reverse=True)
@@ -354,7 +481,7 @@ async def create_or_get_dm(
         current_key_epoch=1,
         max_occupants=2,
     )
-    dm_thread = DmThread(id=dm_id, pair_key=pair_key)
+    dm_thread = DmThread(id=dm_id, pair_key=pair_key, is_group=False)
     newly_created = True
     try:
         db.add(channel)
@@ -395,13 +522,396 @@ async def create_or_get_dm(
     return caller_summary
 
 
+@router.post("/group", response_model=DmThreadPublic, status_code=status.HTTP_201_CREATED)
+async def create_group_dm(
+    payload: CreateGroupDmRequest,
+    request: Request,
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> DmThreadPublic:
+    """Create a zero-plaintext E2EE Group DM thread with 3..16 local active members."""
+    ensure_not_bot(auth, "Bots cannot use direct message endpoints")
+    check_rate_limit(
+        request,
+        "group_dm_create",
+        limit=10,
+        window_seconds=60,
+        extra_key=str(auth.user.id),
+    )
+    name_ct, name_nonce = _decode_optional_group_name(
+        payload.name_ciphertext_b64, payload.name_nonce_b64
+    )
+
+    unique_other_ids: list[UUID] = list(dict.fromkeys(payload.member_user_ids))
+    if auth.user.id in unique_other_ids:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Caller must not be included in member_user_ids",
+        )
+    if len(unique_other_ids) < 2 or len(unique_other_ids) > (_MAX_GROUP_DM_MEMBERS - 1):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Group DM requires between 2 and 15 other members (3..16 total)",
+        )
+
+    other_users = (
+        await db.execute(select(User).where(User.id.in_(unique_other_ids)))
+    ).scalars().all()
+    if len(other_users) != len(unique_other_ids):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="One or more users were not found",
+        )
+    for u in other_users:
+        if u.status != "active" or u.is_banned:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="One or more users are inactive or banned",
+            )
+        if u.is_bot:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Cannot add bot accounts to a group DM",
+            )
+
+    all_ids = [auth.user.id, *unique_other_ids]
+    if await _any_pair_blocked(db, all_ids):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Unable to interact with one or more users",
+        )
+
+    dm_id = uuid4()
+    short = dm_id.hex[:12]
+    channel = Channel(
+        id=dm_id,
+        name=f"dm-group-{short}",
+        type="dm",
+        position=0,
+        is_private=True,
+        federation_access="local_only",
+        current_key_epoch=1,
+        max_occupants=_MAX_GROUP_DM_MEMBERS,
+    )
+    dm_thread = DmThread(
+        id=dm_id,
+        pair_key=None,
+        is_group=True,
+        owner_id=auth.user.id,
+        name_ciphertext=name_ct,
+        name_nonce=name_nonce,
+    )
+    db.add(channel)
+    await db.flush()
+    db.add(dm_thread)
+    await db.flush()
+    for uid in all_ids:
+        db.add(ChannelMember(channel_id=dm_id, user_id=uid))
+        db.add(DmParticipant(dm_thread_id=dm_id, user_id=uid, peer_handle=None))
+    await db.commit()
+
+    ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
+    summaries: dict[UUID, DmThreadPublic] = {}
+    for uid in all_ids:
+        summaries[uid] = await _load_dm_summary_for_user(db, dm_id, uid, ws_hub)
+    await db.close()
+
+    if ws_hub is not None:
+        for uid, summary in summaries.items():
+            await ws_hub.send_to_user(uid, "dm_thread_created", summary.model_dump(mode="json"))
+    return summaries[auth.user.id]
+
+
+@router.post("/{dm_id}/members", response_model=DmThreadPublic)
+async def add_group_dm_member(
+    dm_id: UUID,
+    payload: AddGroupDmMemberRequest,
+    request: Request,
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> DmThreadPublic:
+    """Add a member to an E2EE Group DM (owner only, max 16, triggers CEK rotation)."""
+    ensure_not_bot(auth, "Bots cannot use direct message endpoints")
+    channel = await db.get(Channel, dm_id)
+    dm_thread = await db.get(DmThread, dm_id)
+    if channel is None or channel.type != "dm" or dm_thread is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="DM thread not found",
+        )
+    caller_part = await db.get(DmParticipant, (dm_id, auth.user.id))
+    if caller_part is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Not a participant in this DM thread",
+        )
+    if not dm_thread.is_group:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot add members to a 1:1 DM thread",
+        )
+    if dm_thread.owner_id != auth.user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only the group DM owner can add members",
+        )
+
+    existing_ids = (
+        await db.execute(
+            select(DmParticipant.user_id).where(DmParticipant.dm_thread_id == dm_id)
+        )
+    ).scalars().all()
+    if payload.user_id in existing_ids:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="User is already a member of this group DM",
+        )
+    if len(existing_ids) >= _MAX_GROUP_DM_MEMBERS:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Group DM is full (max {_MAX_GROUP_DM_MEMBERS} members)",
+        )
+
+    target = await db.get(User, payload.user_id)
+    if target is None or target.status != "active" or target.is_banned:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="User not found",
+        )
+    if target.is_bot:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot add bot accounts to a group DM",
+        )
+    for member_id in existing_ids:
+        if await is_pair_blocked(db, payload.user_id, member_id):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Unable to add user due to a block edge",
+            )
+
+    db.add(ChannelMember(channel_id=dm_id, user_id=target.id))
+    db.add(DmParticipant(dm_thread_id=dm_id, user_id=target.id, peer_handle=None))
+    channel.cek_rotation_pending = True
+    current_epoch = int(channel.current_key_epoch)
+    await db.commit()
+
+    ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
+    all_member_ids = [*existing_ids, target.id]
+    summaries: dict[UUID, DmThreadPublic] = {}
+    for uid in all_member_ids:
+        summaries[uid] = await _load_dm_summary_for_user(db, dm_id, uid, ws_hub)
+    await db.close()
+
+    if ws_hub is not None:
+        member_id_strs = {str(uid).lower() for uid in all_member_ids}
+        await ws_hub.send_to_user(
+            target.id, "dm_thread_created", summaries[target.id].model_dump(mode="json")
+        )
+        for uid in all_member_ids:
+            await ws_hub.send_to_user(
+                uid, "dm_members_updated", summaries[uid].model_dump(mode="json")
+            )
+        await ws_hub.broadcast_channel(
+            dm_id,
+            member_id_strs,
+            "cek_rotation_required",
+            {
+                "channel_id": str(dm_id),
+                "current_epoch": current_epoch,
+                "next_epoch": current_epoch + 1,
+                "reason": "group_dm_member_added",
+                "excluded_user_id": None,
+                "excluded_device_id": None,
+            },
+        )
+    return summaries[auth.user.id]
+
+
+@router.delete(
+    "/{dm_id}/members/{target_user_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+async def remove_group_dm_member(
+    dm_id: UUID,
+    target_user_id: UUID,
+    request: Request,
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> Response:
+    """Leave a group DM (self) or kick a member (owner only); transfers ownership if needed."""
+    ensure_not_bot(auth, "Bots cannot use direct message endpoints")
+    channel = await db.get(Channel, dm_id)
+    dm_thread = await db.get(DmThread, dm_id)
+    if channel is None or channel.type != "dm" or dm_thread is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="DM thread not found",
+        )
+    caller_part = await db.get(DmParticipant, (dm_id, auth.user.id))
+    if caller_part is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Not a participant in this DM thread",
+        )
+    if not dm_thread.is_group:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot remove members from a 1:1 DM thread",
+        )
+    is_self = target_user_id == auth.user.id
+    if not is_self and dm_thread.owner_id != auth.user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only the group DM owner can remove other members",
+        )
+
+    target_part = await db.get(DmParticipant, (dm_id, target_user_id))
+    if target_part is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Target user is not a member of this group DM",
+        )
+
+    await db.execute(
+        delete(DmParticipant).where(
+            DmParticipant.dm_thread_id == dm_id,
+            DmParticipant.user_id == target_user_id,
+        )
+    )
+    await db.execute(
+        delete(ChannelMember).where(
+            ChannelMember.channel_id == dm_id,
+            ChannelMember.user_id == target_user_id,
+        )
+    )
+    await db.flush()
+
+    remaining_ids = (
+        await db.execute(
+            select(DmParticipant.user_id)
+            .where(DmParticipant.dm_thread_id == dm_id)
+            .order_by(DmParticipant.joined_at.asc(), DmParticipant.user_id.asc())
+        )
+    ).scalars().all()
+
+    ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
+    if not remaining_ids:
+        await db.delete(channel)
+        await db.commit()
+        await db.close()
+        if ws_hub is not None:
+            await ws_hub.send_to_user(
+                target_user_id,
+                "dm_removed",
+                {"dm_id": str(dm_id), "channel_id": str(dm_id)},
+            )
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+    if dm_thread.owner_id == target_user_id:
+        dm_thread.owner_id = remaining_ids[0]
+    channel.cek_rotation_pending = True
+    current_epoch = int(channel.current_key_epoch)
+    await db.commit()
+
+    summaries: dict[UUID, DmThreadPublic] = {}
+    for uid in remaining_ids:
+        summaries[uid] = await _load_dm_summary_for_user(db, dm_id, uid, ws_hub)
+    await db.close()
+
+    if ws_hub is not None:
+        await ws_hub.send_to_user(
+            target_user_id,
+            "dm_removed",
+            {"dm_id": str(dm_id), "channel_id": str(dm_id)},
+        )
+        for uid, summary in summaries.items():
+            await ws_hub.send_to_user(
+                uid, "dm_members_updated", summary.model_dump(mode="json")
+            )
+        await ws_hub.broadcast_channel(
+            dm_id,
+            {str(uid).lower() for uid in remaining_ids},
+            "cek_rotation_required",
+            {
+                "channel_id": str(dm_id),
+                "current_epoch": current_epoch,
+                "next_epoch": current_epoch + 1,
+                "reason": "group_dm_member_left" if is_self else "group_dm_member_removed",
+                "excluded_user_id": str(target_user_id),
+                "excluded_device_id": None,
+            },
+        )
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.patch("/{dm_id}", response_model=DmThreadPublic)
+async def update_group_dm(
+    dm_id: UUID,
+    payload: UpdateGroupDmRequest,
+    request: Request,
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> DmThreadPublic:
+    """Update encrypted group DM name (owner only)."""
+    ensure_not_bot(auth, "Bots cannot use direct message endpoints")
+    channel = await db.get(Channel, dm_id)
+    dm_thread = await db.get(DmThread, dm_id)
+    if channel is None or channel.type != "dm" or dm_thread is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="DM thread not found",
+        )
+    caller_part = await db.get(DmParticipant, (dm_id, auth.user.id))
+    if caller_part is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Not a participant in this DM thread",
+        )
+    if not dm_thread.is_group:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot rename a 1:1 DM thread",
+        )
+    if dm_thread.owner_id != auth.user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only the group DM owner can update this group DM",
+        )
+
+    name_ct, name_nonce = _decode_optional_group_name(
+        payload.name_ciphertext_b64, payload.name_nonce_b64
+    )
+    dm_thread.name_ciphertext = name_ct
+    dm_thread.name_nonce = name_nonce
+    await db.commit()
+
+    member_ids = (
+        await db.execute(
+            select(DmParticipant.user_id).where(DmParticipant.dm_thread_id == dm_id)
+        )
+    ).scalars().all()
+    ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
+    summaries: dict[UUID, DmThreadPublic] = {}
+    for uid in member_ids:
+        summaries[uid] = await _load_dm_summary_for_user(db, dm_id, uid, ws_hub)
+    await db.close()
+
+    if ws_hub is not None:
+        for uid, summary in summaries.items():
+            await ws_hub.send_to_user(
+                uid, "dm_members_updated", summary.model_dump(mode="json")
+            )
+    return summaries[auth.user.id]
+
+
 @router.get("/{dm_id}/keys", response_model=list[ChannelDeviceKeyPublic])
 async def get_dm_keys(
     dm_id: UUID,
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> list[ChannelDeviceKeyPublic]:
-    """Return active PQ device keys for the 2 DM participants (strictly no admin override)."""
+    """Return active PQ device keys for DM participants (strictly no admin override)."""
     ensure_not_bot(auth, "Bots cannot use direct message endpoints")
     channel = await db.get(Channel, dm_id)
     if channel is None or channel.type != "dm":

@@ -32,7 +32,7 @@
 	# Encrypted attachment uploads allow larger request bodies than general JSON APIs.
 	@attachment_uploads {
 		method POST
-		path /api/v1/channels/*/attachments /api/v1/attachments/*/preview
+		path /api/v1/channels/*/attachments /api/v1/attachments/*/preview /api/v1/admin/custom-rooms/*/blob /api/v1/admin/jukebox/tracks/*/blob /api/v1/avatars/assets/*/blob
 	}
 	handle @attachment_uploads {
 		request_body {

@@ -41,6 +41,7 @@ from campfire_server.db.bootstrap import ensure_server_initialized
 from campfire_server.db.models import (
     AccountClaimToken,
     Attachment,
+    CustomRoom,
     PasswordResetToken,
     RecoveryResetChallenge,
     ServerSettings,
@@ -65,6 +66,7 @@ from campfire_server.rooms import (
     RoomManifestRegistry,
     RoomStateManager,
 )
+from campfire_server.rooms.manifests import manifest_from_custom_room
 from campfire_server.routers import (
     admin,
     attachments,
@@ -72,10 +74,13 @@ from campfire_server.routers import (
     avatars,
     bots,
     channels,
+    custom_avatars,
+    custom_rooms,
     dms,
     emojis,
     friends,
     invites,
+    jukebox,
     keys,
     messages,
     polls,
@@ -108,6 +113,9 @@ class SceneInfo(BaseModel):
     max_occupants: int
     tile_size: int | None = None
     mood_preset: str | None = None
+    scene_source: str = "builtin"
+    scene_sha384: str | None = None
+    workshop_id: str | None = None
 
 
 class ServerInfoResponse(BaseModel):
@@ -384,6 +392,31 @@ def create_app(
                     "database bootstrap skipped at startup; run migrations if pending",
                     extra={"error": type(exc).__name__},
                 )
+            try:
+                async with active_session_factory() as db_session:
+                    custom_rows = (
+                        await db_session.execute(
+                            select(CustomRoom).order_by(CustomRoom.scene_id.asc())
+                        )
+                    ).scalars().all()
+                    for custom_row in custom_rows:
+                        try:
+                            app.state.room_manifests.register_custom_manifest(
+                                manifest_from_custom_room(custom_row)
+                            )
+                        except ValueError as exc:
+                            logger.warning(
+                                "skipping invalid custom room manifest at startup",
+                                extra={
+                                    "scene_id": custom_row.scene_id,
+                                    "error": str(exc),
+                                },
+                            )
+            except (SQLAlchemyError, OSError) as exc:
+                logger.warning(
+                    "custom room manifest load skipped at startup; run migrations if pending",
+                    extra={"error": type(exc).__name__},
+                )
 
         maintenance_task: asyncio.Task[None] | None = None
 
@@ -481,6 +514,12 @@ def create_app(
             "bots_e2ee",
             "slash_commands",
             "web_lite",
+            "custom_rooms_cfroom",
+            "workshop_rooms",
+            "jukebox_e2ee",
+            "custom_avatars",
+            "group_dms_e2ee",
+            "room_toys",
         ):
             if cap not in caps:
                 caps.append(cap)
@@ -503,6 +542,9 @@ def create_app(
                 max_occupants=m.max_occupants,
                 tile_size=m.tile_size,
                 mood_preset=m.mood_preset,
+                scene_source=m.scene_source,
+                scene_sha384=m.scene_sha384,
+                workshop_id=m.workshop_id,
             )
             for m in manifests
         ]
@@ -672,6 +714,9 @@ def create_app(
     app.include_router(webhooks.router)
     app.include_router(ws.router)
     app.include_router(avatars.router)
+    app.include_router(custom_avatars.router)
+    app.include_router(custom_rooms.router)
+    app.include_router(jukebox.router)
     app.include_router(invites.router)
     app.include_router(bots.router)
     app.include_router(admin.router)

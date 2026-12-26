@@ -33,6 +33,7 @@ from campfire_server.db.models import (
     ChannelMember,
     ChannelReadState,
     DmParticipant,
+    DmThread,
     Friendship,
     Invite,
     ModerationLog,
@@ -1412,21 +1413,52 @@ async def delete_me(
         )
         .values(peer_handle=anon_handle)
     )
-    # Scrub deleted user's handle from peers' dm_participants rows (stores the other party).
-    dm_thread_ids = (
+    # Scrub deleted user's handle from 1:1 peers' dm_participants rows and cleanly
+    # leave any group DMs (transferring owner_id or deleting empty threads).
+    dm_rows = (
         await db.execute(
-            select(DmParticipant.dm_thread_id).where(DmParticipant.user_id == user_id)
+            select(DmThread.id, DmThread.is_group, DmThread.owner_id)
+            .join(DmParticipant, DmParticipant.dm_thread_id == DmThread.id)
+            .where(DmParticipant.user_id == user_id)
         )
-    ).scalars().all()
-    if dm_thread_ids:
+    ).all()
+    one_to_one_dm_ids = [dm_id for dm_id, is_group, _ in dm_rows if not is_group]
+    group_dm_rows = [(dm_id, owner_id) for dm_id, is_group, owner_id in dm_rows if is_group]
+    if one_to_one_dm_ids:
         await db.execute(
             update(DmParticipant)
             .where(
-                DmParticipant.dm_thread_id.in_(dm_thread_ids),
+                DmParticipant.dm_thread_id.in_(one_to_one_dm_ids),
                 DmParticipant.user_id != user_id,
             )
             .values(peer_handle=anon_handle)
         )
+    if group_dm_rows:
+        group_dm_ids = [dm_id for dm_id, _ in group_dm_rows]
+        await db.execute(
+            delete(DmParticipant).where(
+                DmParticipant.dm_thread_id.in_(group_dm_ids),
+                DmParticipant.user_id == user_id,
+            )
+        )
+        await db.flush()
+        for dm_id, owner_id in group_dm_rows:
+            next_owner_id = (
+                await db.execute(
+                    select(DmParticipant.user_id)
+                    .where(DmParticipant.dm_thread_id == dm_id)
+                    .order_by(DmParticipant.joined_at.asc(), DmParticipant.user_id.asc())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if next_owner_id is None:
+                ch_row = await db.get(Channel, dm_id)
+                if ch_row is not None:
+                    await db.delete(ch_row)
+            elif owner_id == user_id:
+                await db.execute(
+                    update(DmThread).where(DmThread.id == dm_id).values(owner_id=next_owner_id)
+                )
     await db.flush()
 
     private_ch_ids = [ch_id for ch_id, ch_priv, _, _ in affected_channels if ch_priv]

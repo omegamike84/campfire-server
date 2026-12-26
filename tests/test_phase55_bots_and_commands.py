@@ -338,7 +338,8 @@ def test_alembic_0013_single_head_roundtrip_and_pg_ddl(tmp_path: Path) -> None:
     alembic_cfg = AlembicConfig(str(_SERVER_ROOT / "alembic.ini"))
     alembic_cfg.set_main_option("script_location", str(_SERVER_ROOT / "alembic"))
     script = ScriptDirectory.from_config(alembic_cfg)
-    assert script.get_heads() == ["0013_phase55_bots_and_commands"]
+    assert len(script.get_heads()) == 1
+    assert script.get_revision("0013_phase55_bots_and_commands") is not None
     rev = script.get_revision("0013_phase55_bots_and_commands")
     assert rev is not None
     assert rev.down_revision == "0012_phase51_avatars_friends_dms"

@@ -285,6 +285,9 @@ async def join_channel(
     ch_id = channel.id
     max_occupants = channel.max_occupants
     scene_id = channel.scene_id
+    scene_source = channel.scene_source or "builtin"
+    scene_sha384 = channel.scene_sha384
+    workshop_id = channel.workshop_id
     current_key_epoch = channel.current_key_epoch
     ik_fingerprint = device_key.fingerprint_sha384
     user_id = auth.user.id
@@ -345,6 +348,9 @@ async def join_channel(
         max_occupants,
         scene_id=scene_id,
     )
+    snapshot["scene_source"] = scene_source
+    snapshot["scene_sha384"] = scene_sha384
+    snapshot["workshop_id"] = workshop_id
     return JoinChannelResponse(
         livekit_url=cfg.livekit_public_url,
         token=token,

@@ -1,10 +1,10 @@
-# Campfire Protocol Specification — v0.7 (Phase 5.5)
+# Campfire Protocol Specification — v0.8 (Phase 6 Wave 1)
 
-> **Status:** Draft v0.7 (Phase 5.5: Scoped E2EE Bots, `/command` Manifests & Caddy Web Mount)  
+> **Status:** Draft v0.8 (Phase 6 Wave 1: Custom Rooms, Workshop References, E2EE Jukebox, Custom Avatars, Group DMs & Room Toys)  
 > **Suite Version:** `mlkem768-mldsa65-aes256gcm-v1`  
 > **Transport Baseline:** TLS 1.3 with Post-Quantum Hybrid Key Exchange (`X25519MLKEM768`)
 
-This document defines the public wire contract between `campfire-server` and native clients (`campfire-client` or compatible third-party clients/bots) for Phase 0, Phase 1, Phase 2, Phase 3 Wave 1, Phase 5, Phase 5.1, and Phase 5.5. All byte layouts, domain-separation labels, and HTTP/WebSocket schemas in this spec are normative and verified by cross-language test vectors in `tests/vectors/pqc_v1_vectors.json`.
+This document defines the public wire contract between `campfire-server` and native clients (`campfire-client` or compatible third-party clients/bots) for Phase 0, Phase 1, Phase 2, Phase 3 Wave 1, Phase 5, Phase 5.1, Phase 5.5, and Phase 6 Wave 1. All byte layouts, domain-separation labels, and HTTP/WebSocket schemas in this spec are normative and verified by cross-language test vectors in `tests/vectors/pqc_v1_vectors.json`.
 
 ---
 
@@ -920,6 +920,66 @@ Canonical handles follow **`username@home_domain`** (lowercase). REST inputs acc
 
 ---
 
+### 7.11 Phase 6 Wave 1 Custom Rooms, Jukebox, Custom Avatars, Group DMs & Room Toys
+
+All Phase 6 additions preserve the zero-plaintext server invariant and advertise capabilities `custom_rooms_cfroom`, `workshop_rooms`, `jukebox_e2ee`, `custom_avatars`, `group_dms_e2ee`, and `room_toys` via `GET /api/v1/info`. `SceneInfo` on `GET /api/v1/info`, `ChannelPublic`, and `room_snapshot` all include `scene_source` (`"builtin" | "server_e2ee" | "workshop"`), `scene_sha384` (optional 96-char hex), and `workshop_id` (optional).
+
+#### Hybrid PQ Signature Domains
+* **Custom Room Pack:** `ROOM_PACK_SIG_DOMAIN = b"campfire-room-pack-sig-v1|"`
+  * Payload: `scene_id || "|" || source || "|" || renderer || "|" || scene_sha384_hex_lower || "|" || workshop_id_or_empty`
+* **Jukebox Track:** `JUKEBOX_SIG_DOMAIN = b"campfire-jukebox-sig-v1|"`
+  * Payload: `track_id || "|" || channel_id_or_empty || "|" || epoch || "|" || duration_ms || "|" || blob_sha384_hex_lower`
+* **Custom Avatar Asset:** `AVATAR_ASSET_SIG_DOMAIN = b"campfire-avatar-asset-sig-v1|"`
+  * Payload: `asset_id || "|" || owner_id || "|" || asset_kind || "|" || blob_sha384_hex_lower`
+
+#### REST Endpoints
+* **Custom Rooms & Workshop References** (owner/admin + MFA for writes; built-in `scene_id` collisions return `409`; delete while assigned to a channel returns `409`):
+  * `GET /api/v1/custom-rooms` — authenticated listing with manifest, wrapped FEK/nonce (`server_e2ee`), `workshop_id` (`workshop`), `scene_sha384`, `has_blob`, and `sender_sig_b64`.
+  * `POST /api/v1/admin/custom-rooms` — register manifest (`spawns`/`seats`/`screens`/`audio_zones` each `<= 64` valid IDs) signed under `ROOM_PACK_SIG_DOMAIN`. `source == "workshop"` requires `workshop_id`; `source == "server_e2ee"` requires `wrapped_fek_b64` and `nonce_b64`.
+  * `POST /api/v1/admin/custom-rooms/{scene_id}/blob` — streaming `.cfroom.enc` upload (`<= 32 MiB`, Caddy 55 MB body cap) verified against `scene_sha384` (`422` on mismatch).
+  * `GET /api/v1/custom-rooms/{scene_id}/blob` — authenticated download with `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'`, and `Cache-Control: private, no-store`.
+  * `DELETE /api/v1/admin/custom-rooms/{scene_id}` — deletes unreferenced custom room and safely unlinks its blob.
+* **E2EE Jukebox Tracks** (owner/admin + MFA for writes; `.ogg.enc` blobs `<= 15 MiB`):
+  * `GET /api/v1/jukebox/tracks[?channel_id=<UUID>]` — returns server-wide tracks plus tracks scoped to channels the caller can access.
+  * `POST /api/v1/admin/jukebox/tracks` — register ciphertext title, `duration_ms` (`1000..1800000`), `wrapped_fek_b64`, `nonce_b64`, `blob_sha384`, and `sender_sig_b64` under `JUKEBOX_SIG_DOMAIN`.
+  * `POST /api/v1/admin/jukebox/tracks/{track_id}/blob` — streaming `.ogg.enc` upload verified against `blob_sha384` (`422` on mismatch, Caddy 55 MB body cap).
+  * `GET /api/v1/jukebox/tracks/{track_id}/blob` — authenticated (+ channel access checked if scoped) download with strict attachment security headers.
+  * `DELETE /api/v1/admin/jukebox/tracks/{track_id}` — deletes track and unlinks blob.
+* **Custom Avatar Assets** (non-bot users; max `10` assets/user; `.enc` blobs `<= 8 MiB`, counts against `user_quota_bytes`):
+  * `GET /api/v1/avatars/assets[?owner_id=<UUID>]` — lists caller's own assets or requested user's public asset metadata.
+  * `POST /api/v1/avatars/assets` — register `asset_kind` (`"vrm_3d" | "glb_3d" | "sheet_2d"`), `blob_sha384`, bounded `wrapped_key_meta` (`<= 4096 B`, depth `<= 4`), and `sender_sig_b64` under `AVATAR_ASSET_SIG_DOMAIN`.
+  * `POST /api/v1/avatars/assets/{asset_id}/blob` — owner-only streaming `.enc` upload verified against `blob_sha384` (`422` on mismatch, Caddy 55 MB body cap).
+  * `GET /api/v1/avatars/assets/{asset_id}/blob` — authenticated non-bot download with strict attachment security headers.
+  * `DELETE /api/v1/avatars/assets/{asset_id}` — owner-only deletion and blob unlink.
+* **E2EE Group DMs** (strictly zero admin override; `3..16` local active non-bot members; `pair_key = NULL`, `is_group = true`):
+  * `POST /api/v1/dms/group` — creates group DM with `member_user_ids` (`2..15` unique other users) and optional `name_ciphertext_b64` (`<= 1024 B`) + `name_nonce_b64` (`12 B`). Rejects blocked pairs (`403`).
+  * `POST /api/v1/dms/{dm_id}/members` — owner-only add member (max 16 total, rejects bots and blocks with caller or existing members), sets `cek_rotation_pending = true`, emits `dm_thread_created`, `dm_members_updated`, and `cek_rotation_required`.
+  * `DELETE /api/v1/dms/{dm_id}/members/{target_user_id}` — self-leave or owner kick; transfers `owner_id` to earliest remaining participant if owner left (or deletes thread if last participant leaves); sets `cek_rotation_pending = true`; emits `dm_removed`, `dm_members_updated`, and `cek_rotation_required`.
+  * `PATCH /api/v1/dms/{dm_id}` — owner-only encrypted group name update; emits `dm_members_updated`.
+  * `DmThreadPublic` extends Phase 5.1 with `is_group`, `owner_id`, `name_ciphertext_b64`, `name_nonce_b64`, `participants`, and nullable `peer` (`null` for group DMs).
+  * Block checks in `ensure_dm_not_blocked()` apply strictly to 1:1 DMs (`is_group = false`).
+
+#### Canonical `toy_event` Plaintext Payloads (Encrypted inside `message_type: "default"`)
+Interactive room toys are transported strictly as end-to-end encrypted message ciphertexts (`message_type: "default"`) sent by either human users or channel-granted bots. The server never sees or parses the JSON below:
+* **Dice Tray (`"toy": "dice_tray"`):**
+  ```json
+  { "v": 1, "kind": "toy_event", "toy": "dice_tray", "roll_id": "<UUID>", "notation": "2d6+3", "results": [4, 6], "modifier": 3, "total": 13 }
+  ```
+* **Turn Tracker (`"toy": "turn_tracker"`):**
+  ```json
+  { "v": 1, "kind": "toy_event", "toy": "turn_tracker", "tracker_id": "<UUID>", "action": "start|advance|set|reset", "order": [{ "id": "<id>", "label": "Alice", "score": 14 }], "active_index": 0, "round": 1 }
+  ```
+* **Whiteboard (`"toy": "whiteboard"`):**
+  ```json
+  { "v": 1, "kind": "toy_event", "toy": "whiteboard", "board_id": "<UUID>", "action": "stroke|erase|clear", "stroke_id": "<UUID>", "color": "#ff9e3d", "width": 3, "points": [[0.1, 0.2], [0.3, 0.4]] }
+  ```
+* **Timer (`"toy": "timer"`):**
+  ```json
+  { "v": 1, "kind": "toy_event", "toy": "timer", "timer_id": "<UUID>", "action": "start|pause|resume|reset", "duration_ms": 300000, "remaining_ms": 240000, "ends_at": "<ISO-8601 UTC|null>" }
+  ```
+
+---
+
 ## 8. Realtime App WebSocket (`WSS /api/v1/ws`)
 
 ### 8.1 Authentication Handshake
@@ -969,7 +1029,11 @@ All events follow `{ "type": "<event>", "ts": "<ISO-8601 UTC>", "payload": { ...
 | `friend_request_received` | `<FriendshipPublic>` *(sent to target user)* |
 | `friend_updated` | `<FriendshipPublic>` *(sent to affected user(s))* |
 | `friend_removed` | `{ peer_user_id }` *(sent to caller; sent to peer only if peer had non-blocked row)* |
-| `dm_thread_created` | `<DmThreadPublic>` *(sent individually to both DM participants)* |
+| `dm_thread_created` | `<DmThreadPublic>` *(sent individually to all DM/group participants)* |
+| `dm_members_updated` | `<DmThreadPublic>` *(sent individually to remaining/updated group DM participants)* |
+| `dm_removed` | `{ dm_id, channel_id }` *(sent to user leaving or kicked from a group DM)* |
+| `custom_room_updated` | `{ action: "created" \| "blob_uploaded" \| "deleted", scene_id, source, has_blob }` |
+| `jukebox_updated` | `{ action: "created" \| "blob_uploaded" \| "deleted", track_id, channel_id \| null, has_blob }` |
 | `bot_commands_updated` | `{ channel_id, bot_user_id, scope: "global" \| "channel" }` |
 
 ---

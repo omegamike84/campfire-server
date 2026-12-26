@@ -79,6 +79,9 @@ class ChannelPublic(BaseModel):
     cek_rotation_pending: bool = False
     theme_tag: str | None = None
     scene_id: str | None = None
+    scene_source: str = "builtin"
+    scene_sha384: str | None = None
+    workshop_id: str | None = None
     max_occupants: int
     occupant_count: int = 0
     has_bots: bool = False
@@ -253,6 +256,9 @@ def _channel_to_public(
         cek_rotation_pending=row.cek_rotation_pending,
         theme_tag=row.theme_tag,
         scene_id=row.scene_id,
+        scene_source=row.scene_source or "builtin",
+        scene_sha384=row.scene_sha384,
+        workshop_id=row.workshop_id,
         max_occupants=row.max_occupants,
         occupant_count=occupant_count,
         has_bots=bool(names),
@@ -428,6 +434,9 @@ async def create_channel(
 
     manifests: RoomManifestRegistry = request.app.state.room_manifests
     scene_id = payload.scene_id
+    scene_source = "builtin"
+    scene_sha384: str | None = None
+    workshop_id: str | None = None
     theme_tag = payload.theme_tag
     if payload.type == "campfire":
         if scene_id is None:
@@ -443,6 +452,9 @@ async def create_channel(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail=f"Unknown campfire scene_id '{scene_id}'",
             )
+        scene_source = manifest.scene_source
+        scene_sha384 = manifest.scene_sha384
+        workshop_id = manifest.workshop_id
         if "theme_tag" not in payload.model_fields_set and manifest.theme_tag:
             theme_tag = manifest.theme_tag
     elif scene_id is not None:
@@ -461,6 +473,9 @@ async def create_channel(
         current_key_epoch=1,
         theme_tag=theme_tag,
         scene_id=scene_id,
+        scene_source=scene_source,
+        scene_sha384=scene_sha384,
+        workshop_id=workshop_id,
         max_occupants=payload.max_occupants,
     )
     db.add(channel)
@@ -556,11 +571,18 @@ async def update_channel(
                 )
             if payload.scene_id != channel.scene_id and "theme_tag" not in fields:
                 channel.theme_tag = manifest.theme_tag or None
+            channel.scene_source = manifest.scene_source
+            channel.scene_sha384 = manifest.scene_sha384
+            channel.workshop_id = manifest.workshop_id
         elif payload.scene_id is not None:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail="scene_id is only allowed on campfire channels",
             )
+        else:
+            channel.scene_source = "builtin"
+            channel.scene_sha384 = None
+            channel.workshop_id = None
         channel.scene_id = payload.scene_id
 
     was_private = channel.is_private

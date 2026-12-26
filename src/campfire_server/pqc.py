@@ -113,6 +113,9 @@ POLL_SIG_DOMAIN: Final[bytes] = b"campfire-poll-sig-v1|"
 EMOJI_BLOB_AAD_PREFIX: Final[bytes] = b"campfire-emoji-blob-aad-v1|"
 EMOJI_FEK_AAD_PREFIX: Final[bytes] = b"campfire-emoji-fek-aad-v1|"
 EMOJI_SIG_DOMAIN: Final[bytes] = b"campfire-emoji-sig-v1|"
+ROOM_PACK_SIG_DOMAIN: Final[bytes] = b"campfire-room-pack-sig-v1|"
+JUKEBOX_SIG_DOMAIN: Final[bytes] = b"campfire-jukebox-sig-v1|"
+AVATAR_ASSET_SIG_DOMAIN: Final[bytes] = b"campfire-avatar-asset-sig-v1|"
 MEK_INFO_PREFIX: Final[bytes] = b"campfire-livekit-e2ee-v1|"
 AUTH_SECRET_INFO: Final[bytes] = b"campfire-auth-v1"
 VAULT_KEY_INFO: Final[bytes] = b"campfire-vault-v1"
@@ -1125,6 +1128,82 @@ def build_emoji_sig_payload(
         )
     fek_aad = build_emoji_fek_aad(emoji_id, shortcode, sender_device_id, epoch)
     return fek_aad + b"|" + nonce + wrapped_fek + b"|" + blob_sha384
+
+
+def _normalize_sha384_hex(digest: str | bytes, field_name: str) -> bytes:
+    raw = digest.encode("ascii") if isinstance(digest, str) else digest
+    raw = raw.lower()
+    if len(raw) != 96:
+        raise ValueError(f"{field_name} must be a 96-character hex SHA-384 digest")
+    try:
+        bytes.fromhex(raw.decode("ascii"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ValueError(f"{field_name} must be valid lowercase hex SHA-384") from exc
+    return raw
+
+
+def build_room_pack_sig_payload(
+    scene_id: str | bytes,
+    source: str | bytes,
+    renderer: str | bytes,
+    scene_sha384: str | bytes,
+    workshop_id: str | bytes | None = None,
+) -> bytes:
+    """Build canonical payload signed under ``ROOM_PACK_SIG_DOMAIN``."""
+    sid = _to_utf8_no_pipe(scene_id, "scene_id")
+    src = _to_utf8_no_pipe(source, "source")
+    ren = _to_utf8_no_pipe(renderer, "renderer")
+    if not sid or not src or not ren:
+        raise ValueError("scene_id, source, and renderer must be non-empty")
+    digest = _normalize_sha384_hex(scene_sha384, "scene_sha384")
+    wid = b"" if workshop_id is None else _to_utf8_no_pipe(workshop_id, "workshop_id")
+    return sid + b"|" + src + b"|" + ren + b"|" + digest + b"|" + wid
+
+
+def build_jukebox_sig_payload(
+    track_id: str | bytes,
+    channel_id: str | bytes | None,
+    epoch: int,
+    duration_ms: int,
+    blob_sha384: str | bytes,
+) -> bytes:
+    """Build canonical payload signed under ``JUKEBOX_SIG_DOMAIN``."""
+    if epoch < 1:
+        raise ValueError(f"epoch must be >= 1, got {epoch}")
+    if not (1000 <= duration_ms <= 1_800_000):
+        raise ValueError(f"duration_ms must be in [1000, 1800000], got {duration_ms}")
+    tid = _to_utf8_no_pipe(track_id, "track_id")
+    if not tid:
+        raise ValueError("track_id must be non-empty")
+    cid = b"" if channel_id is None else _to_utf8_no_pipe(channel_id, "channel_id")
+    digest = _normalize_sha384_hex(blob_sha384, "blob_sha384")
+    return (
+        tid
+        + b"|"
+        + cid
+        + b"|"
+        + str(epoch).encode("ascii")
+        + b"|"
+        + str(duration_ms).encode("ascii")
+        + b"|"
+        + digest
+    )
+
+
+def build_avatar_asset_sig_payload(
+    asset_id: str | bytes,
+    owner_id: str | bytes,
+    asset_kind: str | bytes,
+    blob_sha384: str | bytes,
+) -> bytes:
+    """Build canonical payload signed under ``AVATAR_ASSET_SIG_DOMAIN``."""
+    aid = _to_utf8_no_pipe(asset_id, "asset_id")
+    oid = _to_utf8_no_pipe(owner_id, "owner_id")
+    kind = _to_utf8_no_pipe(asset_kind, "asset_kind")
+    if not aid or not oid or not kind:
+        raise ValueError("asset_id, owner_id, and asset_kind must be non-empty")
+    digest = _normalize_sha384_hex(blob_sha384, "blob_sha384")
+    return aid + b"|" + oid + b"|" + kind + b"|" + digest
 
 
 def build_recovery_reset_message(

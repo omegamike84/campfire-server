@@ -350,6 +350,10 @@ class Channel(Base):
         ),
         CheckConstraint("current_key_epoch >= 1", name="current_key_epoch_positive"),
         CheckConstraint("max_occupants BETWEEN 2 AND 16", name="max_occupants_bounds"),
+        CheckConstraint(
+            "scene_source IN ('builtin','server_e2ee','workshop')",
+            name="scene_source_valid",
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
@@ -376,6 +380,14 @@ class Channel(Base):
     )
     theme_tag: Mapped[str | None] = mapped_column(String(64), nullable=True)
     scene_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    scene_source: Mapped[str] = mapped_column(
+        String(24),
+        nullable=False,
+        default="builtin",
+        server_default=text("'builtin'"),
+    )
+    scene_sha384: Mapped[str | None] = mapped_column(String(96), nullable=True)
+    workshop_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     max_occupants: Mapped[int] = mapped_column(
         Integer, nullable=False, default=16, server_default=text("16")
     )
@@ -771,23 +783,39 @@ class Friendship(Base):
 
 
 class DmThread(Base):
-    """Zero-plaintext 1:1 DM thread backed by a private ``channels`` row (``type='dm'``)."""
+    """Zero-plaintext 1:1 or Group DM thread backed by a private ``channels`` row."""
 
     __tablename__ = "dm_threads"
+    __table_args__ = (
+        CheckConstraint(
+            "((is_group = false AND pair_key IS NOT NULL) "
+            "OR (is_group = true AND pair_key IS NULL))",
+            name="group_pair_key_valid",
+        ),
+    )
 
     id: Mapped[UUID] = mapped_column(
         _UUID, ForeignKey("channels.id", ondelete="CASCADE"), primary_key=True
     )
-    pair_key: Mapped[str] = mapped_column(String(160), nullable=False, unique=True)
+    pair_key: Mapped[str | None] = mapped_column(String(160), nullable=True, unique=True)
+    is_group: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    owner_id: Mapped[UUID | None] = mapped_column(
+        _UUID, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    name_ciphertext: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    name_nonce: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
     )
 
 
 class DmParticipant(Base):
-    """Participant binding for a 1:1 DM thread (stores the peer's canonical handle)."""
+    """Participant binding for a 1:1 or Group DM thread."""
 
     __tablename__ = "dm_participants"
+    __table_args__ = (Index("ix_dm_participants_user_id", "user_id"),)
 
     dm_thread_id: Mapped[UUID] = mapped_column(
         _UUID, ForeignKey("dm_threads.id", ondelete="CASCADE"), primary_key=True
@@ -795,8 +823,117 @@ class DmParticipant(Base):
     user_id: Mapped[UUID] = mapped_column(
         _UUID, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
     )
-    peer_handle: Mapped[str] = mapped_column(String(320), nullable=False)
+    peer_handle: Mapped[str | None] = mapped_column(String(320), nullable=True)
     joined_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+
+
+class CustomRoom(Base):
+    """Custom Campfire room manifest and E2EE ``.cfroom.enc`` or Workshop reference."""
+
+    __tablename__ = "custom_rooms"
+    __table_args__ = (
+        CheckConstraint("scene_id = lower(scene_id)", name="scene_id_lowercase"),
+        CheckConstraint("source IN ('server_e2ee','workshop')", name="source_valid"),
+        CheckConstraint("renderer IN ('3d','2d')", name="renderer_valid"),
+        CheckConstraint("tile_size IS NULL OR tile_size IN (16, 32)", name="tile_size_valid"),
+        CheckConstraint("max_occupants BETWEEN 2 AND 16", name="max_occupants_bounds"),
+        CheckConstraint("ciphertext_byte_size >= 0", name="ciphertext_byte_size_non_negative"),
+        CheckConstraint("epoch >= 1", name="epoch_positive"),
+    )
+
+    id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
+    scene_id: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    source: Mapped[str] = mapped_column(String(24), nullable=False)
+    renderer: Mapped[str] = mapped_column(String(8), nullable=False)
+    display_name: Mapped[str] = mapped_column(String(80), nullable=False)
+    theme_tag: Mapped[str] = mapped_column(String(64), nullable=False)
+    tile_size: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    mood_preset: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    max_occupants: Mapped[int] = mapped_column(Integer, nullable=False)
+    manifest_json: Mapped[dict[str, Any]] = mapped_column(_JSONB, nullable=False)
+    workshop_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    scene_sha384: Mapped[str] = mapped_column(String(96), nullable=False)
+    storage_uuid_path: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    ciphertext_byte_size: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=text("0")
+    )
+    epoch: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default=text("1")
+    )
+    wrapped_fek: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    nonce: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    sender_device_id: Mapped[UUID] = mapped_column(_UUID, nullable=False)
+    sender_sig: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    created_by: Mapped[UUID | None] = mapped_column(
+        _UUID, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+
+
+class CustomJukeboxTrack(Base):
+    """Zero-plaintext encrypted jukebox audio track (``.ogg.enc`` + encrypted title)."""
+
+    __tablename__ = "custom_jukebox_tracks"
+    __table_args__ = (
+        CheckConstraint("duration_ms BETWEEN 1000 AND 1800000", name="duration_ms_bounds"),
+        CheckConstraint("ciphertext_byte_size >= 0", name="ciphertext_byte_size_non_negative"),
+        CheckConstraint("epoch >= 1", name="epoch_positive"),
+        Index("ix_custom_jukebox_tracks_channel_id", "channel_id"),
+    )
+
+    id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
+    channel_id: Mapped[UUID | None] = mapped_column(
+        _UUID, ForeignKey("channels.id", ondelete="CASCADE"), nullable=True
+    )
+    title_ciphertext: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    title_nonce: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    duration_ms: Mapped[int] = mapped_column(Integer, nullable=False)
+    storage_uuid_path: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    ciphertext_byte_size: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=text("0")
+    )
+    epoch: Mapped[int] = mapped_column(Integer, nullable=False)
+    wrapped_fek: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    nonce: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    blob_sha384: Mapped[str] = mapped_column(String(96), nullable=False)
+    sender_device_id: Mapped[UUID] = mapped_column(_UUID, nullable=False)
+    sender_sig: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    created_by: Mapped[UUID | None] = mapped_column(
+        _UUID, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+
+
+class CustomAvatarAsset(Base):
+    """User-owned encrypted custom avatar asset (VRM/GLB/2D spritesheet)."""
+
+    __tablename__ = "custom_avatar_assets"
+    __table_args__ = (
+        CheckConstraint("asset_kind IN ('vrm_3d','glb_3d','sheet_2d')", name="asset_kind_valid"),
+        CheckConstraint("ciphertext_byte_size >= 0", name="ciphertext_byte_size_non_negative"),
+        Index("ix_custom_avatar_assets_owner_id", "owner_id"),
+    )
+
+    id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
+    owner_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    asset_kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    storage_uuid_path: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    ciphertext_byte_size: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=text("0")
+    )
+    blob_sha384: Mapped[str] = mapped_column(String(96), nullable=False)
+    wrapped_key_meta_json: Mapped[dict[str, Any]] = mapped_column(_JSONB, nullable=False)
+    sender_device_id: Mapped[UUID] = mapped_column(_UUID, nullable=False)
+    sender_sig: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
     )
 
