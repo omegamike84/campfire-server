@@ -110,15 +110,16 @@ class User(Base):
             name="status_valid",
         ),
         CheckConstraint(
-            "status IN ('pending_claim','deleted') OR password_hash IS NOT NULL",
+            "status IN ('pending_claim','deleted') OR is_bot = true OR password_hash IS NOT NULL",
             name="password_hash_required_when_active",
         ),
         CheckConstraint(
-            "status IN ('pending_claim','deleted') OR recovery_salt IS NOT NULL",
+            "status IN ('pending_claim','deleted') OR is_bot = true OR recovery_salt IS NOT NULL",
             name="recovery_salt_required_when_active",
         ),
         CheckConstraint(
-            "status IN ('pending_claim','deleted') OR recovery_auth_hash IS NOT NULL",
+            "status IN ('pending_claim','deleted') OR is_bot = true "
+            "OR recovery_auth_hash IS NOT NULL",
             name="recovery_auth_hash_required_when_active",
         ),
         CheckConstraint("username = lower(username)", name="username_lowercase"),
@@ -797,4 +798,98 @@ class DmParticipant(Base):
     peer_handle: Mapped[str] = mapped_column(String(320), nullable=False)
     joined_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+
+
+class BotToken(Base):
+    """Scoped high-entropy authentication token for ``users(is_bot=true)`` accounts."""
+
+    __tablename__ = "bot_tokens"
+    __table_args__ = (
+        Index("ix_bot_tokens_bot_user_id", "bot_user_id"),
+        Index("ix_bot_tokens_device_id", "device_id"),
+    )
+
+    id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
+    bot_user_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    created_by_user_id: Mapped[UUID | None] = mapped_column(
+        _UUID, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    device_id: Mapped[UUID] = mapped_column(_UUID, nullable=False)
+    token_prefix: Mapped[str] = mapped_column(String(16), nullable=False)
+    token_hash: Mapped[str] = mapped_column(String(96), nullable=False, unique=True)
+    label: Mapped[str] = mapped_column(String(64), nullable=False)
+    scopes_json: Mapped[list[str]] = mapped_column(_JSONB, nullable=False, default=list)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+
+
+class BotChannelGrant(Base):
+    """Explicit per-channel access grant for bots (default-deny even on public channels)."""
+
+    __tablename__ = "bot_channel_grants"
+    __table_args__ = (Index("ix_bot_channel_grants_channel_id", "channel_id"),)
+
+    bot_user_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    channel_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("channels.id", ondelete="CASCADE"), primary_key=True
+    )
+    granted_by_user_id: Mapped[UUID | None] = mapped_column(
+        _UUID, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    granted_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+
+
+class BotCommand(Base):
+    """Registered ``/command`` manifest for a bot (global or channel-scoped)."""
+
+    __tablename__ = "bot_commands"
+    __table_args__ = (
+        Index(
+            "uq_bot_commands_global_name",
+            "bot_user_id",
+            "name",
+            unique=True,
+            sqlite_where=text("channel_id IS NULL"),
+            postgresql_where=text("channel_id IS NULL"),
+        ),
+        Index(
+            "uq_bot_commands_channel_name",
+            "bot_user_id",
+            "channel_id",
+            "name",
+            unique=True,
+            sqlite_where=text("channel_id IS NOT NULL"),
+            postgresql_where=text("channel_id IS NOT NULL"),
+        ),
+        Index("ix_bot_commands_bot_user_id", "bot_user_id"),
+        Index("ix_bot_commands_channel_id", "channel_id"),
+    )
+
+    id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
+    bot_user_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    channel_id: Mapped[UUID | None] = mapped_column(
+        _UUID, ForeignKey("channels.id", ondelete="CASCADE"), nullable=True
+    )
+    name: Mapped[str] = mapped_column(String(32), nullable=False)
+    description: Mapped[str] = mapped_column(String(200), nullable=False)
+    args_schema_json: Mapped[dict[str, Any]] = mapped_column(_JSONB, nullable=False, default=dict)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=_utcnow,
+        onupdate=_utcnow,
+        server_default=func.now(),
     )

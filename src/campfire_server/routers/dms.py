@@ -33,7 +33,7 @@ from campfire_server.routers.friends import (
     parse_canonical_handle,
 )
 from campfire_server.routers.schemas import ChannelDeviceKeyPublic
-from campfire_server.security.deps import AuthContext, get_current_auth, get_db
+from campfire_server.security.deps import AuthContext, ensure_not_bot, get_current_auth, get_db
 from campfire_server.security.rate_limit import check_rate_limit
 from campfire_server.security.tokens import b64_encode
 from campfire_server.ws_hub import AppWsHub
@@ -175,6 +175,7 @@ async def list_dms(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> list[DmThreadPublic]:
     """List the caller's active DM threads (hides peer presence when blocked)."""
+    ensure_not_bot(auth, "Bots cannot use direct message endpoints")
     rows = (
         await db.execute(
             select(DmThread.id, Channel.current_key_epoch, Channel.created_at)
@@ -263,6 +264,7 @@ async def create_or_get_dm(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> DmThreadPublic:
     """Idempotently create or fetch a 1:1 local E2EE DM thread."""
+    ensure_not_bot(auth, "Bots cannot use direct message endpoints")
     check_rate_limit(
         request,
         "dm_create",
@@ -400,6 +402,7 @@ async def get_dm_keys(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> list[ChannelDeviceKeyPublic]:
     """Return active PQ device keys for the 2 DM participants (strictly no admin override)."""
+    ensure_not_bot(auth, "Bots cannot use direct message endpoints")
     channel = await db.get(Channel, dm_id)
     if channel is None or channel.type != "dm":
         raise HTTPException(
@@ -416,7 +419,7 @@ async def get_dm_keys(
 
     rows = (
         await db.execute(
-            select(UserIdentityKey, User.username)
+            select(UserIdentityKey, User.username, User.is_bot)
             .join(User, User.id == UserIdentityKey.user_id)
             .join(DmParticipant, DmParticipant.user_id == User.id)
             .where(
@@ -437,6 +440,7 @@ async def get_dm_keys(
             dk_kem_pub=b64_encode(key.dk_kem_pub),
             device_self_sig=b64_encode(key.device_self_sig),
             fingerprint_sha384=key.fingerprint_sha384,
+            is_bot=bool(is_bot),
         )
-        for key, username in rows
+        for key, username, is_bot in rows
     ]

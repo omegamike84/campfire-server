@@ -72,6 +72,7 @@ class ChannelDeviceKeyPublic(BaseModel):
     dk_kem_pub: str
     device_self_sig: str
     fingerprint_sha384: str
+    is_bot: bool = False
 
 
 class ReactionSummary(BaseModel):

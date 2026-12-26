@@ -105,9 +105,18 @@ def verify_access_token(*, secret_key_bytes: bytes, token: str) -> dict[str, Any
     return dict(decoded)
 
 
+BOT_TOKEN_PREFIX: Final[str] = "cfb_"  # noqa: S105
+
+
 def generate_opaque_token(nbytes: int = 48) -> str:
     """Generate a URL-safe high-entropy opaque token (default 48 random bytes)."""
     return secrets.token_urlsafe(nbytes)
+
+
+def generate_bot_token() -> tuple[str, str, str]:
+    """Generate a ``cfb_`` scoped bot token returning ``(token, prefix, sha384_hex)``."""
+    token = f"{BOT_TOKEN_PREFIX}{secrets.token_urlsafe(32)}"
+    return token, token[:12], hash_opaque_token(token)
 
 
 def hash_opaque_token(token: str) -> str:

@@ -10,7 +10,13 @@ from pydantic import BaseModel, ConfigDict
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from campfire_server.db.models import Channel, ChannelMember, ChannelReadState, Message
+from campfire_server.db.models import (
+    BotChannelGrant,
+    Channel,
+    ChannelMember,
+    ChannelReadState,
+    Message,
+)
 from campfire_server.routers.channels import ensure_channel_access
 from campfire_server.security.deps import AuthContext, get_current_auth, get_db
 from campfire_server.ws_hub import AppWsHub
@@ -73,19 +79,34 @@ async def list_read_states(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> list[ReadStatePublic]:
     """Return read states for all channels visible to the authenticated user."""
-    member_channel_ids = select(ChannelMember.channel_id).where(
-        ChannelMember.user_id == auth.user.id
-    )
-    channels = (
-        await db.execute(
-            select(Channel)
-            .where(
-                Channel.type != "dm",
-                (Channel.is_private.is_(False)) | (Channel.id.in_(member_channel_ids)),
-            )
-            .order_by(Channel.position.asc(), Channel.created_at.asc())
+    if auth.user.is_bot:
+        granted_channel_ids = select(BotChannelGrant.channel_id).where(
+            BotChannelGrant.bot_user_id == auth.user.id
         )
-    ).scalars().all()
+        channels = (
+            await db.execute(
+                select(Channel)
+                .where(
+                    Channel.type != "dm",
+                    Channel.id.in_(granted_channel_ids),
+                )
+                .order_by(Channel.position.asc(), Channel.created_at.asc())
+            )
+        ).scalars().all()
+    else:
+        member_channel_ids = select(ChannelMember.channel_id).where(
+            ChannelMember.user_id == auth.user.id
+        )
+        channels = (
+            await db.execute(
+                select(Channel)
+                .where(
+                    Channel.type != "dm",
+                    (Channel.is_private.is_(False)) | (Channel.id.in_(member_channel_ids)),
+                )
+                .order_by(Channel.position.asc(), Channel.created_at.asc())
+            )
+        ).scalars().all()
 
     existing_rows = (
         await db.execute(

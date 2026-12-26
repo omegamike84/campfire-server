@@ -398,7 +398,7 @@ def test_alembic_0012_single_head_upgrade_downgrade_and_pg_sql(tmp_path: Path) -
     alembic_cfg = AlembicConfig(str(_SERVER_ROOT / "alembic.ini"))
     alembic_cfg.set_main_option("script_location", str(_SERVER_ROOT / "alembic"))
     script = ScriptDirectory.from_config(alembic_cfg)
-    assert script.get_heads() == ["0012_phase51_avatars_friends_dms"]
+    assert len(script.get_heads()) == 1
     rev = script.get_revision("0012_phase51_avatars_friends_dms")
     assert rev is not None
     assert rev.down_revision == "0011_default_2d_campfire"

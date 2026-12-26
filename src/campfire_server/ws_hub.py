@@ -51,6 +51,7 @@ class WsConnection:
     user_id: str
     device_id: str
     session_jti: str
+    is_bot: bool = False
     send_queue: asyncio.Queue[object] = field(
         default_factory=lambda: asyncio.Queue(maxsize=WS_QUEUE_MAXSIZE)
     )
@@ -70,9 +71,39 @@ class AppWsHub:
     ) -> None:
         self._connections: dict[str, set[WsConnection]] = {}
         self._presence: dict[str, str] = {}
+        self._bot_channel_grants: dict[str, set[str]] = {}
+        self._bot_users: set[str] = set()
         self._max_connections_per_user = max_connections_per_user
         self._send_timeout_seconds = send_timeout_seconds
         self._queue_maxsize = queue_maxsize
+
+    def set_bot_channels(
+        self,
+        bot_user_id: str | UUID,
+        channel_ids: set[str] | set[UUID],
+    ) -> None:
+        """Replace cached granted channel IDs used to strictly isolate bot WS fanout."""
+        bkey = _norm_id(bot_user_id)
+        self._bot_users.add(bkey)
+        self._bot_channel_grants[bkey] = {_norm_id(cid) for cid in channel_ids}
+
+    def grant_bot_channel(self, bot_user_id: str | UUID, channel_id: str | UUID) -> None:
+        """Add ``channel_id`` to ``bot_user_id``'s WS delivery allowlist."""
+        bkey = _norm_id(bot_user_id)
+        self._bot_users.add(bkey)
+        self._bot_channel_grants.setdefault(bkey, set()).add(_norm_id(channel_id))
+
+    def revoke_bot_channel(self, bot_user_id: str | UUID, channel_id: str | UUID) -> None:
+        """Remove ``channel_id`` from ``bot_user_id``'s WS delivery allowlist."""
+        bkey = _norm_id(bot_user_id)
+        grants = self._bot_channel_grants.get(bkey)
+        if grants is not None:
+            grants.discard(_norm_id(channel_id))
+
+    def clear_bot_channels(self, bot_user_id: str | UUID) -> None:
+        """Clear all cached WS channel grants for a deleted/revoked bot."""
+        bkey = _norm_id(bot_user_id)
+        self._bot_channel_grants.pop(bkey, None)
 
     def connection_count(self, user_id: str | UUID) -> int:
         bucket = self._connections.get(_norm_id(user_id))
@@ -120,10 +151,14 @@ class AppWsHub:
         user_id: str | UUID,
         device_id: str | UUID,
         session_jti: str,
+        *,
+        is_bot: bool = False,
     ) -> tuple[WsConnection, bool]:
         """Register an authenticated socket. Returns ``(connection, became_online)``."""
         ukey = _norm_id(user_id)
         dkey = _norm_id(device_id)
+        if is_bot:
+            self._bot_users.add(ukey)
         bucket = self._connections.get(ukey)
         if bucket is not None and len(bucket) >= self._max_connections_per_user:
             raise WsConnectionLimitError(
@@ -135,6 +170,7 @@ class AppWsHub:
             user_id=ukey,
             device_id=dkey,
             session_jti=session_jti,
+            is_bot=is_bot,
             send_queue=asyncio.Queue(maxsize=self._queue_maxsize),
         )
         became_online = False
@@ -286,8 +322,12 @@ class AppWsHub:
         *,
         exclude_user_id: str | UUID | None = None,
         exclude_user_ids: set[str] | set[UUID] | None = None,
+        include_bots: bool = False,
     ) -> int:
-        """Broadcast a pre-serialized event envelope non-blockingly to all connected users."""
+        """Broadcast a pre-serialized event envelope non-blockingly to connected users.
+
+        By default, bots are excluded so ungranted global channel/server events never leak.
+        """
         excluded: set[str] = set()
         if exclude_user_id is not None:
             excluded.add(_norm_id(exclude_user_id))
@@ -296,6 +336,8 @@ class AppWsHub:
         targets: list[WsConnection] = []
         for ukey, bucket in list(self._connections.items()):
             if excluded and ukey in excluded:
+                continue
+            if not include_bots and ukey in self._bot_users:
                 continue
             targets.extend(bucket)
         if not targets:
@@ -312,25 +354,36 @@ class AppWsHub:
         *,
         exclude_user_id: str | UUID | None = None,
     ) -> int:
-        """Broadcast an event to a channel (all users if public; scoped set if private)."""
-        del channel_id  # Reserved for future per-channel subscription filtering.
+        """Broadcast an event to a channel (strictly isolating bots to granted channels)."""
+        ckey = _norm_id(channel_id)
         excluded = _norm_id(exclude_user_id) if exclude_user_id is not None else None
-        if member_user_ids is None:
-            return await self.broadcast_all(
-                event_type,
-                payload,
-                exclude_user_id=excluded,
-            )
-
-        target_ids = {_norm_id(uid) for uid in member_user_ids}
-        if excluded is not None:
-            target_ids.discard(excluded)
-
         targets: list[WsConnection] = []
-        for ukey in target_ids:
-            bucket = self._connections.get(ukey)
-            if bucket:
+        if member_user_ids is None:
+            for ukey, bucket in list(self._connections.items()):
+                if excluded is not None and ukey == excluded:
+                    continue
+                if ukey in self._bot_users and ckey not in self._bot_channel_grants.get(ukey, ()):
+                    continue
                 targets.extend(bucket)
+        else:
+            target_ids = {_norm_id(uid) for uid in member_user_ids}
+            if excluded is not None:
+                target_ids.discard(excluded)
+            for ukey in target_ids:
+                bucket = self._connections.get(ukey)
+                if not bucket:
+                    continue
+                if ukey in self._bot_users and ckey not in self._bot_channel_grants.get(ukey, ()):
+                    continue
+                targets.extend(bucket)
+            # Include bots explicitly granted to private channels.
+            for bkey, grants in list(self._bot_channel_grants.items()):
+                if bkey in target_ids or (excluded is not None and bkey == excluded):
+                    continue
+                if ckey in grants:
+                    bucket = self._connections.get(bkey)
+                    if bucket:
+                        targets.extend(bucket)
         if not targets:
             return 0
         raw_frame = self._serialize_envelope(event_type, payload)

@@ -47,6 +47,7 @@ from campfire_server.security.deps import (
     STAFF_ROLES,
     AuthContext,
     check_moderation_hierarchy,
+    ensure_not_bot,
     ensure_staff_mfa_enrolled,
     get_current_auth,
     get_db,
@@ -251,6 +252,7 @@ async def join_channel(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> JoinChannelResponse:
     """Reserve a room slot (30s TTL) and mint a 10-minute LiveKit JWT."""
+    ensure_not_bot(auth, "Bots cannot join live media rooms")
     check_rate_limit(
         request,
         "room_join",
@@ -362,6 +364,7 @@ async def leave_channel(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> LeaveChannelResponse:
     """Explicitly release reservation, seat, toast, stream, and surface state on leave."""
+    ensure_not_bot(auth, "Bots cannot access live media room controls")
     channel = await ensure_channel_access(db, channel_id, auth.user.id)
     room_state: RoomStateManager = request.app.state.room_state
     ws_hub: AppWsHub = request.app.state.ws_hub
@@ -447,6 +450,7 @@ async def claim_seat(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> ClaimSeatResponse:
     """Atomically claim a manifest-validated seat inside a channel."""
+    ensure_not_bot(auth, "Bots cannot claim room seats")
     channel = await ensure_channel_access(db, channel_id, auth.user.id)
     member_ids = await get_channel_member_ids(db, channel)
     ch_id = channel.id
@@ -547,6 +551,7 @@ async def release_seat(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> ReleaseSeatResponse:
     """Release the caller's currently held seat in a channel."""
+    ensure_not_bot(auth, "Bots cannot release room seats")
     channel = await ensure_channel_access(db, channel_id, auth.user.id)
     member_ids = await get_channel_member_ids(db, channel)
     ch_id = channel.id
@@ -603,6 +608,7 @@ async def set_toast(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> ToastResponse:
     """Set or clear the authoritative room-wide Toast/Announce state."""
+    ensure_not_bot(auth, "Bots cannot trigger room toast announcements")
     channel = await ensure_channel_access(db, channel_id, auth.user.id)
     member_ids = await get_channel_member_ids(db, channel)
     ch_id = channel.id
@@ -1118,6 +1124,7 @@ async def start_stream(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> StartStreamResponse:
     """Start or update the caller's screen/webcam stream and optional campfire surface binding."""
+    ensure_not_bot(auth, "Bots cannot start media streams")
     check_rate_limit(
         request,
         "stream_start",
@@ -1314,6 +1321,7 @@ async def stop_stream(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> StopStreamResponse:
     """Stop the caller's active stream and release any surface binding."""
+    ensure_not_bot(auth, "Bots cannot stop media streams")
     check_rate_limit(
         request,
         "stream_stop",
@@ -1397,6 +1405,7 @@ async def bind_surface(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> BindSurfaceResponse:
     """Bind an active broadcaster's stream to a manifest-validated campfire surface."""
+    ensure_not_bot(auth, "Bots cannot bind stream surfaces")
     check_rate_limit(
         request,
         "surface_bind",
@@ -1548,6 +1557,7 @@ async def unbind_surface(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> UnbindSurfaceResponse:
     """Unbind a campfire screen surface (holder or staff only)."""
+    ensure_not_bot(auth, "Bots cannot unbind stream surfaces")
     check_rate_limit(
         request,
         "surface_unbind",

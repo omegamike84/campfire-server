@@ -11,7 +11,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from campfire_server.db.models import Friendship, User
 from campfire_server.routers.schemas import RoleType
-from campfire_server.security.deps import AuthContext, get_current_auth, get_db
+from campfire_server.security.deps import (
+    AuthContext,
+    get_current_auth,
+    get_current_auth_allow_unregistered_bot,
+    get_db,
+)
 from campfire_server.security.images import validate_image_bytes
 from campfire_server.security.rate_limit import check_rate_limit
 from campfire_server.security.tokens import decode_b64_bytes
@@ -90,7 +95,7 @@ async def _broadcast_avatar_updated(
 
 @router.get("/me", response_model=UserDirectoryEntry)
 async def get_my_profile(
-    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    auth: AuthContext = Depends(get_current_auth_allow_unregistered_bot),  # noqa: B008
 ) -> UserDirectoryEntry:
     """Return the authenticated caller's profile summary."""
     return _user_to_profile(auth.user)

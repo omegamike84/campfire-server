@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from campfire_server.config import Settings
 from campfire_server.db.models import (
     Attachment,
+    BotChannelGrant,
     Channel,
     ChannelKeyEnvelope,
     ChannelKeyEpoch,
@@ -80,6 +81,9 @@ class ChannelPublic(BaseModel):
     scene_id: str | None = None
     max_occupants: int
     occupant_count: int = 0
+    has_bots: bool = False
+    bot_count: int = 0
+    bot_names: list[str] = Field(default_factory=list)
     created_at: datetime
 
 
@@ -204,7 +208,39 @@ class EnvelopePublic(BaseModel):
     created_at: datetime
 
 
-def _channel_to_public(row: Channel, *, occupant_count: int = 0) -> ChannelPublic:
+async def _load_channel_bots_map(
+    db: AsyncSession,
+    channel_ids: list[UUID],
+) -> dict[UUID, list[str]]:
+    """Return active, non-banned bot display names granted to each channel."""
+    if not channel_ids:
+        return {}
+    rows = (
+        await db.execute(
+            select(BotChannelGrant.channel_id, User.display_name)
+            .join(User, User.id == BotChannelGrant.bot_user_id)
+            .where(
+                BotChannelGrant.channel_id.in_(channel_ids),
+                User.is_bot.is_(True),
+                User.status == "active",
+                User.is_banned.is_(False),
+            )
+            .order_by(User.display_name.asc(), User.username.asc())
+        )
+    ).all()
+    mapping: dict[UUID, list[str]] = {}
+    for ch_id, display_name in rows:
+        mapping.setdefault(ch_id, []).append(display_name)
+    return mapping
+
+
+def _channel_to_public(
+    row: Channel,
+    *,
+    occupant_count: int = 0,
+    bot_names: list[str] | None = None,
+) -> ChannelPublic:
+    names = list(bot_names) if bot_names else []
     return ChannelPublic(
         id=row.id,
         name=row.name,
@@ -219,18 +255,43 @@ def _channel_to_public(row: Channel, *, occupant_count: int = 0) -> ChannelPubli
         scene_id=row.scene_id,
         max_occupants=row.max_occupants,
         occupant_count=occupant_count,
+        has_bots=bool(names),
+        bot_count=len(names),
+        bot_names=names,
         created_at=row.created_at,
     )
 
 
-async def ensure_channel_access(db: AsyncSession, channel_id: UUID, user_id: UUID) -> Channel:
-    """Load a channel and enforce membership for private/DM channels (no admin bypass)."""
+async def ensure_channel_access(
+    db: AsyncSession,
+    channel_id: UUID,
+    user_id: UUID,
+    *,
+    is_bot: bool | None = None,
+) -> Channel:
+    """Load a channel and enforce bot default-deny + membership for private/DM channels."""
     channel = await db.get(Channel, channel_id)
     if channel is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Channel not found",
         )
+    if is_bot is None:
+        user = await db.get(User, user_id)
+        is_bot = bool(user is not None and user.is_bot)
+    if is_bot:
+        if channel.type == "dm":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Bots cannot access direct message channels",
+            )
+        grant = await db.get(BotChannelGrant, (user_id, channel.id))
+        if grant is None:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Bot is not granted access to this channel",
+            )
+        return channel
     if channel.is_private or channel.type == "dm":
         membership = await db.get(ChannelMember, (channel.id, user_id))
         if membership is None:
@@ -268,26 +329,64 @@ async def list_channels(
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> list[ChannelPublic]:
-    member_channel_ids = select(ChannelMember.channel_id).where(
-        ChannelMember.user_id == auth.user.id
-    )
-    stmt = (
-        select(Channel)
-        .where(
-            Channel.type != "dm",
-            (Channel.is_private.is_(False)) | (Channel.id.in_(member_channel_ids)),
+    if auth.user.is_bot:
+        granted_channel_ids = select(BotChannelGrant.channel_id).where(
+            BotChannelGrant.bot_user_id == auth.user.id
         )
-        .order_by(Channel.position.asc(), Channel.created_at.asc())
-    )
+        stmt = (
+            select(Channel)
+            .where(
+                Channel.type != "dm",
+                Channel.id.in_(granted_channel_ids),
+            )
+            .order_by(Channel.position.asc(), Channel.created_at.asc())
+        )
+    else:
+        member_channel_ids = select(ChannelMember.channel_id).where(
+            ChannelMember.user_id == auth.user.id
+        )
+        stmt = (
+            select(Channel)
+            .where(
+                Channel.type != "dm",
+                (Channel.is_private.is_(False)) | (Channel.id.in_(member_channel_ids)),
+            )
+            .order_by(Channel.position.asc(), Channel.created_at.asc())
+        )
     rows = (await db.execute(stmt)).scalars().all()
+    bots_by_channel = await _load_channel_bots_map(db, [row.id for row in rows])
     room_state = getattr(request.app.state, "room_state", None)
     return [
         _channel_to_public(
             row,
             occupant_count=room_state.occupancy_count(row.id) if room_state is not None else 0,
+            bot_names=bots_by_channel.get(row.id),
         )
         for row in rows
     ]
+
+
+@router.get("/{channel_id}", response_model=ChannelPublic)
+async def get_channel(
+    channel_id: UUID,
+    request: Request,
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> ChannelPublic:
+    channel = await db.get(Channel, channel_id)
+    if channel is None or channel.type == "dm":
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Channel not found",
+        )
+    channel = await ensure_channel_access(db, channel_id, auth.user.id, is_bot=auth.user.is_bot)
+    bots_by_channel = await _load_channel_bots_map(db, [channel.id])
+    room_state = getattr(request.app.state, "room_state", None)
+    return _channel_to_public(
+        channel,
+        occupant_count=room_state.occupancy_count(channel.id) if room_state is not None else 0,
+        bot_names=bots_by_channel.get(channel.id),
+    )
 
 
 @router.post("", response_model=ChannelPublic, status_code=status.HTTP_201_CREATED)
@@ -495,9 +594,11 @@ async def update_channel(
     room_state: RoomStateManager | None = getattr(request.app.state, "room_state", None)
     lk_service: LiveKitServiceProtocol | None = getattr(request.app.state, "livekit_service", None)
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
+    bots_by_channel = await _load_channel_bots_map(db, [ch_id])
     ch_public = _channel_to_public(
         channel,
         occupant_count=room_state.occupancy_count(ch_id) if room_state is not None else 0,
+        bot_names=bots_by_channel.get(ch_id),
     )
     # Release DB connection before LiveKit RPCs and WS broadcasts.
     await db.close()
@@ -1296,7 +1397,7 @@ async def upload_cek_envelopes(
                 detail=f"Active recipient device not found: {rec_id}",
             )
 
-    # Bulk query 2 (private channels only): verify all recipients belong to channel members.
+    # Bulk query 2: enforce private-channel membership and bot channel grants.
     if channel.is_private:
         recipient_user_ids = {row.user_id for row in recipient_keys_by_device.values()}
         member_rows = (
@@ -1308,12 +1409,62 @@ async def upload_cek_envelopes(
             )
         ).scalars().all()
         allowed_user_ids = set(member_rows)
+        if channel.type != "dm":
+            granted_bot_rows = (
+                await db.execute(
+                    select(BotChannelGrant.bot_user_id)
+                    .join(User, User.id == BotChannelGrant.bot_user_id)
+                    .where(
+                        BotChannelGrant.channel_id == channel.id,
+                        BotChannelGrant.bot_user_id.in_(recipient_user_ids),
+                        User.is_bot.is_(True),
+                        User.status == "active",
+                        User.is_banned.is_(False),
+                    )
+                )
+            ).scalars().all()
+            allowed_user_ids.update(granted_bot_rows)
         for rec_id in recipient_device_ids:
             if recipient_keys_by_device[rec_id].user_id not in allowed_user_ids:
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail="Recipient device does not belong to a member of this private channel",
                 )
+    else:
+        recipient_user_ids = {row.user_id for row in recipient_keys_by_device.values()}
+        bot_recipient_ids = set(
+            (
+                await db.execute(
+                    select(User.id).where(
+                        User.id.in_(recipient_user_ids),
+                        User.is_bot.is_(True),
+                    )
+                )
+            ).scalars().all()
+        )
+        if bot_recipient_ids:
+            granted_bot_ids = set(
+                (
+                    await db.execute(
+                        select(BotChannelGrant.bot_user_id)
+                        .join(User, User.id == BotChannelGrant.bot_user_id)
+                        .where(
+                            BotChannelGrant.channel_id == channel.id,
+                            BotChannelGrant.bot_user_id.in_(bot_recipient_ids),
+                            User.is_bot.is_(True),
+                            User.status == "active",
+                            User.is_banned.is_(False),
+                        )
+                    )
+                ).scalars().all()
+            )
+            for rec_id in recipient_device_ids:
+                rec_uid = recipient_keys_by_device[rec_id].user_id
+                if rec_uid in bot_recipient_ids and rec_uid not in granted_bot_ids:
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="Bot recipient is not granted access to this channel",
+                    )
 
     # Bulk query 3: reject duplicates already stored for (channel_id, epoch).
     existing_rec_rows = (

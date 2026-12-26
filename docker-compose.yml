@@ -31,6 +31,7 @@ services:
       - "${CAMPFIRE_BIND_ADDR:-0.0.0.0}:${CAMPFIRE_HTTPS_PORT:-443}:443/tcp"
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ${CAMPFIRE_WEB_DIR:-../campfire-web/dist}:/srv/web:ro
       - caddy_data:/data
       - caddy_config:/config
     depends_on:

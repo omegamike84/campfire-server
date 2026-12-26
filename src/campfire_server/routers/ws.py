@@ -19,8 +19,20 @@ from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
 from sqlalchemy import or_, select
 
 from campfire_server.config import Settings
-from campfire_server.db.models import Friendship, Session, User, UserIdentityKey
-from campfire_server.security.tokens import ensure_utc, verify_access_token
+from campfire_server.db.models import (
+    BotChannelGrant,
+    BotToken,
+    Friendship,
+    Session,
+    User,
+    UserIdentityKey,
+)
+from campfire_server.security.tokens import (
+    BOT_TOKEN_PREFIX,
+    ensure_utc,
+    hash_opaque_token,
+    verify_access_token,
+)
 from campfire_server.ws_hub import (
     VALID_PRESENCE_STATES,
     AppWsHub,
@@ -38,17 +50,90 @@ WS_CLOSE_TOO_MANY_CONNECTIONS = 4429
 _FORBIDDEN_QUERY_PARAMS = ("token", "access_token", "jwt", "auth")
 
 
+_BOT_NO_EXPIRY_TTL_SECONDS = 365 * 86400
+
+
 async def _authenticate_token(
     app: object,
     token: str,
-) -> tuple[UUID, UUID, str, float] | None:
-    """Verify an access JWT and confirm active user, device key, and session in DB."""
+) -> tuple[UUID, UUID, str, float, bool, set[UUID]] | None:
+    """Verify an access JWT or ``cfb_`` bot token and confirm active DB state."""
     state = app.state  # type: ignore[attr-defined]
     settings: Settings = state.settings
+    cleaned = token.strip()
+    session_factory = getattr(state, "db_session_factory", None)
+    if session_factory is None:
+        return None
+
+    now = datetime.now(UTC)
+    if cleaned.startswith(BOT_TOKEN_PREFIX):
+        token_hash = hash_opaque_token(cleaned)
+        async with session_factory() as db:
+            row = (
+                await db.execute(
+                    select(
+                        BotToken.id,
+                        BotToken.bot_user_id,
+                        BotToken.device_id,
+                        BotToken.revoked_at,
+                        BotToken.expires_at,
+                        User.is_bot,
+                        User.is_banned,
+                        User.status,
+                        UserIdentityKey.id,
+                        UserIdentityKey.revoked_at,
+                    )
+                    .join(User, User.id == BotToken.bot_user_id)
+                    .outerjoin(
+                        UserIdentityKey,
+                        (UserIdentityKey.user_id == User.id)
+                        & (UserIdentityKey.device_id == BotToken.device_id),
+                    )
+                    .where(BotToken.token_hash == token_hash)
+                )
+            ).first()
+            if row is None:
+                return None
+            (
+                bot_token_id,
+                user_id,
+                device_id,
+                tok_revoked_at,
+                tok_expires_at,
+                is_bot,
+                is_banned,
+                user_status,
+                key_id,
+                key_revoked_at,
+            ) = row
+            if (
+                not is_bot
+                or is_banned
+                or user_status != "active"
+                or tok_revoked_at is not None
+                or (tok_expires_at is not None and ensure_utc(tok_expires_at) <= now)
+                or key_id is None
+                or key_revoked_at is not None
+            ):
+                return None
+            granted_rows = (
+                await db.execute(
+                    select(BotChannelGrant.channel_id).where(
+                        BotChannelGrant.bot_user_id == user_id
+                    )
+                )
+            ).scalars().all()
+            exp_ts = (
+                ensure_utc(tok_expires_at).timestamp()
+                if tok_expires_at is not None
+                else now.timestamp() + _BOT_NO_EXPIRY_TTL_SECONDS
+            )
+            return user_id, device_id, f"bot:{bot_token_id}", exp_ts, True, set(granted_rows)
+
     try:
         claims = verify_access_token(
             secret_key_bytes=settings.secret_key_bytes,
-            token=token.strip(),
+            token=cleaned,
         )
         user_id = UUID(str(claims["sub"]))
         device_id = UUID(str(claims["did"]))
@@ -58,15 +143,11 @@ async def _authenticate_token(
     except (jwt.PyJWTError, ValueError, KeyError, TypeError):
         return None
 
-    session_factory = getattr(state, "db_session_factory", None)
-    if session_factory is None:
-        return None
-
-    now = datetime.now(UTC)
     async with session_factory() as db:
         row = (
             await db.execute(
                 select(
+                    User.is_bot,
                     User.is_banned,
                     User.status,
                     Session.id,
@@ -92,6 +173,7 @@ async def _authenticate_token(
         if row is None:
             return None
         (
+            is_bot,
             is_banned,
             user_status,
             sess_id,
@@ -101,7 +183,8 @@ async def _authenticate_token(
             key_revoked_at,
         ) = row
         if (
-            is_banned
+            is_bot
+            or is_banned
             or user_status != "active"
             or sess_id is None
             or sess_revoked_at is not None
@@ -112,12 +195,12 @@ async def _authenticate_token(
         ):
             return None
 
-    return user_id, device_id, jti, exp_ts
+    return user_id, device_id, jti, exp_ts, False, set()
 
 
 async def _authenticate_ws(
     websocket: WebSocket,
-) -> tuple[UUID, UUID, str, float] | None:
+) -> tuple[UUID, UUID, str, float, bool, set[UUID]] | None:
     """Wait up to 5s for the first-frame auth message and verify token + session state."""
     try:
         raw_text = await asyncio.wait_for(
@@ -214,11 +297,13 @@ async def app_websocket(websocket: WebSocket) -> None:
             )
         return
 
-    user_id, device_id, jti, exp_ts = auth_result
+    user_id, device_id, jti, exp_ts, is_bot, granted_channels = auth_result
     hub: AppWsHub = websocket.app.state.ws_hub
+    if is_bot:
+        hub.set_bot_channels(user_id, granted_channels)
     conn: WsConnection
     try:
-        conn, became_online = hub.register(websocket, user_id, device_id, jti)
+        conn, became_online = hub.register(websocket, user_id, device_id, jti, is_bot=is_bot)
     except WsConnectionLimitError:
         await websocket.close(
             code=WS_CLOSE_TOO_MANY_CONNECTIONS,
@@ -318,7 +403,9 @@ async def app_websocket(websocket: WebSocket) -> None:
                         reason="Re-authentication failed",
                     )
                     return
-                _, _, new_jti, new_exp_ts = reauth_result
+                _, _, new_jti, new_exp_ts, reauth_is_bot, reauth_grants = reauth_result
+                if reauth_is_bot:
+                    hub.set_bot_channels(user_id, reauth_grants)
                 jti = new_jti
                 conn.session_jti = new_jti
                 exp_ts = new_exp_ts

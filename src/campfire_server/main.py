@@ -70,6 +70,7 @@ from campfire_server.routers import (
     attachments,
     auth,
     avatars,
+    bots,
     channels,
     dms,
     emojis,
@@ -472,7 +473,15 @@ def create_app(
                 server_cfg = None
 
         caps = list(cfg.capabilities)
-        for cap in ("mfa_totp", "user_avatars", "friends_local", "dm_e2ee"):
+        for cap in (
+            "mfa_totp",
+            "user_avatars",
+            "friends_local",
+            "dm_e2ee",
+            "bots_e2ee",
+            "slash_commands",
+            "web_lite",
+        ):
             if cap not in caps:
                 caps.append(cap)
         if is_smtp_configured(cfg, server_cfg) and "smtp_reset" not in caps:
@@ -664,6 +673,7 @@ def create_app(
     app.include_router(ws.router)
     app.include_router(avatars.router)
     app.include_router(invites.router)
+    app.include_router(bots.router)
     app.include_router(admin.router)
 
     if cfg.dev_mode:

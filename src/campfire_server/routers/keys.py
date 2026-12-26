@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from campfire_server.config import Settings
 from campfire_server.db.models import (
+    BotChannelGrant,
     Channel,
     ChannelMember,
     ModerationLog,
@@ -33,6 +34,7 @@ from campfire_server.security.deps import (
     check_moderation_hierarchy,
     ensure_staff_mfa_enrolled,
     get_current_auth,
+    get_current_auth_allow_unregistered_bot,
     get_db,
 )
 from campfire_server.security.rate_limit import check_rate_limit
@@ -98,7 +100,7 @@ def _key_to_public(row: UserIdentityKey) -> DeviceKeyPublic:
 async def register_device(
     payload: RegisterDeviceRequest,
     request: Request,
-    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    auth: AuthContext = Depends(get_current_auth_allow_unregistered_bot),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> DeviceKeyPublic:
     check_rate_limit(
@@ -108,6 +110,11 @@ async def register_device(
         window_seconds=60,
         extra_key=str(auth.user.id),
     )
+    if auth.is_bot_token and payload.device_id != auth.device_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Bot token may only register its assigned device_id",
+        )
     existing = (
         await db.execute(
             select(UserIdentityKey.id).where(
@@ -265,16 +272,25 @@ async def _revoke_device_row(
         if admin_action
         else None
     )
-    member_channel_ids = select(ChannelMember.channel_id).where(
-        ChannelMember.user_id == target_user_id
-    )
-    channels = (
-        await db.execute(
-            select(Channel).where(
-                (Channel.is_private.is_(False)) | (Channel.id.in_(member_channel_ids))
-            )
+    target_user = await db.get(User, target_user_id)
+    if target_user is not None and target_user.is_bot:
+        granted_channel_ids = select(BotChannelGrant.channel_id).where(
+            BotChannelGrant.bot_user_id == target_user_id
         )
-    ).scalars().all()
+        channels = (
+            await db.execute(select(Channel).where(Channel.id.in_(granted_channel_ids)))
+        ).scalars().all()
+    else:
+        member_channel_ids = select(ChannelMember.channel_id).where(
+            ChannelMember.user_id == target_user_id
+        )
+        channels = (
+            await db.execute(
+                select(Channel).where(
+                    (Channel.is_private.is_(False)) | (Channel.id.in_(member_channel_ids))
+                )
+            )
+        ).scalars().all()
     if channels:
         await db.execute(
             update(Channel)
@@ -447,19 +463,44 @@ async def get_channel_keys(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You were recently kicked from this channel and cannot fetch its keys yet",
         )
-    if channel.is_private or channel.type == "dm":
-        membership = await db.get(ChannelMember, (channel.id, auth.user.id))
-        if membership is None:
+    if auth.user.is_bot:
+        if channel.type == "dm":
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail="Not a member of this private channel",
+                detail="Bots cannot access direct message channels",
+            )
+        bot_grant = await db.get(BotChannelGrant, (auth.user.id, channel.id))
+        if bot_grant is None:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Bot is not granted access to this channel",
+            )
+    if channel.is_private or channel.type == "dm":
+        if not auth.user.is_bot:
+            membership = await db.get(ChannelMember, (channel.id, auth.user.id))
+            if membership is None:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Not a member of this private channel",
+                )
+        member_subq = select(ChannelMember.user_id).where(
+            ChannelMember.channel_id == channel.id
+        )
+        if channel.type == "dm":
+            user_filter = User.id.in_(member_subq)
+        else:
+            granted_bot_subq = select(BotChannelGrant.bot_user_id).where(
+                BotChannelGrant.channel_id == channel.id
+            )
+            user_filter = (
+                User.id.in_(member_subq)
+                | (User.is_bot.is_(True) & User.id.in_(granted_bot_subq))
             )
         stmt = (
-            select(UserIdentityKey, User.username)
+            select(UserIdentityKey, User.username, User.is_bot)
             .join(User, User.id == UserIdentityKey.user_id)
-            .join(ChannelMember, ChannelMember.user_id == User.id)
             .where(
-                ChannelMember.channel_id == channel.id,
+                user_filter,
                 User.is_banned.is_(False),
                 User.status == "active",
                 UserIdentityKey.revoked_at.is_(None),
@@ -467,10 +508,14 @@ async def get_channel_keys(
             .order_by(User.username.asc(), UserIdentityKey.created_at.asc())
         )
     else:
+        granted_bot_subq = select(BotChannelGrant.bot_user_id).where(
+            BotChannelGrant.channel_id == channel.id
+        )
         stmt = (
-            select(UserIdentityKey, User.username)
+            select(UserIdentityKey, User.username, User.is_bot)
             .join(User, User.id == UserIdentityKey.user_id)
             .where(
+                User.is_bot.is_(False) | User.id.in_(granted_bot_subq),
                 User.is_banned.is_(False),
                 User.status == "active",
                 UserIdentityKey.revoked_at.is_(None),
@@ -493,7 +538,8 @@ async def get_channel_keys(
             dk_kem_pub=b64_encode(key.dk_kem_pub),
             device_self_sig=b64_encode(key.device_self_sig),
             fingerprint_sha384=key.fingerprint_sha384,
+            is_bot=bool(is_bot),
         )
-        for key, username in rows
+        for key, username, is_bot in rows
         if str(key.user_id).lower() not in excluded_ids
     ]

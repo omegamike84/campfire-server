@@ -1,10 +1,10 @@
-# Campfire Protocol Specification — v0.6 (Phase 5.1)
+# Campfire Protocol Specification — v0.7 (Phase 5.5)
 
-> **Status:** Draft v0.6 (Phase 5.1: User Profile Avatars, Local Friends Graph & E2EE Direct Messages)  
+> **Status:** Draft v0.7 (Phase 5.5: Scoped E2EE Bots, `/command` Manifests & Caddy Web Mount)  
 > **Suite Version:** `mlkem768-mldsa65-aes256gcm-v1`  
 > **Transport Baseline:** TLS 1.3 with Post-Quantum Hybrid Key Exchange (`X25519MLKEM768`)
 
-This document defines the public wire contract between `campfire-server` and native clients (`campfire-client` or compatible third-party clients/bots) for Phase 0, Phase 1, Phase 2, Phase 3 Wave 1, Phase 5, and Phase 5.1. All byte layouts, domain-separation labels, and HTTP/WebSocket schemas in this spec are normative and verified by cross-language test vectors in `tests/vectors/pqc_v1_vectors.json`.
+This document defines the public wire contract between `campfire-server` and native clients (`campfire-client` or compatible third-party clients/bots) for Phase 0, Phase 1, Phase 2, Phase 3 Wave 1, Phase 5, Phase 5.1, and Phase 5.5. All byte layouts, domain-separation labels, and HTTP/WebSocket schemas in this spec are normative and verified by cross-language test vectors in `tests/vectors/pqc_v1_vectors.json`.
 
 ---
 
@@ -852,6 +852,72 @@ Canonical handles follow **`username@home_domain`** (lowercase). REST inputs acc
   * Regular `'member'` participants may bootstrap/rotate epochs (`POST /api/v1/channels/{dm_id}/epochs`) and upload PQ-wrapped CEK envelopes (`POST /api/v1/channels/{dm_id}/envelopes`) when `type='dm'` and not blocked.
   * Block checks (`403`) are enforced on DM epoch/envelope writes, message send/edit, reactions, polls, and attachment uploads. DM WS broadcasts always scope strictly to the 2 participant UUIDs.
 
+### 7.10 Phase 5.5 Scoped E2EE Bots, `/command` Manifests & Web Mount
+
+`GET /api/v1/info` advertises `"bots_e2ee"`, `"slash_commands"`, and `"web_lite"` in `capabilities`. Bots are first-class zero-plaintext E2EE participants (`users.is_bot=true`, `role='member'`, nullable password/recovery columns) authenticated via scoped `cfb_` bearer tokens rather than passwords/JWTs.
+
+* **Bot Token Authentication (`cfb_`):**
+  * Format: `cfb_<urlsafe_random_32b>`. The server persists only `token_prefix` (first 12 chars) and `token_hash` (SHA-384 hex digest) in `bot_tokens` — plaintext tokens are returned **once** at creation/minting time.
+  * Pre-key bootstrap: a freshly minted `cfb_` token may call **only** `POST /api/v1/keys/devices` (restricted to its assigned `device_id`) and `GET /api/v1/users/me` before its Hybrid PQ `UserIdentityKey` is registered. All other REST routes and `WSS /api/v1/ws` require an active (non-revoked) `UserIdentityKey` matching `bot_tokens.device_id`.
+* **Default-Deny Channel Isolation (`bot_channel_grants`):**
+  * Bots are denied access (`403`) to **all** channels by default — including public channels — unless `(bot_user_id, channel_id)` exists in `bot_channel_grants` and `channels.type != 'dm'`.
+  * Bots are rejected (`403`) on LiveKit `/join`, `/api/v1/friends/*`, `/api/v1/dms/*`, and `/api/v1/admin/*` endpoints. Bot role updates away from `'member'` are rejected (`400`).
+  * Real-time WebSocket fanout (`AppWsHub`) enforces the exact same `bot_channel_grants` allowlist so ungranted channel events never leak to bot sockets.
+  * Channel list/detail responses (`ChannelPublic`) expose `has_bots: bool`, `bot_count: int`, and `bot_names: list[str]` (active granted bots holding CEK access).
+* **Admin Bot Management (`/api/v1/admin/bots/*`, owner/admin + MFA policy):**
+  * `POST /api/v1/admin/bots` — `{ "username", "display_name", "token_label"?, "expires_in_days"? }` (`extra="forbid"`). Creates bot user (`role='member'`), allocates `device_id`, mints initial `cfb_` token (returned once), writes encrypted `moderation_logs`.
+  * `GET /api/v1/admin/bots` — Lists non-deleted bots with token metadata (never hashes), `granted_channel_ids`, `commands`, `device_id`, and active `fingerprint_sha384`.
+  * `POST /api/v1/admin/bots/{bot_id}/tokens` — `{ "label"?, "expires_in_days"? }` (`extra="forbid"`). Mints an additional `cfb_` token for the bot's device (returned once).
+  * `DELETE /api/v1/admin/bots/{bot_id}/tokens/{token_id}` — Revokes the token and immediately disconnects the bot's WebSocket sessions (`4401`).
+  * `POST /api/v1/admin/bots/{bot_id}/channels/{channel_id}` — Idempotently grants a non-DM channel (`404` for DMs) and broadcasts `channel_updated`.
+  * `DELETE /api/v1/admin/bots/{bot_id}/channels/{channel_id}` — Deletes grant and channel-scoped commands, sets `channels.cek_rotation_pending=true`, and emits `cek_rotation_required` (`reason: "bot_removed"`) + `channel_updated`.
+  * `DELETE /api/v1/admin/bots/{bot_id}` — Revokes all tokens and identity keys, clears all grants/commands, marks every affected channel `cek_rotation_pending=true`, scrubs avatar, marks `status='deleted'`, disconnects WS, and emits `cek_rotation_required` (`reason: "bot_removed"`) + `channel_updated`.
+* **Slash Command Manifests:**
+  * `PUT /api/v1/bots/me/commands` *(bot auth only, `403` for humans)* — `{ "channel_id"?: "<UUID>", "commands": [{ "name": "^[a-z0-9_-]{1,32}$", "description": "<=200 chars", "args_schema": { ... } }] }` (`extra="forbid"`, max 25 commands). Replaces the bot's manifest for that scope (`null` = global, or a specific granted channel) and emits `bot_commands_updated` to affected channel(s).
+  * `GET /api/v1/channels/{channel_id}/commands` *(channel members)* — Returns active granted bots and their merged command manifests (global + channel-specific; channel overrides global on matching `name`). Returns `{ "channel_id": ..., "bots": [] }` for `type='dm'`.
+* **Canonical E2EE Bot Message Payloads (client-encrypted inside `messages.ciphertext`):**
+  The server never parses, validates, or inspects these JSON objects — they are encrypted under the channel `CEK` (AES-256-GCM) and signed with `IK_sig` (`Ed25519 + ML-DSA-65`) identically to text messages:
+  * **Slash Command Invocation (`kind: "command"`):**
+    ```json
+    {
+      "v": 1,
+      "kind": "command",
+      "body": "/roll 2d6+3",
+      "command": "roll",
+      "args": "2d6+3"
+    }
+    ```
+  * **Rich Embed (`kind: "embed"`):** *(max 25 `fields`, max 5 `buttons`)*
+    ```json
+    {
+      "v": 1,
+      "kind": "embed",
+      "body": "fallback",
+      "embed": {
+        "title": "Status Report",
+        "description": "All checks passing",
+        "fields": [{ "name": "Latency", "value": "12 ms", "inline": true }],
+        "footer": "ops-bot"
+      },
+      "buttons": [
+        { "id": "approve_btn", "label": "Approve", "style": "accent|default|danger" }
+      ]
+    }
+    ```
+  * **Interactive Button Action (`kind: "interactive"`):**
+    ```json
+    {
+      "v": 1,
+      "kind": "interactive",
+      "body": "label",
+      "interaction": {
+        "action_id": "approve_btn",
+        "target_message_id": "<UUID>"
+      }
+    }
+    ```
+* **Static Web Lite Mount:** Caddy serves `/srv/web` (`${CAMPFIRE_WEB_DIR:-../campfire-web/dist}:/srv/web:ro`) with SPA fallback (`try_files {path} /index.html`) and strict CSP headers, preserving `@webhooks` (`403`), `@attachment_uploads` (`55MB`), `@api_paths` (`2MB`), and `/livekit/*` precedence.
+
 ---
 
 ## 8. Realtime App WebSocket (`WSS /api/v1/ws`)
@@ -904,6 +970,7 @@ All events follow `{ "type": "<event>", "ts": "<ISO-8601 UTC>", "payload": { ...
 | `friend_updated` | `<FriendshipPublic>` *(sent to affected user(s))* |
 | `friend_removed` | `{ peer_user_id }` *(sent to caller; sent to peer only if peer had non-blocked row)* |
 | `dm_thread_created` | `<DmThreadPublic>` *(sent individually to both DM participants)* |
+| `bot_commands_updated` | `{ channel_id, bot_user_id, scope: "global" \| "channel" }` |
 
 ---
 

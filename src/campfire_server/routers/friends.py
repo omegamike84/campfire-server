@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from campfire_server.config import Settings
 from campfire_server.db.models import Channel, ChannelMember, Friendship, User
-from campfire_server.security.deps import AuthContext, get_current_auth, get_db
+from campfire_server.security.deps import AuthContext, ensure_not_bot, get_current_auth, get_db
 from campfire_server.security.rate_limit import check_rate_limit
 from campfire_server.ws_hub import AppWsHub
 
@@ -167,6 +167,7 @@ async def list_friends(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> list[FriendshipPublic]:
     """Return caller's friendship and block rows (never leaks presence on blocked rows)."""
+    ensure_not_bot(auth, "Bots cannot use friends endpoints")
     rows = (
         await db.execute(
             select(Friendship, User)
@@ -188,6 +189,7 @@ async def send_friend_request(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> FriendshipPublic:
     """Send a local friend request (or auto-accept if a reverse pending request exists)."""
+    ensure_not_bot(auth, "Bots cannot use friends endpoints")
     check_rate_limit(
         request,
         "friend_request",
@@ -358,6 +360,7 @@ async def accept_friend_request(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> FriendshipPublic:
     """Accept an incoming pending friend request."""
+    ensure_not_bot(auth, "Bots cannot use friends endpoints")
     check_rate_limit(
         request,
         "friend_accept",
@@ -455,6 +458,7 @@ async def remove_friend(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> Response:
     """Remove a pending or accepted friendship without ever deleting the other user's block."""
+    ensure_not_bot(auth, "Bots cannot use friends endpoints")
     check_rate_limit(
         request,
         "friend_remove",
@@ -513,6 +517,7 @@ async def block_user(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> FriendshipPublic:
     """Block a user (replaces caller's row, deletes target's non-blocked row silently)."""
+    ensure_not_bot(auth, "Bots cannot use friends endpoints")
     check_rate_limit(
         request,
         "friend_block",
@@ -597,6 +602,7 @@ async def unblock_user(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> Response:
     """Remove the caller's block entry for ``peer_user_id``."""
+    ensure_not_bot(auth, "Bots cannot use friends endpoints")
     check_rate_limit(
         request,
         "friend_unblock",
