@@ -176,6 +176,14 @@ async def _read_bounded_body(resp: httpx.Response, max_bytes: int) -> bytes:
     return bytes(buf)
 
 
+@dataclass(slots=True)
+class _PooledTransport:
+    transport: _PinnedAsyncTransport
+    in_flight: int = 0
+    evicted: bool = False
+    closed: bool = False
+
+
 class HttpFederationClient:
     """Production S2S HTTP client with shared SSLContext and bounded per-origin pool cache."""
 
@@ -183,7 +191,7 @@ class HttpFederationClient:
         self._max_origins = max(1, max_origins)
         self._ssl_context: ssl.SSLContext | None = None
         self._transports: OrderedDict[
-            tuple[str, int, tuple[str, ...]], _PinnedAsyncTransport
+            tuple[str, int, tuple[str, ...]], _PooledTransport
         ] = OrderedDict()
 
     def _get_ssl_context(self) -> ssl.SSLContext:
@@ -191,36 +199,73 @@ class HttpFederationClient:
             self._ssl_context = httpx.create_ssl_context(verify=True)
         return self._ssl_context
 
+    async def _get_or_create_entry(
+        self,
+        hostname: str,
+        port: int,
+        resolved_ips: tuple[str, ...],
+        *,
+        acquire: bool,
+    ) -> _PooledTransport:
+        key = (hostname.strip().lower(), port, resolved_ips)
+        existing = self._transports.get(key)
+        if existing is not None:
+            self._transports.move_to_end(key)
+            if acquire:
+                existing.in_flight += 1
+            return existing
+        entry = _PooledTransport(
+            transport=_PinnedAsyncTransport(
+                hostname,
+                resolved_ips,
+                ssl_context=self._get_ssl_context(),
+            ),
+            in_flight=1 if acquire else 0,
+        )
+        # Insert the new transport before evicting LRU entries.
+        self._transports[key] = entry
+        evicted: list[_PinnedAsyncTransport] = []
+        while len(self._transports) > self._max_origins:
+            _, old_entry = self._transports.popitem(last=False)
+            old_entry.evicted = True
+            if old_entry.in_flight == 0 and not old_entry.closed:
+                old_entry.closed = True
+                evicted.append(old_entry.transport)
+        for old in evicted:
+            await old.aclose()
+        return entry
+
     async def _get_transport(
         self,
         hostname: str,
         port: int,
         resolved_ips: tuple[str, ...],
     ) -> _PinnedAsyncTransport:
-        key = (hostname.strip().lower(), port, resolved_ips)
-        existing = self._transports.get(key)
-        if existing is not None:
-            self._transports.move_to_end(key)
-            return existing
-        evicted: list[_PinnedAsyncTransport] = []
-        while len(self._transports) >= self._max_origins:
-            _, old_transport = self._transports.popitem(last=False)
-            evicted.append(old_transport)
-        for old in evicted:
-            await old.aclose()
-        transport = _PinnedAsyncTransport(
-            hostname,
-            resolved_ips,
-            ssl_context=self._get_ssl_context(),
-        )
-        self._transports[key] = transport
-        return transport
+        entry = await self._get_or_create_entry(hostname, port, resolved_ips, acquire=False)
+        return entry.transport
+
+    async def _acquire_transport(
+        self,
+        hostname: str,
+        port: int,
+        resolved_ips: tuple[str, ...],
+    ) -> _PooledTransport:
+        return await self._get_or_create_entry(hostname, port, resolved_ips, acquire=True)
+
+    async def _release_transport(self, entry: _PooledTransport) -> None:
+        entry.in_flight = max(0, entry.in_flight - 1)
+        if entry.evicted and entry.in_flight == 0 and not entry.closed:
+            entry.closed = True
+            await entry.transport.aclose()
 
     async def aclose(self) -> None:
-        transports = list(self._transports.values())
+        entries = list(self._transports.values())
         self._transports.clear()
-        for transport in transports:
-            await transport.aclose()
+        for entry in entries:
+            entry.evicted = True
+            if entry.in_flight == 0 and not entry.closed:
+                entry.closed = True
+                await entry.transport.aclose()
 
     async def request(
         self,
@@ -246,13 +291,13 @@ class HttpFederationClient:
         parsed = urlsplit(normalized_url)
         hostname = parsed.hostname or ""
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
-        transport = await self._get_transport(hostname, port, tuple(resolved_ips))
+        entry = await self._acquire_transport(hostname, port, tuple(resolved_ips))
         bounded_timeout = min(max(float(timeout), 0.5), FEDERATION_TIMEOUT_SECONDS)
         bounded_max = min(max(int(max_bytes), 1024), FEDERATION_MAX_RESPONSE_BYTES)
 
         try:
             client = httpx.AsyncClient(
-                transport=transport,
+                transport=entry.transport,
                 follow_redirects=False,
                 timeout=bounded_timeout,
             )
@@ -272,3 +317,5 @@ class HttpFederationClient:
             raise FederationTransportError(
                 f"Federation HTTP request failed: {type(exc).__name__}"
             ) from exc
+        finally:
+            await self._release_transport(entry)

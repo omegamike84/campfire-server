@@ -172,7 +172,9 @@ async def add_reaction(
         extra_key=str(auth.user.id),
     )
     slot_id = _validate_reaction_slot_id(payload.reaction_slot_id)
-    channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    channel = await ensure_channel_access(
+        db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
     guest_min_epoch: int | None = None
     if auth.role == "guest" or auth.user.is_remote:
         grant = await get_active_guest_grant(db, auth.user.id, channel.id)
@@ -314,7 +316,9 @@ async def remove_reaction(
         extra_key=str(auth.user.id),
     )
     slot_id = _validate_reaction_slot_id(reaction_slot_id)
-    channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    channel = await ensure_channel_access(
+        db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
     guest_min_epoch: int | None = None
     if auth.role == "guest" or auth.user.is_remote:
         grant = await get_active_guest_grant(db, auth.user.id, channel.id)

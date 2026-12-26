@@ -606,7 +606,10 @@ async def get_channel_keys(
 
     hasher = hashlib.sha256()
     hasher.update(
-        f"{channel.id}|{channel.current_key_epoch}|{paginated}|{limit}|{after_device_id}|".encode()
+        (
+            f"{channel.id}|{channel.current_key_epoch}|{paginated}|{limit}|"
+            f"{after_device_id}|{has_more}|{next_cursor or ''}|"
+        ).encode()
     )
     for key, user in rows:
         hasher.update(
@@ -615,7 +618,11 @@ async def get_channel_keys(
     etag = f'"{hasher.hexdigest()[:32]}"'
     etag_headers = {"ETag": etag, "Cache-Control": "private, max-age=0, must-revalidate"}
     if_none_match = request.headers.get("if-none-match", "").strip()
-    if if_none_match and (if_none_match == etag or if_none_match == f"W/{etag}"):
+    if if_none_match and any(
+        tag == "*" or tag == etag or tag == f"W/{etag}"
+        for raw_tag in if_none_match.split(",")
+        if (tag := raw_tag.strip())
+    ):
         return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers=etag_headers)
 
     for h_key, h_val in etag_headers.items():

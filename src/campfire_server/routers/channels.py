@@ -355,6 +355,7 @@ async def ensure_channel_access(
     user_id: UUID,
     *,
     is_bot: bool | None = None,
+    scoped_channel_id: UUID | None = None,
 ) -> Channel:
     """Load a channel and enforce bot default-deny + membership for private/DM channels."""
     channel = await db.get(Channel, channel_id)
@@ -384,6 +385,11 @@ async def ensure_channel_access(
     if user is None:
         user = await db.get(User, user_id)
     if user is not None and (user.is_remote or user.role == "guest"):
+        if scoped_channel_id is not None and channel.id != scoped_channel_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="passport_channel_scope_mismatch",
+            )
         if not await can_guest_access_channel(db, user, channel):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -494,7 +500,13 @@ async def get_channel(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="passport_channel_scope_mismatch",
         )
-    channel = await ensure_channel_access(db, channel_id, auth.user.id, is_bot=auth.user.is_bot)
+    channel = await ensure_channel_access(
+        db,
+        channel_id,
+        auth.user.id,
+        is_bot=auth.user.is_bot,
+        scoped_channel_id=auth.scoped_channel_id,
+    )
     bots_by_channel = await _load_channel_bots_map(db, [channel.id])
     ai_agents_by_channel = await _load_channel_ai_agents_map(db, [channel.id])
     room_state = getattr(request.app.state, "room_state", None)
@@ -1072,7 +1084,9 @@ async def list_channel_members(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Channel not found",
         )
-    channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    channel = await ensure_channel_access(
+        db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
     has_more = False
     next_cursor: str | None = None
     if channel.is_private:
@@ -1170,7 +1184,9 @@ async def add_channel_member(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Channel not found",
         )
-    channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    channel = await ensure_channel_access(
+        db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
     if not channel.is_private:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -1245,7 +1261,9 @@ async def remove_channel_member(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Channel not found",
         )
-    channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    channel = await ensure_channel_access(
+        db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
     if not channel.is_private:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -1422,7 +1440,9 @@ async def list_channel_epochs(
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> ChannelEpochsResponse:
-    channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    channel = await ensure_channel_access(
+        db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
     rows = (
         await db.execute(
             select(ChannelKeyEpoch)
@@ -1470,7 +1490,9 @@ async def create_channel_epoch(
             detail="sender_device_id must match the authenticated device",
         )
     ensure_not_guest(auth, "Guests cannot create channel key epochs")
-    channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    channel = await ensure_channel_access(
+        db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
     if channel.type == "dm":
         await ensure_dm_not_blocked(db, channel, auth.user.id)
     else:
@@ -1579,7 +1601,9 @@ async def upload_cek_envelopes(
             detail="sender_device_id must match the authenticated device",
         )
     ensure_not_guest(auth, "Guests cannot upload channel key envelopes")
-    channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    channel = await ensure_channel_access(
+        db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
     if channel.type == "dm":
         await ensure_dm_not_blocked(db, channel, auth.user.id)
     else:
@@ -1984,7 +2008,9 @@ async def get_my_envelopes(
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> list[EnvelopePublic]:
-    channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    channel = await ensure_channel_access(
+        db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
     guest_min_epoch: int | None = None
     if auth.role == "guest" or auth.user.is_remote:
         grant = await get_active_guest_grant(db, auth.user.id, channel.id)

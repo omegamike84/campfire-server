@@ -245,7 +245,9 @@ async def create_poll(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="sender_device_id must match the authenticated device",
         )
-    channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    channel = await ensure_channel_access(
+        db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
     await ensure_dm_not_blocked(db, channel, auth.user.id)
     room_state = getattr(request.app.state, "room_state", None)
     if room_state is not None and room_state.is_kicked_excluded(channel.id, auth.user.id):
@@ -485,7 +487,9 @@ async def vote_poll(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Poll not found",
         )
-    channel = await ensure_channel_access(db, poll.channel_id, auth.user.id)
+    channel = await ensure_channel_access(
+        db, poll.channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
     await ensure_dm_not_blocked(db, channel, auth.user.id)
     room_state = getattr(request.app.state, "room_state", None)
     if room_state is not None and room_state.is_kicked_excluded(channel.id, auth.user.id):
@@ -597,7 +601,9 @@ async def close_poll(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Poll not found",
         )
-    channel = await ensure_channel_access(db, poll.channel_id, auth.user.id)
+    channel = await ensure_channel_access(
+        db, poll.channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
     await ensure_dm_not_blocked(db, channel, auth.user.id)
     room_state = getattr(request.app.state, "room_state", None)
     if room_state is not None and room_state.is_kicked_excluded(channel.id, auth.user.id):

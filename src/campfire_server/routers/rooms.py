@@ -267,7 +267,9 @@ async def join_channel(
         window_seconds=60,
         extra_key=str(auth.user.id),
     )
-    channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    channel = await ensure_channel_access(
+        db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
     if channel.type == "dm":
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -434,7 +436,9 @@ async def leave_channel(
 ) -> LeaveChannelResponse:
     """Explicitly release reservation, seat, toast, stream, and surface state on leave."""
     ensure_not_bot(auth, "Bots cannot access live media room controls")
-    channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    channel = await ensure_channel_access(
+        db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
     room_state: RoomStateManager = request.app.state.room_state
     ws_hub: AppWsHub = request.app.state.ws_hub
     member_ids = await get_channel_member_ids(db, channel)
@@ -559,7 +563,9 @@ async def claim_seat(
 ) -> ClaimSeatResponse:
     """Atomically claim a manifest-validated seat inside a channel."""
     ensure_not_bot(auth, "Bots cannot claim room seats")
-    channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    channel = await ensure_channel_access(
+        db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
     if (
         (auth.role == "guest" or auth.user.is_remote)
         and await get_active_guest_grant(db, auth.user.id, channel.id) is None
@@ -668,7 +674,9 @@ async def release_seat(
 ) -> ReleaseSeatResponse:
     """Release the caller's currently held seat in a channel."""
     ensure_not_bot(auth, "Bots cannot release room seats")
-    channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    channel = await ensure_channel_access(
+        db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
     member_ids = await get_channel_member_ids(db, channel)
     ch_id = channel.id
     user_id = auth.user.id
@@ -725,7 +733,9 @@ async def set_toast(
 ) -> ToastResponse:
     """Set or clear the authoritative room-wide Toast/Announce state."""
     ensure_not_bot(auth, "Bots cannot trigger room toast announcements")
-    channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    channel = await ensure_channel_access(
+        db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
     if (
         (auth.role == "guest" or auth.user.is_remote)
         and await get_active_guest_grant(db, auth.user.id, channel.id) is None
@@ -813,7 +823,9 @@ async def kick_member(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> KickResponse:
     """Execute the full kick/ban revocation sequence and emit ``cek_rotation_required``."""
-    channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    channel = await ensure_channel_access(
+        db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
     target = await db.get(User, payload.target_user_id)
     if target is None:
         raise HTTPException(
@@ -1148,7 +1160,9 @@ async def mute_member(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> MuteResponse:
     """Server-arbitrated LiveKit track mute/unmute with moderation audit log."""
-    channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    channel = await ensure_channel_access(
+        db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
     target = await db.get(User, payload.target_user_id)
     if target is None:
         raise HTTPException(
@@ -1293,7 +1307,9 @@ async def start_stream(
         extra_key=str(auth.user.id),
     )
     req = payload or StartStreamRequest()
-    channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    channel = await ensure_channel_access(
+        db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
     if auth.role == "guest" or auth.user.is_remote:
         peer = await db.get(FederatedPeer, auth.user.home_domain.strip().lower())
         if peer is None or peer.status != "peered" or not peer.allow_stream_broadcast:
@@ -1496,7 +1512,9 @@ async def stop_stream(
         window_seconds=60,
         extra_key=str(auth.user.id),
     )
-    channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    channel = await ensure_channel_access(
+        db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
     if auth.role == "guest" or auth.user.is_remote:
         peer = await db.get(FederatedPeer, auth.user.home_domain.strip().lower())
         if peer is None or peer.status != "peered" or not peer.allow_stream_broadcast:
@@ -1587,7 +1605,9 @@ async def bind_surface(
         window_seconds=60,
         extra_key=str(auth.user.id),
     )
-    channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    channel = await ensure_channel_access(
+        db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
     if (
         (auth.role == "guest" or auth.user.is_remote)
         and await get_active_guest_grant(db, auth.user.id, channel.id) is None
@@ -1747,7 +1767,9 @@ async def unbind_surface(
         window_seconds=60,
         extra_key=str(auth.user.id),
     )
-    channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    channel = await ensure_channel_access(
+        db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
     if (
         (auth.role == "guest" or auth.user.is_remote)
         and await get_active_guest_grant(db, auth.user.id, channel.id) is None

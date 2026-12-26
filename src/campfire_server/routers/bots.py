@@ -1134,7 +1134,13 @@ async def get_channel_commands(
 ) -> ChannelCommandsResponse:
     """Return active granted bots and their merged ``/command`` manifests for a channel."""
     ensure_not_guest(auth, "Guests cannot query bot command manifests")
-    channel = await ensure_channel_access(db, channel_id, auth.user.id, is_bot=auth.user.is_bot)
+    channel = await ensure_channel_access(
+        db,
+        channel_id,
+        auth.user.id,
+        is_bot=auth.user.is_bot,
+        scoped_channel_id=auth.scoped_channel_id,
+    )
     if channel.type == "dm":
         return ChannelCommandsResponse(channel_id=channel.id, bots=[])
 

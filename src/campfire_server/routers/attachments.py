@@ -388,7 +388,9 @@ async def upload_attachment(
         window_seconds=60,
         extra_key=str(auth.user.id),
     )
-    channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    channel = await ensure_channel_access(
+        db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
     if (
         (auth.role == "guest" or auth.user.is_remote)
         and await get_active_guest_grant(db, auth.user.id, channel.id) is None
@@ -498,7 +500,9 @@ async def upload_attachment_preview(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Attachment not found",
         )
-    channel = await ensure_channel_access(db, row.channel_id, auth.user.id)
+    channel = await ensure_channel_access(
+        db, row.channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
     if (
         (auth.role == "guest" or auth.user.is_remote)
         and await get_active_guest_grant(db, auth.user.id, channel.id) is None
@@ -578,6 +582,14 @@ async def upload_attachment_preview(
             detail="Cannot overwrite preview after attachment is linked to a message",
         )
 
+    old_preview_rel = row.preview_uuid_path
+    existing_preview_bytes = 0
+    had_preview = bool(old_preview_rel)
+    if old_preview_rel:
+        old_preview = resolve_safe_upload_path(cfg.uploads_dir, old_preview_rel)
+        if old_preview is not None and old_preview.is_file():
+            existing_preview_bytes = (await asyncio.to_thread(old_preview.stat)).st_size
+
     used_now = await _get_user_used_bytes(db, uploader_id)
     effective_used = max(0, used_now - existing_preview_bytes)
     if effective_used + total_bytes > user_quota_bytes:
@@ -617,7 +629,9 @@ async def download_attachment(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Attachment not found",
         )
-    channel = await ensure_channel_access(db, row.channel_id, auth.user.id)
+    channel = await ensure_channel_access(
+        db, row.channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
     if auth.role == "guest" or auth.user.is_remote:
         grant = await get_active_guest_grant(db, auth.user.id, channel.id)
         if grant is None:
@@ -671,7 +685,9 @@ async def download_attachment_preview(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Attachment preview not found",
         )
-    channel = await ensure_channel_access(db, row.channel_id, auth.user.id)
+    channel = await ensure_channel_access(
+        db, row.channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
     if auth.role == "guest" or auth.user.is_remote:
         grant = await get_active_guest_grant(db, auth.user.id, channel.id)
         if grant is None:
@@ -725,7 +741,9 @@ async def delete_attachment(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Attachment not found",
         )
-    channel = await ensure_channel_access(db, row.channel_id, auth.user.id)
+    channel = await ensure_channel_access(
+        db, row.channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
     _ensure_not_kicked(request, channel.id, auth.user.id)
 
     if row.uploader_id != auth.user.id:

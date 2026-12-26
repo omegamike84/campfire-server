@@ -1057,3 +1057,377 @@ def test_item5_keys_pagination_etag_envelopes_limit_ws_and_guards(tmp_path: Path
             asyncio.run(_check_ws_hub())
     finally:
         db.dispose()
+
+
+def test_wave3_guest_gch_scope_enforced_across_sub_endpoints(tmp_path: Path) -> None:
+    """Guest JWT with gch claim is rejected (403) on other granted channels' sub-endpoints."""
+    from campfire_server.db.models import Session as DbSession
+
+    app, db, _cfg, _lk = _make_app(tmp_path)
+    try:
+        with TestClient(app) as client:
+            owner = _register_user(client, db, "alice", role="owner")
+            ch1_resp = client.post(
+                "/api/v1/channels",
+                headers=owner["headers"],
+                json={"name": "room-one", "type": "campfire", "is_private": False},
+            )
+            ch2_resp = client.post(
+                "/api/v1/channels",
+                headers=owner["headers"],
+                json={"name": "room-two", "type": "campfire", "is_private": False},
+            )
+            assert ch1_resp.status_code == 201 and ch2_resp.status_code == 201
+            ch1_id = UUID(ch1_resp.json()["id"])
+            ch2_id = UUID(ch2_resp.json()["id"])
+
+            guest_user, guest_dev = _seed_shadow_user(
+                db, remote_username="scopedguest", remote_domain="beta.test"
+            )
+            now = datetime.now(UTC)
+            sess_id = uuid4()
+            with db.sync_session() as s:
+                from campfire_server.db.models import ServerSettings
+
+                cfg_row = s.get(ServerSettings, 1)
+                if cfg_row is not None:
+                    cfg_row.federation_enabled = True
+                for cid in (ch1_id, ch2_id):
+                    ch_row = s.get(Channel, cid)
+                    assert ch_row is not None
+                    ch_row.federation_access = "federated_public"
+                s.add(
+                    FederatedPeer(
+                        domain="beta.test",
+                        base_url="http://beta.test",
+                        community_name="Beta",
+                        server_sig_public_key=sig_keygen().public_key,
+                        fingerprint_sha384="d" * 96,
+                        status="peered",
+                        allow_campfires=True,
+                        allow_text_channels=True,
+                        allow_stream_broadcast=False,
+                        max_concurrent_guests=5,
+                    )
+                )
+                s.add(
+                    DbSession(
+                        id=sess_id,
+                        user_id=guest_user.id,
+                        device_id=guest_dev,
+                        refresh_token_hash=secrets.token_hex(48),
+                        token_family_id=uuid4(),
+                        expires_at=now + timedelta(minutes=30),
+                        last_seen_at=now,
+                    )
+                )
+                for cid in (ch1_id, ch2_id):
+                    s.add(
+                        FederatedGuestGrant(
+                            user_id=guest_user.id,
+                            channel_id=cid,
+                            peer_domain="beta.test",
+                            min_epoch=1,
+                            expires_at=now + timedelta(minutes=30),
+                        )
+                    )
+                # Channel-scoped jukebox tracks in both granted channels.
+                for cid in (ch1_id, ch2_id):
+                    s.add(
+                        CustomJukeboxTrack(
+                            id=uuid4(),
+                            channel_id=cid,
+                            title_ciphertext=b"enc-title",
+                            title_nonce=b"\x01" * 12,
+                            duration_ms=5000,
+                            epoch=1,
+                            wrapped_fek=b"\x02" * 48,
+                            nonce=b"\x03" * 12,
+                            blob_sha384="e" * 96,
+                            sender_device_id=owner["device_id"],
+                            sender_sig=b"\x04" * 3373,
+                            created_by=owner["user_id"],
+                        )
+                    )
+                s.commit()
+
+            g_jwt, _ = create_access_token(
+                secret_key_bytes=app.state.settings.secret_key_bytes,
+                user_id=guest_user.id,
+                device_id=guest_dev,
+                session_id=sess_id,
+                role="guest",
+                ttl_seconds=300,
+                scoped_channel_id=ch1_id,
+            )
+            gh = {"Authorization": f"Bearer {g_jwt}"}
+
+            # Scoped channel succeeds on sub-endpoints.
+            assert client.get(f"/api/v1/channels/{ch1_id}/messages", headers=gh).status_code == 200
+            assert (
+                client.get(f"/api/v1/channels/{ch1_id}/envelopes/me", headers=gh).status_code == 200
+            )
+            assert client.get(f"/api/v1/channels/{ch1_id}/epochs", headers=gh).status_code == 200
+            r_jb_ok = client.get(f"/api/v1/jukebox/tracks?channel_id={ch1_id}", headers=gh)
+            assert r_jb_ok.status_code == 200
+            assert len(r_jb_ok.json()) == 1
+
+            # Other granted channel is rejected with 403 passport_channel_scope_mismatch.
+            for method, path, kwargs in (
+                ("GET", f"/api/v1/channels/{ch2_id}/messages", {}),
+                ("GET", f"/api/v1/channels/{ch2_id}/envelopes/me", {}),
+                ("GET", f"/api/v1/channels/{ch2_id}/epochs", {}),
+                ("GET", f"/api/v1/jukebox/tracks?channel_id={ch2_id}", {}),
+                ("POST", f"/api/v1/channels/{ch2_id}/read", {"json": {}}),
+                ("PATCH", f"/api/v1/channels/{ch2_id}/mute", {"json": {"muted": True}}),
+            ):
+                resp = client.request(method, path, headers=gh, **kwargs)
+                assert resp.status_code == 403, (method, path, resp.status_code, resp.text)
+                assert resp.json()["detail"] == "passport_channel_scope_mismatch"
+
+            # Unfiltered list endpoints filter strictly to scoped_channel_id.
+            r_jb_all = client.get("/api/v1/jukebox/tracks", headers=gh)
+            assert r_jb_all.status_code == 200
+            assert [t["channel_id"] for t in r_jb_all.json()] == [str(ch1_id)]
+
+            r_rs_all = client.get("/api/v1/read-states", headers=gh)
+            assert r_rs_all.status_code == 200
+            assert [rs["channel_id"] for rs in r_rs_all.json()] == [str(ch1_id)]
+    finally:
+        db.dispose()
+
+
+def test_wave3_paginated_keys_etag_has_more_and_rfc9110_if_none_match(tmp_path: Path) -> None:
+    """ETag changes when has_more flips false->true and supports comma-separated If-None-Match."""
+    app, db, _cfg, _lk = _make_app(tmp_path)
+    try:
+        with TestClient(app) as client:
+            owner = _register_user(client, db, "alice", role="owner")
+            bob = _register_user(client, db, "bob", role="member")
+            ch_id = client.post(
+                "/api/v1/channels",
+                headers=owner["headers"],
+                json={"name": "etag-room", "type": "campfire", "is_private": False},
+            ).json()["id"]
+
+            # Use a device_id that sorts strictly after both owner and bob's devices.
+            max_existing = max(owner["device_id"], bob["device_id"])
+            third_dev_id = UUID(int=max_existing.int + 1)
+
+            r1 = client.get(
+                f"/api/v1/channels/{ch_id}/keys?paginated=true&limit=2",
+                headers=owner["headers"],
+            )
+            assert r1.status_code == 200
+            assert r1.json()["has_more"] is False
+            assert r1.json()["next_cursor"] is None
+            etag_before = r1.headers["etag"]
+
+            # Comma-separated If-None-Match list and wildcard "*" return 304.
+            r_list = client.get(
+                f"/api/v1/channels/{ch_id}/keys?paginated=true&limit=2",
+                headers={
+                    **owner["headers"],
+                    "If-None-Match": f'"00000000000000000000000000000000", W/{etag_before}',
+                },
+            )
+            assert r_list.status_code == 304
+            r_star = client.get(
+                f"/api/v1/channels/{ch_id}/keys?paginated=true&limit=2",
+                headers={**owner["headers"], "If-None-Match": "*"},
+            )
+            assert r_star.status_code == 304
+
+            # Add a 3rd device sorting after page 1's 2 devices: page 1 items stay identical,
+            # while has_more flips False -> True and next_cursor becomes non-None.
+            ik3 = sig_keygen()
+            dk3 = kem_keygen()
+            self_sig3 = sig_sign(
+                ik3.private_key,
+                build_device_self_sig_message(third_dev_id, ik3.public_key, dk3.public_key),
+                domain_prefix=DEVICE_SELF_SIG_DOMAIN,
+            )
+            with db.sync_session() as s:
+                s.add(
+                    UserIdentityKey(
+                        id=uuid4(),
+                        user_id=bob["user_id"],
+                        device_id=third_dev_id,
+                        device_label_ciphertext=b"third",
+                        ik_sig_pub=ik3.public_key,
+                        dk_kem_pub=dk3.public_key,
+                        device_self_sig=self_sig3,
+                        fingerprint_sha384=sig_fingerprint_sha384(ik3.public_key).hex(),
+                    )
+                )
+                s.commit()
+
+            r2 = client.get(
+                f"/api/v1/channels/{ch_id}/keys?paginated=true&limit=2",
+                headers={**owner["headers"], "If-None-Match": etag_before},
+            )
+            assert r2.status_code == 200
+            body2 = r2.json()
+            assert body2["has_more"] is True
+            assert body2["next_cursor"] is not None
+            assert [it["device_id"] for it in body2["items"]] == [
+                it["device_id"] for it in r1.json()["items"]
+            ]
+            assert r2.headers["etag"] != etag_before
+    finally:
+        db.dispose()
+
+
+def test_wave3_transport_pool_refcount_defers_evicted_aclose() -> None:
+    """Evicted transport stays open until its active in-flight refcount drops to 0."""
+
+    async def _run() -> None:
+        pool = HttpFederationClient(max_origins=2)
+        closed_events: list[str] = []
+
+        entry_a = await pool._acquire_transport("a.test", 443, ("93.184.216.34",))
+        orig_close_a = entry_a.transport.aclose
+
+        async def _tracked_close_a() -> None:
+            closed_events.append("a")
+            await orig_close_a()
+
+        entry_a.transport.aclose = _tracked_close_a  # type: ignore[method-assign]
+
+        # Acquire B and C so A is evicted while in_flight == 1.
+        entry_b = await pool._acquire_transport("b.test", 443, ("93.184.216.35",))
+        await pool._release_transport(entry_b)
+        entry_c = await pool._acquire_transport("c.test", 443, ("93.184.216.36",))
+        await pool._release_transport(entry_c)
+
+        assert entry_a.evicted is True
+        assert entry_a.in_flight == 1
+        assert closed_events == []
+        assert len(pool._transports) == 2
+
+        # Once A finishes, aclose() runs exactly once.
+        await pool._release_transport(entry_a)
+        assert entry_a.in_flight == 0
+        assert closed_events == ["a"]
+
+        await pool.aclose()
+        assert closed_events == ["a"]
+        assert len(pool._transports) == 0
+
+    asyncio.run(_run())
+
+
+def test_wave3_attachment_preview_recomputes_existing_bytes_after_lock(tmp_path: Path) -> None:
+    """Preview upload recomputes existing_preview_bytes after reacquiring User FOR UPDATE lock."""
+    from campfire_server.db.models import Attachment
+    from campfire_server.routers import attachments as att_mod
+
+    app, db, cfg, _lk = _make_app(tmp_path)
+    try:
+        with TestClient(app) as client:
+            owner = _register_user(client, db, "alice", role="owner")
+            ch_id = client.post(
+                "/api/v1/channels",
+                headers=owner["headers"],
+                json={"name": "att-room", "type": "campfire", "is_private": False},
+            ).json()["id"]
+
+            upload_resp = client.post(
+                f"/api/v1/channels/{ch_id}/attachments",
+                headers={**owner["headers"], "Content-Type": "application/octet-stream"},
+                content=b"X" * 100,
+            )
+            assert upload_resp.status_code == 201, upload_resp.text
+            att_id = UUID(upload_resp.json()["attachment_id"])
+
+            orig_stream = att_mod._stream_request_to_temp_file
+
+            async def _stream_with_concurrent_preview(*args: Any, **kwargs: Any):
+                # Simulate another request completing a 40-byte preview while we stream.
+                preview_path = cfg.uploads_dir / f"{att_id}.preview.enc"
+                preview_path.write_bytes(b"P" * 40)
+                with db.sync_session() as s:
+                    row = s.get(Attachment, att_id)
+                    assert row is not None
+                    row.preview_uuid_path = f"{att_id}.preview.enc"
+                    row.ciphertext_byte_size = 140
+                    s.commit()
+                return await orig_stream(*args, **kwargs)
+
+            with patch.object(
+                att_mod, "_stream_request_to_temp_file", side_effect=_stream_with_concurrent_preview
+            ):
+                p_resp = client.post(
+                    f"/api/v1/attachments/{att_id}/preview",
+                    headers={**owner["headers"], "Content-Type": "application/octet-stream"},
+                    content=b"Q" * 50,
+                )
+            assert p_resp.status_code == 201, p_resp.text
+            # Must be 140 - 40 + 50 = 150 (NOT stale 140 - 0 + 50 = 190).
+            assert p_resp.json()["ciphertext_byte_size"] == 150
+    finally:
+        db.dispose()
+
+
+def test_wave3_bots_do_not_accumulate_unread_rows(tmp_path: Path) -> None:
+    """_increment_unread_counts excludes bots in both public and private channels."""
+    app, db, _cfg, _lk = _make_app(tmp_path)
+    try:
+        with TestClient(app) as client:
+            owner = _register_user(client, db, "alice", role="owner")
+            bob = _register_user(client, db, "bob", role="member")
+            ch_id = client.post(
+                "/api/v1/channels",
+                headers=owner["headers"],
+                json={"name": "bot-unread", "type": "campfire", "is_private": False},
+            ).json()["id"]
+            bot_id, _bot_dev, _bot_tok = _seed_bot(db, UUID(ch_id))
+            with db.sync_session() as s:
+                from campfire_server.db.models import ChannelKeyEpoch
+
+                s.add(
+                    ChannelKeyEpoch(
+                        channel_id=UUID(ch_id),
+                        epoch=1,
+                        created_by_device_id=owner["device_id"],
+                        rotation_reason="bootstrap",
+                    )
+                )
+                s.commit()
+
+            msg_id = uuid4()
+            nonce = b"\x01" * 12
+            ciphertext = b"opaque-ciphertext"
+            aad = pqc.build_message_aad(
+                ch_id,
+                str(msg_id),
+                str(owner["user_id"]),
+                1,
+                None,
+            )
+            sender_sig = sig_sign(
+                owner["ik"].private_key,
+                aad + b"|" + nonce + ciphertext,
+                domain_prefix=pqc.MSG_SIG_DOMAIN,
+            )
+            send_resp = client.post(
+                f"/api/v1/channels/{ch_id}/messages",
+                headers=owner["headers"],
+                json={
+                    "id": str(msg_id),
+                    "epoch": 1,
+                    "nonce": _b64(nonce),
+                    "ciphertext": _b64(ciphertext),
+                    "sender_device_id": str(owner["device_id"]),
+                    "sender_sig": _b64(sender_sig),
+                },
+            )
+            assert send_resp.status_code == 201, send_resp.text
+
+            with db.sync_session() as s:
+                bot_rs = s.get(ChannelReadState, (bot_id, UUID(ch_id)))
+                bob_rs = s.get(ChannelReadState, (bob["user_id"], UUID(ch_id)))
+                assert bot_rs is None
+                assert bob_rs is not None and bob_rs.unread_count == 1
+    finally:
+        db.dispose()

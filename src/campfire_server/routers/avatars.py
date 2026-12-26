@@ -399,7 +399,9 @@ async def set_channel_avatar_override(
         window_seconds=_AVATAR_WRITE_WINDOW_SECONDS,
         extra_key=str(auth.user.id),
     )
-    channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    channel = await ensure_channel_access(
+        db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
     if channel.type != "campfire":
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,

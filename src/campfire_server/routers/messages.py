@@ -204,6 +204,7 @@ async def _increment_unread_counts(
                 ChannelMember.channel_id == channel.id,
                 ChannelMember.user_id.not_in(skip_ids),
                 User.is_banned.is_(False),
+                User.is_bot.is_(False),
                 User.is_remote.is_(False),
                 User.status == "active",
             )
@@ -222,6 +223,7 @@ async def _increment_unread_counts(
             .where(
                 User.id.not_in(skip_ids),
                 User.is_banned.is_(False),
+                User.is_bot.is_(False),
                 User.is_remote.is_(False),
                 User.status == "active",
             )
@@ -282,7 +284,9 @@ async def post_message(
                 detail="Only staff may send system messages",
             )
         await ensure_staff_mfa_enrolled(db, auth)
-    channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    channel = await ensure_channel_access(
+        db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
     if auth.role == "guest" or auth.user.is_remote:
         grant = await get_active_guest_grant(db, auth.user.id, channel.id)
         if grant is None:
@@ -597,7 +601,9 @@ async def edit_message(
         window_seconds=60,
         extra_key=str(auth.user.id),
     )
-    channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    channel = await ensure_channel_access(
+        db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
     if auth.role == "guest" or auth.user.is_remote:
         grant = await get_active_guest_grant(db, auth.user.id, channel.id)
         if grant is None:
@@ -721,7 +727,9 @@ async def delete_message(
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> Response:
-    channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    channel = await ensure_channel_access(
+        db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
     room_state = getattr(request.app.state, "room_state", None)
     if room_state is not None and room_state.is_kicked_excluded(channel.id, auth.user.id):
         raise HTTPException(
@@ -833,7 +841,9 @@ async def list_messages(
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> list[MessagePublic] | MessagePageResponse:
-    channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    channel = await ensure_channel_access(
+        db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
     guest_min_epoch: int | None = None
     if auth.role == "guest" or auth.user.is_remote:
         grant = await get_active_guest_grant(db, auth.user.id, channel.id)

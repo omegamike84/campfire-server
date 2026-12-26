@@ -96,6 +96,8 @@ async def list_read_states(
         ).scalars().all()
     elif auth.role == "guest" or auth.user.is_remote:
         channels = await list_guest_accessible_channels(db, auth.user)
+        if auth.scoped_channel_id is not None:
+            channels = [ch for ch in channels if ch.id == auth.scoped_channel_id]
     else:
         member_channel_ids = select(ChannelMember.channel_id).where(
             ChannelMember.user_id == auth.user.id
@@ -145,7 +147,9 @@ async def mark_channel_read(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> ReadStatePublic:
     """Reset unread count and update ``last_read_message_id`` for the caller."""
-    channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    channel = await ensure_channel_access(
+        db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
     if payload.last_read_message_id is not None:
         anchor = await db.get(Message, payload.last_read_message_id)
         if anchor is None or anchor.channel_id != channel.id:
@@ -193,7 +197,9 @@ async def set_channel_mute(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> ReadStatePublic:
     """Toggle per-channel mute state for the authenticated user."""
-    channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    channel = await ensure_channel_access(
+        db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
     now = datetime.now(UTC)
     row = await db.get(ChannelReadState, (auth.user.id, channel.id))
     if row is None:

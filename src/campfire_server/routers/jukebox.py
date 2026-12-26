@@ -152,7 +152,11 @@ async def list_jukebox_tracks(
 ) -> list[JukeboxTrackPublic]:
     if channel_id is not None:
         await ensure_channel_access(
-            db, channel_id, auth.user.id, is_bot=bool(auth.user.is_bot or auth.is_bot_token)
+            db,
+            channel_id,
+            auth.user.id,
+            is_bot=bool(auth.user.is_bot or auth.is_bot_token),
+            scoped_channel_id=auth.scoped_channel_id,
         )
         is_guest = bool(auth.role == "guest" or auth.user.is_remote)
         if is_guest:
@@ -188,6 +192,8 @@ async def list_jukebox_tracks(
         )
     elif auth.role == "guest" or auth.user.is_remote:
         guest_channels = await list_guest_accessible_channels(db, auth.user)
+        if auth.scoped_channel_id is not None:
+            guest_channels = [ch for ch in guest_channels if ch.id == auth.scoped_channel_id]
         if not guest_channels:
             return []
         allowed_ids = [ch.id for ch in guest_channels]
@@ -448,6 +454,7 @@ async def get_jukebox_track_blob(
             row.channel_id,
             auth.user.id,
             is_bot=bool(auth.user.is_bot or auth.is_bot_token),
+            scoped_channel_id=auth.scoped_channel_id,
         )
     elif auth.role == "guest" or auth.user.is_remote:
         raise HTTPException(
