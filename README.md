@@ -2,8 +2,8 @@
 
 Open-source (`Apache-2.0`), zero-knowledge, post-quantum self-hosted backend for **Campfire**.
 
-> **Current Milestone:** Phase 3 — E2EE Video Channels & Game Broadcast Streaming (Build Complete — Pending Hardware / OS + Multi-User Gate)  
-> **Protocol:** `PROTOCOL.md` v0.4 · **PQC Suite:** `mlkem768-mldsa65-aes256gcm-v1`  
+> **Current Milestone:** v1.0.0 — Production Self-Hosting, Atomic Secret Rotation & Offline PQ Backups  
+> **Protocol:** `PROTOCOL.md` v0.5 · **PQC Suite:** `mlkem768-mldsa65-aes256gcm-v1`  
 > **Multi-Arch:** `linux/amd64` + `linux/arm64` (single async Uvicorn worker for low-ops friend-hosting)
 
 Campfire Server stores accounts, invite codes, encrypted key vaults, PQ public-key directories, opaque ciphertext message envelopes, channel metadata, and moderation audit logs—while delegating real-time spatial voice, audio, and transient avatar transforms to LiveKit Server running strictly as a zero-knowledge SFrame SFU.
@@ -60,6 +60,7 @@ openssl rand -hex 24   # CAMPFIRE_LIVEKIT_API_SECRET
 ```
 
 Update `.env`:
+* Run `./scripts/detect_external_ip.sh` to detect your LAN IPv4 (and optional public IPv4) and print ready-to-paste `livekit.yaml` and `.env` snippets without modifying any files.
 * Set `CAMPFIRE_DOMAIN` to your domain (or Tailscale MagicDNS hostname).
 * Set `CAMPFIRE_LIVEKIT_PUBLIC_URL=wss://<CAMPFIRE_DOMAIN>/livekit`.
 * Replace `webhook.api_key` in [`livekit.yaml`](./livekit.yaml) with your `CAMPFIRE_LIVEKIT_API_KEY`.
@@ -72,6 +73,8 @@ docker compose up -d --build
 docker compose exec api alembic upgrade head
 docker compose exec api campfire-admin create-owner --username alice --display-name Alice
 ```
+
+`docker-compose.yml` hardens all four services with `security_opt: [no-new-privileges:true]` and runs `api` with `read_only: true` + `tmpfs: [/tmp:noexec,nosuid,nodev]` (`HOME=/tmp`, only `/data` is writable).
 
 Paste the printed invite code into the Campfire client to create the Owner account (password, 24-word Recovery Key, and PQ keypair are generated strictly client-side).
 
@@ -120,7 +123,7 @@ docker compose -f docker-compose.dev.yml down -v
 | `3478/udp` | Optional | Embedded STUN/TURN UDP when hosting behind symmetric NAT |
 | `5349/tcp` | Optional | TURN-over-TLS fallback for locked-down corporate/campus firewalls |
 
-Keep PostgreSQL (`5432/tcp`), FastAPI (`8000/tcp`), and LiveKit HTTP (`7880/tcp`) **unpublished** on the internal Docker bridge network (`campfire_net`). Caddy blocks external access to `/api/v1/webhooks/*` with `403 Forbidden`.
+Keep PostgreSQL (`5432/tcp`), FastAPI (`8000/tcp`), and LiveKit HTTP (`7880/tcp`) **unpublished** on the internal Docker bridge networks (`edge_net` / `internal_db_net`). Caddy blocks external access to `/api/v1/webhooks/*` with `403 Forbidden`.
 
 ---
 
@@ -134,23 +137,77 @@ Run inside the running container via `docker compose exec api campfire-admin ...
 | `campfire-admin create-invite [--role member\|moderator\|admin\|owner] [--max-uses 1] [--expires-hours 72]` | Mints a high-entropy invite code. |
 | `campfire-admin reset-password --username <user> [--expires-hours 24]` | Issues a one-time hashed admin reset token (`POST /api/v1/auth/admin-reset`) without ever setting or seeing a plaintext password. |
 | `campfire-admin list-users` | Lists non-secret user metadata (`username`, `role`, `status`, `is_banned`, `created_at`). |
+| `campfire-admin rotate-secret-key --old-key-env OLD --new-key-env NEW [--dry-run]` | Atomically rotates `CAMPFIRE_SECRET_KEY` across `server_identity.key.enc`, `server_settings.encrypted_server_secrets`, server-encrypted `moderation_logs`, `totp_secret_enc`, and `email_ciphertext` + `email_lookup_hmac`. Reads hex keys strictly from env vars. |
+| `campfire-admin backup-keygen --out-pub PUB --out-priv PRIV` | Generates an offline Hybrid `X25519 + ML-KEM-768` backup keypair (`PRIV` written `0600`). |
+| `campfire-admin backup --pub-key PUB --out FILE.cfbak` | Creates a streaming `CFBK` v1 `X25519 + ML-KEM-768` / `AES-256-GCM` encrypted backup archive with SHA-384 `manifest.json`. |
+| `campfire-admin restore --priv-key PRIV --in FILE.cfbak --target-dir DIR` | Decapsulates, verifies every chunk AEAD + `is_final` marker + SHA-384 manifest digest, rejects path traversal/symlinks, and restores safely. |
 
 ---
 
-## Database Migrations & Backups
+## Upgrades, Secret Rotation & Offline PQ Backups
 
-Apply pending schema migrations after upgrading images:
+### Safe Upgrades (`scripts/upgrade.sh`)
 
-```bash
-docker compose exec api alembic upgrade head
-```
-
-**Before any upgrade**, take a PostgreSQL dump and back up `/data/server_identity.key.enc` (along with your `.env` secrets stored offline in a password manager):
+Always upgrade with [`scripts/upgrade.sh`](./scripts/upgrade.sh). It takes a mandatory pre-migration `pg_dump` snapshot into `./backups/pre-upgrade-<timestamp>.sql.gz`, verifies gzip integrity (`gzip -t`), pulls pinned multi-arch images, builds/restarts services, runs `alembic upgrade head`, and prints exact rollback instructions:
 
 ```bash
-docker compose exec -T postgres pg_dump -U "${POSTGRES_USER:-campfire}" "${POSTGRES_DB:-campfire}" \
-  > "campfire-backup-$(date -u +%Y%m%dT%H%M%SZ).sql"
+./scripts/upgrade.sh
 ```
+
+### Rotating `CAMPFIRE_SECRET_KEY`
+
+To rotate `CAMPFIRE_SECRET_KEY` without ever putting secret keys in CLI history or `ps`:
+
+```bash
+export OLD_CAMPFIRE_SECRET_KEY="<current-hex-key>"
+export NEW_CAMPFIRE_SECRET_KEY="$(openssl rand -hex 32)"
+
+# 1. Verify all decryptions and inspect affected counts (no changes committed):
+docker compose exec -e OLD_CAMPFIRE_SECRET_KEY -e NEW_CAMPFIRE_SECRET_KEY api \
+  campfire-admin rotate-secret-key \
+    --old-key-env OLD_CAMPFIRE_SECRET_KEY \
+    --new-key-env NEW_CAMPFIRE_SECRET_KEY \
+    --dry-run
+
+# 2. Stop API traffic, run atomic rotation, update .env, and restart api:
+docker compose stop api
+docker compose run --rm --no-deps -e OLD_CAMPFIRE_SECRET_KEY -e NEW_CAMPFIRE_SECRET_KEY api \
+  campfire-admin rotate-secret-key \
+    --old-key-env OLD_CAMPFIRE_SECRET_KEY \
+    --new-key-env NEW_CAMPFIRE_SECRET_KEY
+# Update CAMPFIRE_SECRET_KEY in .env to NEW_CAMPFIRE_SECRET_KEY, then:
+docker compose up -d api
+unset OLD_CAMPFIRE_SECRET_KEY NEW_CAMPFIRE_SECRET_KEY
+```
+
+> **Rotation Impact:**
+> * Server identity (`server_identity.key.enc`) is re-encrypted cleanly — the server's Hybrid `Ed25519 + ML-DSA-65` fingerprint **does not change**.
+> * Opaque client-E2EE blobs in `moderation_logs.notes_encrypted` are left untouched byte-for-byte.
+> * Active HS384 JWT access tokens are invalidated (clients refresh seamlessly using opaque refresh tokens).
+> * Existing TOTP backup codes (`user_mfa_backup_codes`) are keyed via `HMAC-SHA384(CAMPFIRE_SECRET_KEY)` and cannot be re-hashed; affected users should regenerate backup codes after rotation.
+
+### Offline Post-Quantum Encrypted Backups (`scripts/pq_backup.sh`)
+
+Generate an offline `X25519 + ML-KEM-768` keypair (keep the private key **off the server**, e.g., on encrypted removable storage):
+
+```bash
+./scripts/pq_backup.sh keygen ./backup_pub.key ./backup_priv.key
+# Move ./backup_priv.key offline; leave only ./backup_pub.key on the host.
+```
+
+Create a `CFBK` v1 encrypted backup containing the PostgreSQL dump, `/data/uploads` (symlinks skipped), `/data/server_identity.key.enc`, and a SHA-384 `manifest.json`:
+
+```bash
+./scripts/pq_backup.sh backup ./backup_pub.key "./backups/campfire-$(date -u +%Y%m%dT%H%M%SZ).cfbak"
+```
+
+Verify and restore into a clean staging directory (rejects tampered chunks, truncation, trailing bytes, path traversal, symlinks, and manifest digest mismatches):
+
+```bash
+./scripts/pq_backup.sh restore ./backup_priv.key ./backups/campfire-YYYYMMDDTHHMMSSZ.cfbak ./restore-staging
+```
+
+*(Note: `scripts/pq_backup.sh` runs `keygen`/`restore` as your host UID:GID and streams `backup` ciphertext from container `/tmp`, producing host-owned `0600` files without requiring UID `10001` permissions on host output directories.)*
 
 Keep `CAMPFIRE_SECRET_KEY` and `server_identity.key.enc` safe—losing them breaks decryption of server secrets at rest and rotates the server's Hybrid `Ed25519 + ML-DSA-65` identity fingerprint shown to clients.
 
@@ -214,13 +271,13 @@ uv run python scripts/e2ee_load_bot.py \
 
 ## Security & Licensing Boundary
 
+* **Copyright:** Copyright © Varda Labs, LLC.
 * **License:** [`Apache-2.0`](./LICENSE).
 * **Open-source hygiene:** `campfire-server` contains **zero** proprietary client code and **zero** raw `.glb`/art assets (only compact JSON seat/anchor room manifests).
 * Report security issues privately via your deployment maintainer or repository security advisory channel before public disclosure. Never paste production `CAMPFIRE_SECRET_KEY`, LiveKit API secrets, JWTs, or database dumps into bug reports.
 
-## Phase 2 Capabilities & Optional Environment Variables
+## Rich E2EE Capabilities & Optional Environment Variables
 
-* **Database Migration `0004_phase2_schema.py`:** Adds `channel_read_states`, `attachments`, `custom_emojis`, `message_reactions`, `polls`, `poll_options`, and `poll_votes` (zero plaintext content columns).
 * **Encrypted Storage (`CAMPFIRE_UPLOADS_DIR=/data/uploads`):** Stores opaque `.enc` attachment blobs, `.preview.enc` thumbnails, and `emojis/<uuid>.enc` custom server emojis outside web roots (`0600`, `nosniff`, `CSP: default-src 'none'`, `Content-Disposition: attachment`). Caddy allows `55MB` on attachment upload routes while keeping `2MB` on all other `/api/*` endpoints.
 * **TOTP MFA & Provisioning:** RFC 6238 TOTP enrollment/confirmation/disable, 10 single-use backup codes, `require_mfa_for_staff` enforcement, admin-provisioned `pending_claim` onboarding links (`POST /api/v1/admin/users/provision` + `POST /api/v1/auth/claim-account`), and full 3-tier RBAC (`/api/v1/admin/*`, channel CRUD, private-channel members, invites).
 * **Optional SMTP Password-Reset Fallback (`CAMPFIRE_SMTP_*`):** Configure via environment variables or the in-app Admin Panel (stored encrypted inside `encrypted_server_secrets`, write-only). TLS/STARTTLS is mandatory when `CAMPFIRE_DEV_MODE=false`.
@@ -230,5 +287,5 @@ uv run python scripts/e2ee_load_bot.py \
 
 ## Documentation
 
-* [`PROTOCOL.md`](./PROTOCOL.md) — Normative v0.3 wire contract: REST API, WebSocket events, `CampfireCrypto` v1 layouts, Phase 2 AAD/signature domains, `MEK` derivation, and transient packet framing.
+* [`PROTOCOL.md`](./PROTOCOL.md) — Normative v0.5 wire contract: REST API, WebSocket events, `CampfireCrypto` v1 layouts, AAD/signature domains, `MEK` derivation, and transient packet framing.
 * [`docs/adr/ADR-005-pqc-cryptography.md`](./docs/adr/ADR-005-pqc-cryptography.md) — Post-quantum cryptographic architecture, OpenSSL 3.5+ evaluation, and LiveKit SFrame cipher-suite analysis.

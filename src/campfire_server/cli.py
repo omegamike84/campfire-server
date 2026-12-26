@@ -32,6 +32,17 @@ from campfire_server.pqc import (
     sig_keygen,
     sig_public_from_private,
 )
+from campfire_server.security.pq_backup import (
+    BackupError,
+    create_pq_backup,
+    generate_backup_keypair,
+    restore_pq_backup,
+)
+from campfire_server.security.rotation import (
+    RotationError,
+    parse_secret_key_hex,
+    rotate_server_secret_key,
+)
 from campfire_server.security.tokens import (
     generate_opaque_token,
     hash_invite_code,
@@ -66,16 +77,17 @@ def _load_or_create_server_pub_for_cli(cfg: Settings) -> bytes:
         keypair.private_key,
     )
     key_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = key_path.with_suffix(key_path.suffix + ".tmp")
-    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    tmp_path = key_path.with_name(f".{key_path.name}.{secrets.token_hex(6)}.tmp")
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(encrypted)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, key_path)
     except Exception:
-        if tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
+        tmp_path.unlink(missing_ok=True)
         raise
-    os.replace(tmp_path, key_path)
     return keypair.public_key
 
 
@@ -224,6 +236,124 @@ def _cmd_list_users(_args: argparse.Namespace, _cfg: Settings, database_url: str
         engine.dispose()  # type: ignore[attr-defined]
 
 
+def _cmd_rotate_secret_key(
+    args: argparse.Namespace,
+    cfg: Settings,
+    database_url: str,
+) -> int:
+    old_env = args.old_key_env
+    new_env = args.new_key_env
+    old_raw = os.environ.get(old_env, "")
+    new_raw = os.environ.get(new_env, "")
+    try:
+        old_key = parse_secret_key_hex(old_raw, label=f"env {old_env}")
+        new_key = parse_secret_key_hex(new_raw, label=f"env {new_env}")
+        server_key_path = (
+            Path(args.server_key_path) if args.server_key_path else cfg.server_key_path
+        )
+        summary = rotate_server_secret_key(
+            old_key_bytes=old_key,
+            new_key_bytes=new_key,
+            database_url=database_url,
+            server_key_path=server_key_path,
+            dry_run=bool(args.dry_run),
+        )
+    except RotationError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    mode_label = "DRY RUN (no changes committed)" if summary.dry_run else "ROTATION COMPLETE"
+    print(f"CAMPFIRE_SECRET_KEY {mode_label}:")
+    print(f"  server_identity.key.enc rotated : {summary.server_key_rotated}")
+    print(f"  server_settings secrets rotated : {summary.server_settings_rotated}")
+    print(f"  moderation_logs re-encrypted    : {summary.mod_logs_reencrypted}")
+    print(f"  moderation_logs skipped (E2EE)  : {summary.mod_logs_skipped_opaque}")
+    print(f"  totp_secret_enc rotated         : {summary.totp_secrets_rotated}")
+    print(f"  email_ciphertext + hmac rotated : {summary.emails_rotated}")
+    print(
+        f"  users with MFA backup codes     : {summary.users_with_backup_codes} "
+        f"(rows={summary.backup_code_rows}, unused={summary.unused_backup_codes})"
+    )
+    if summary.backup_codes_invalidated:
+        print(
+            "Warning: MFA backup codes are HMAC-SHA384 keyed from CAMPFIRE_SECRET_KEY; "
+            "existing backup codes are invalidated after rotation and users must regenerate them."
+        )
+    print(
+        "Note: JWT access token signing key is derived from CAMPFIRE_SECRET_KEY; "
+        "active access tokens are invalidated and clients refresh via opaque refresh tokens."
+    )
+    return 0
+
+
+def _cmd_backup_keygen(args: argparse.Namespace) -> int:
+    try:
+        pub_path, priv_path = generate_backup_keypair(Path(args.out_pub), Path(args.out_priv))
+    except BackupError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    print("Generated offline Hybrid X25519 + ML-KEM-768 backup keypair:")
+    print(f"  Public key  : {pub_path}")
+    print(f"  Private key : {priv_path} (mode 0600 — store offline securely)")
+    return 0
+
+
+def _cmd_backup(args: argparse.Namespace, cfg: Settings | None, database_url: str | None) -> int:
+    db_dump_path = Path(args.db_dump) if args.db_dump else None
+    uploads_dir = (
+        Path(args.uploads_dir)
+        if args.uploads_dir
+        else (cfg.uploads_dir if cfg is not None else None)
+    )
+    server_key_path = (
+        Path(args.server_key_path)
+        if args.server_key_path
+        else (cfg.server_key_path if cfg is not None else None)
+    )
+    if db_dump_path is None and not database_url:
+        print("Error: specify --db-dump or --database-url / CAMPFIRE_DATABASE_URL", file=sys.stderr)
+        return 2
+    try:
+        res = create_pq_backup(
+            pub_key_path=Path(args.pub_key),
+            out_path=Path(args.out),
+            db_dump_path=db_dump_path,
+            database_url=None if db_dump_path is not None else database_url,
+            uploads_dir=uploads_dir,
+            server_key_path=server_key_path,
+        )
+    except BackupError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    print(f"PQ-encrypted backup created: {res.archive_path} ({res.archive_bytes} bytes)")
+    print(f"  Files archived  : {res.file_count}")
+    print(f"  Symlinks skipped: {res.skipped_symlinks}")
+    print(f"  Has DB dump     : {res.has_db_dump}")
+    print(f"  Has server key  : {res.has_server_key}")
+    print(f"  Manifest SHA384 : {res.manifest_sha384}")
+    return 0
+
+
+def _cmd_restore(args: argparse.Namespace) -> int:
+    try:
+        res = restore_pq_backup(
+            priv_key_path=Path(args.priv_key),
+            archive_path=Path(args.archive_in),
+            target_dir=Path(args.target_dir),
+        )
+    except BackupError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    print(f"PQ-encrypted backup verified and restored to: {res.target_dir}")
+    print(f"  Files restored    : {res.file_count} ({res.total_bytes} bytes)")
+    print(f"  Server version    : {res.server_version}")
+    print(f"  PQC suite version : {res.pqc_suite_version}")
+    print(f"  Created at        : {res.created_at}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="campfire-admin",
@@ -276,12 +406,88 @@ def build_parser() -> argparse.ArgumentParser:
         help="List registered users (non-secret metadata only)",
     )
 
+    rotate_key = subparsers.add_parser(
+        "rotate-secret-key",
+        help="Atomically rotate CAMPFIRE_SECRET_KEY across DB secrets and server identity key",
+    )
+    rotate_key.add_argument(
+        "--old-key-env",
+        required=True,
+        help="Environment variable name holding the current hex CAMPFIRE_SECRET_KEY",
+    )
+    rotate_key.add_argument(
+        "--new-key-env",
+        required=True,
+        help="Environment variable name holding the new hex CAMPFIRE_SECRET_KEY",
+    )
+    rotate_key.add_argument(
+        "--server-key-path",
+        default=None,
+        help="Override CAMPFIRE_SERVER_KEY_PATH",
+    )
+    rotate_key.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Verify all decryptions and report counts without modifying DB or disk",
+    )
+
+    backup_keygen = subparsers.add_parser(
+        "backup-keygen",
+        help="Generate an offline Hybrid X25519 + ML-KEM-768 backup keypair",
+    )
+    backup_keygen.add_argument("--out-pub", required=True, help="Output path for public key")
+    backup_keygen.add_argument(
+        "--out-priv", required=True, help="Output path for private key (written 0600)"
+    )
+
+    backup_cmd = subparsers.add_parser(
+        "backup",
+        help="Create an offline Hybrid X25519 + ML-KEM-768 encrypted CFBK v1 backup",
+    )
+    backup_cmd.add_argument("--pub-key", required=True, help="Recipient Hybrid KEM public key path")
+    backup_cmd.add_argument("--out", required=True, help="Output .cfbak archive path")
+    backup_cmd.add_argument(
+        "--db-dump",
+        default=None,
+        help="Optional pre-created database dump file (otherwise dumps from --database-url)",
+    )
+    backup_cmd.add_argument(
+        "--uploads-dir",
+        default=None,
+        help="Override CAMPFIRE_UPLOADS_DIR",
+    )
+    backup_cmd.add_argument(
+        "--server-key-path",
+        default=None,
+        help="Override CAMPFIRE_SERVER_KEY_PATH",
+    )
+
+    restore_cmd = subparsers.add_parser(
+        "restore",
+        help="Verify and restore an offline Hybrid X25519 + ML-KEM-768 encrypted CFBK v1 backup",
+    )
+    restore_cmd.add_argument(
+        "--priv-key", required=True, help="Offline Hybrid KEM private key path"
+    )
+    restore_cmd.add_argument(
+        "--in", dest="archive_in", required=True, help="Input .cfbak archive path"
+    )
+    restore_cmd.add_argument(
+        "--target-dir", required=True, help="Destination directory for restored files"
+    )
+
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+
+    if args.command == "backup-keygen":
+        return _cmd_backup_keygen(args)
+    if args.command == "restore":
+        return _cmd_restore(args)
+
     cfg = Settings()
     database_url = args.database_url or cfg.database_url
 
@@ -293,6 +499,10 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_reset_password(args, cfg, database_url)
     if args.command == "list-users":
         return _cmd_list_users(args, cfg, database_url)
+    if args.command == "rotate-secret-key":
+        return _cmd_rotate_secret_key(args, cfg, database_url)
+    if args.command == "backup":
+        return _cmd_backup(args, cfg, database_url)
 
     print(f"Unknown command: {args.command}", file=sys.stderr)
     return 2

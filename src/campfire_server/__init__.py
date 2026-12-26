@@ -1,3 +1,3 @@
 """Campfire zero-knowledge post-quantum backend."""
 
-__version__ = "0.1.0-phase0"
+__version__ = "1.0.0"

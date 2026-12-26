@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "campfire-server"
-version = "0.1.0"
+version = "1.0.0"
 description = "Zero-knowledge post-quantum self-hosted backend for Campfire"
 readme = "README.md"
 license = { file = "LICENSE" }
