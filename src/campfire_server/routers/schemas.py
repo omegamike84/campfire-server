@@ -21,8 +21,11 @@ class UserPublic(BaseModel):
     username: str
     display_name: str
     home_domain: str
+    handle: str
     role: RoleType
-    is_bot: bool
+    is_bot: bool = False
+    has_avatar: bool = False
+    avatar_sha256: str | None = None
     mfa_enabled: bool
     default_avatar_preset_id: UUID | None = None
 

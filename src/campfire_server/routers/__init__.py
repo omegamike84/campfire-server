@@ -6,13 +6,16 @@ from campfire_server.routers import (
     auth,
     avatars,
     channels,
+    dms,
     emojis,
+    friends,
     invites,
     keys,
     messages,
     polls,
     reactions,
     read_states,
+    users,
 )
 
 __all__ = [
@@ -21,11 +24,14 @@ __all__ = [
     "auth",
     "avatars",
     "channels",
+    "dms",
     "emojis",
+    "friends",
     "invites",
     "keys",
     "messages",
     "polls",
     "reactions",
     "read_states",
+    "users",
 ]

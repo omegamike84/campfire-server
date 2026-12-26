@@ -47,6 +47,7 @@ from campfire_server.routers.attachments import (
     safe_unlink_upload,
 )
 from campfire_server.routers.channels import ensure_channel_access, require_active_device
+from campfire_server.routers.friends import ensure_dm_not_blocked
 from campfire_server.routers.reactions import load_reactions_by_message_ids
 from campfire_server.routers.rooms import get_channel_member_ids
 from campfire_server.routers.schemas import (
@@ -271,6 +272,7 @@ async def post_message(
             )
         await ensure_staff_mfa_enrolled(db, auth)
     channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    await ensure_dm_not_blocked(db, channel, auth.user.id)
     room_state = getattr(request.app.state, "room_state", None)
     if room_state is not None and room_state.is_kicked_excluded(channel.id, auth.user.id):
         raise HTTPException(
@@ -502,6 +504,7 @@ async def edit_message(
         extra_key=str(auth.user.id),
     )
     channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    await ensure_dm_not_blocked(db, channel, auth.user.id)
     room_state = getattr(request.app.state, "room_state", None)
     if room_state is not None and room_state.is_kicked_excluded(channel.id, auth.user.id):
         raise HTTPException(
@@ -629,6 +632,11 @@ async def delete_message(
 
     is_author = msg.author_id == auth.user.id
     if not is_author:
+        if channel.type == "dm":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Only the message author may delete messages in a direct message",
+            )
         if auth.role not in STAFF_ROLES:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,

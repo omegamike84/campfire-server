@@ -16,10 +16,10 @@ from uuid import UUID
 
 import jwt
 from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
-from sqlalchemy import select
+from sqlalchemy import or_, select
 
 from campfire_server.config import Settings
-from campfire_server.db.models import Session, User, UserIdentityKey
+from campfire_server.db.models import Friendship, Session, User, UserIdentityKey
 from campfire_server.security.tokens import ensure_utc, verify_access_token
 from campfire_server.ws_hub import (
     VALID_PRESENCE_STATES,
@@ -142,6 +142,52 @@ async def _authenticate_ws(
     return await _authenticate_token(websocket.app, token)
 
 
+async def _load_blocked_user_ids(app: object, user_id: UUID) -> set[str]:
+    """Return normalized user IDs that have a ``blocked`` relationship with ``user_id``."""
+    session_factory = getattr(app.state, "db_session_factory", None)  # type: ignore[attr-defined]
+    if session_factory is None:
+        return set()
+    async with session_factory() as db:
+        rows = (
+            await db.execute(
+                select(Friendship.user_id, Friendship.peer_user_id).where(
+                    Friendship.status == "blocked",
+                    or_(
+                        Friendship.user_id == user_id,
+                        Friendship.peer_user_id == user_id,
+                    ),
+                )
+            )
+        ).all()
+    blocked: set[str] = set()
+    for uid, pid in rows:
+        if uid == user_id and pid is not None:
+            blocked.add(str(pid).lower())
+        elif pid == user_id:
+            blocked.add(str(uid).lower())
+    return blocked
+
+
+async def _broadcast_presence_update(
+    app: object,
+    hub: AppWsHub,
+    user_id: UUID,
+    status_val: str,
+) -> None:
+    blocked = await _load_blocked_user_ids(app, user_id)
+    if blocked:
+        await hub.broadcast_all(
+            "presence_update",
+            {"user_id": str(user_id), "status": status_val},
+            exclude_user_ids=blocked,
+        )
+    else:
+        await hub.broadcast_all(
+            "presence_update",
+            {"user_id": str(user_id), "status": status_val},
+        )
+
+
 @router.websocket("/api/v1/ws")
 async def app_websocket(websocket: WebSocket) -> None:
     """Authenticated realtime event channel (ciphertext messages, presence, rooms)."""
@@ -191,10 +237,7 @@ async def app_websocket(websocket: WebSocket) -> None:
             },
         )
         if became_online:
-            await hub.broadcast_all(
-                "presence_update",
-                {"user_id": str(user_id), "status": "online"},
-            )
+            await _broadcast_presence_update(websocket.app, hub, user_id, "online")
 
         while True:
             remaining = exp_ts - datetime.now(UTC).timestamp()
@@ -290,10 +333,7 @@ async def app_websocket(websocket: WebSocket) -> None:
                     and status_val in VALID_PRESENCE_STATES
                     and hub.set_presence(user_id, status_val)
                 ):
-                    await hub.broadcast_all(
-                        "presence_update",
-                        {"user_id": str(user_id), "status": status_val},
-                    )
+                    await _broadcast_presence_update(websocket.app, hub, user_id, status_val)
     except WebSocketDisconnect:
         pass
     except RuntimeError:
@@ -302,7 +342,4 @@ async def app_websocket(websocket: WebSocket) -> None:
         went_offline = hub.unregister(conn)
         await hub.close_connection(conn, drain=False)
         if went_offline:
-            await hub.broadcast_all(
-                "presence_update",
-                {"user_id": str(user_id), "status": "offline"},
-            )
+            await _broadcast_presence_update(websocket.app, hub, user_id, "offline")

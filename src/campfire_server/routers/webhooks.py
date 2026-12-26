@@ -50,7 +50,7 @@ async def _resolve_channel_scope(
         channel = await db.get(Channel, channel_id)
         if channel is None:
             return None, fallback_max_occupants
-        if not channel.is_private:
+        if not channel.is_private and channel.type != "dm":
             return None, channel.max_occupants
         rows = (
             await db.execute(

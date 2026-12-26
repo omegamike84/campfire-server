@@ -36,6 +36,7 @@ from campfire_server.pqc import (
     sig_verify_async,
 )
 from campfire_server.routers.channels import ensure_channel_access, require_active_device
+from campfire_server.routers.friends import ensure_dm_not_blocked
 from campfire_server.routers.messages import _increment_unread_counts
 from campfire_server.routers.rooms import get_channel_member_ids
 from campfire_server.routers.schemas import PollOptionSummary, PollSummary
@@ -243,6 +244,7 @@ async def create_poll(
             detail="sender_device_id must match the authenticated device",
         )
     channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    await ensure_dm_not_blocked(db, channel, auth.user.id)
     room_state = getattr(request.app.state, "room_state", None)
     if room_state is not None and room_state.is_kicked_excluded(channel.id, auth.user.id):
         raise HTTPException(
@@ -481,6 +483,7 @@ async def vote_poll(
             detail="Poll not found",
         )
     channel = await ensure_channel_access(db, poll.channel_id, auth.user.id)
+    await ensure_dm_not_blocked(db, channel, auth.user.id)
     room_state = getattr(request.app.state, "room_state", None)
     if room_state is not None and room_state.is_kicked_excluded(channel.id, auth.user.id):
         raise HTTPException(
@@ -591,6 +594,7 @@ async def close_poll(
             detail="Poll not found",
         )
     channel = await ensure_channel_access(db, poll.channel_id, auth.user.id)
+    await ensure_dm_not_blocked(db, channel, auth.user.id)
     room_state = getattr(request.app.state, "room_state", None)
     if room_state is not None and room_state.is_kicked_excluded(channel.id, auth.user.id):
         raise HTTPException(

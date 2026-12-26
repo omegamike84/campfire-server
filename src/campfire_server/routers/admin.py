@@ -3,13 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import importlib.metadata
 import logging
 import os
 import re
 import shutil
-import struct
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -56,6 +54,7 @@ from campfire_server.security.deps import (
     get_db,
     require_role,
 )
+from campfire_server.security.images import validate_image_bytes
 from campfire_server.security.rate_limit import check_rate_limit
 from campfire_server.security.server_secrets import (
     decrypt_mod_log_note,
@@ -81,7 +80,6 @@ _SMTP_JSON_FIELD = "smtp"
 _SERVER_ICON_MAX_BYTES = 262_144
 _SERVER_ICON_MIN_DIM = 16
 _SERVER_ICON_MAX_DIM = 512
-_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 
 # ---------------------------------------------------------------------------
@@ -94,9 +92,12 @@ class AdminUserPublic(BaseModel):
     username: str
     display_name: str
     home_domain: str
+    handle: str
     role: RoleType
     status: UserStatusType
-    is_bot: bool
+    is_bot: bool = False
+    has_avatar: bool = False
+    avatar_sha256: str | None = None
     is_banned: bool
     mfa_enabled: bool
     created_at: datetime
@@ -259,14 +260,18 @@ class UpdateAdminSettingsRequest(BaseModel):
 
 
 def _user_to_admin_public(user: User) -> AdminUserPublic:
+    has_avatar = bool(user.avatar_sha256)
     return AdminUserPublic(
         id=user.id,
         username=user.username,
         display_name=user.display_name,
         home_domain=user.home_domain,
+        handle=f"{user.username}@{user.home_domain}",
         role=user.role,  # type: ignore[arg-type]
         status=user.status,  # type: ignore[arg-type]
         is_bot=user.is_bot,
+        has_avatar=has_avatar,
+        avatar_sha256=user.avatar_sha256 if has_avatar else None,
         is_banned=user.is_banned,
         mfa_enabled=user.mfa_enabled,
         created_at=user.created_at,
@@ -321,74 +326,13 @@ def _resolve_smtp_tls_flags(smtp_cfg: dict[str, Any]) -> tuple[bool, bool]:
 
 def _validate_server_icon_bytes(data: bytes) -> tuple[str, str]:
     """Validate PNG/WebP magic bytes and header dimensions without external codecs."""
-    if not data or len(data) > _SERVER_ICON_MAX_BYTES:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail=f"Server icon must be between 1 and {_SERVER_ICON_MAX_BYTES} bytes",
-        )
-
-    mime: str | None = None
-    width = 0
-    height = 0
-
-    if data.startswith(_PNG_SIGNATURE):
-        if len(data) < 24 or data[12:16] != b"IHDR":
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail="Malformed PNG header",
-            )
-        width, height = struct.unpack(">II", data[16:24])
-        mime = "image/png"
-    elif len(data) >= 30 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
-        chunk_type = data[12:16]
-        if chunk_type == b"VP8X":
-            width = int.from_bytes(data[24:27], "little") + 1
-            height = int.from_bytes(data[27:30], "little") + 1
-            mime = "image/webp"
-        elif chunk_type == b"VP8 ":
-            if data[23:26] != b"\x9d\x01\x2a":
-                raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                    detail="Malformed WebP VP8 header",
-                )
-            width = struct.unpack("<H", data[26:28])[0] & 0x3FFF
-            height = struct.unpack("<H", data[28:30])[0] & 0x3FFF
-            mime = "image/webp"
-        elif chunk_type == b"VP8L":
-            if data[20] != 0x2F:
-                raise HTTPException(
-                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                    detail="Malformed WebP VP8L header",
-                )
-            bits = struct.unpack("<I", data[21:25])[0]
-            width = (bits & 0x3FFF) + 1
-            height = ((bits >> 14) & 0x3FFF) + 1
-            mime = "image/webp"
-        else:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail="Unsupported WebP chunk format",
-            )
-    else:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail="Server icon must be a valid PNG or WebP image",
-        )
-
-    if not (
-        _SERVER_ICON_MIN_DIM <= width <= _SERVER_ICON_MAX_DIM
-        and _SERVER_ICON_MIN_DIM <= height <= _SERVER_ICON_MAX_DIM
-    ):
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail=(
-                f"Server icon dimensions must be between "
-                f"{_SERVER_ICON_MIN_DIM}x{_SERVER_ICON_MIN_DIM} and "
-                f"{_SERVER_ICON_MAX_DIM}x{_SERVER_ICON_MAX_DIM} pixels"
-            ),
-        )
-
-    return mime, hashlib.sha256(data).hexdigest()
+    return validate_image_bytes(
+        data,
+        min_dim=_SERVER_ICON_MIN_DIM,
+        max_dim=_SERVER_ICON_MAX_DIM,
+        max_bytes=_SERVER_ICON_MAX_BYTES,
+        label="Server icon",
+    )
 
 
 def _has_server_icon(row: ServerSettings) -> bool:
@@ -1583,7 +1527,11 @@ async def get_admin_health(
                 )
             ).scalar_one()
         )
-        channels_count = int((await db.execute(select(func.count(Channel.id)))).scalar_one())
+        channels_count = int(
+            (
+                await db.execute(select(func.count(Channel.id)).where(Channel.type != "dm"))
+            ).scalar_one()
+        )
         active_devices = int(
             (
                 await db.execute(

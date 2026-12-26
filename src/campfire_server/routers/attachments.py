@@ -29,6 +29,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from campfire_server.config import Settings
 from campfire_server.db.models import Attachment, ServerSettings, User
 from campfire_server.routers.channels import ensure_channel_access
+from campfire_server.routers.friends import ensure_dm_not_blocked
 from campfire_server.routers.schemas import AttachmentSummary
 from campfire_server.security.deps import (
     STAFF_ROLES,
@@ -366,6 +367,7 @@ async def upload_attachment(
         extra_key=str(auth.user.id),
     )
     channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    await ensure_dm_not_blocked(db, channel, auth.user.id)
     target_channel_id = channel.id
     _ensure_not_kicked(request, target_channel_id, auth.user.id)
 
@@ -467,6 +469,7 @@ async def upload_attachment_preview(
             detail="Attachment not found",
         )
     channel = await ensure_channel_access(db, row.channel_id, auth.user.id)
+    await ensure_dm_not_blocked(db, channel, auth.user.id)
     _ensure_not_kicked(request, channel.id, auth.user.id)
     if row.uploader_id != auth.user.id:
         raise HTTPException(

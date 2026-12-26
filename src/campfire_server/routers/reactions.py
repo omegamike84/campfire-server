@@ -21,6 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from campfire_server.db.models import ChannelKeyEpoch, Message, MessageReaction
 from campfire_server.pqc import AES256GCM_NONCE_LEN, AES256GCM_TAG_LEN
 from campfire_server.routers.channels import ensure_channel_access
+from campfire_server.routers.friends import ensure_dm_not_blocked
 from campfire_server.routers.rooms import get_channel_member_ids
 from campfire_server.routers.schemas import ReactionSummary
 from campfire_server.security.deps import AuthContext, get_current_auth, get_db
@@ -171,6 +172,7 @@ async def add_reaction(
     )
     slot_id = _validate_reaction_slot_id(payload.reaction_slot_id)
     channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    await ensure_dm_not_blocked(db, channel, auth.user.id)
     room_state = getattr(request.app.state, "room_state", None)
     if room_state is not None and room_state.is_kicked_excluded(channel.id, auth.user.id):
         raise HTTPException(
@@ -296,6 +298,7 @@ async def remove_reaction(
     )
     slot_id = _validate_reaction_slot_id(reaction_slot_id)
     channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    await ensure_dm_not_blocked(db, channel, auth.user.id)
     room_state = getattr(request.app.state, "room_state", None)
     if room_state is not None and room_state.is_kicked_excluded(channel.id, auth.user.id):
         raise HTTPException(

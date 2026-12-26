@@ -447,7 +447,7 @@ async def get_channel_keys(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You were recently kicked from this channel and cannot fetch its keys yet",
         )
-    if channel.is_private:
+    if channel.is_private or channel.type == "dm":
         membership = await db.get(ChannelMember, (channel.id, auth.user.id))
         if membership is None:
             raise HTTPException(
@@ -480,7 +480,7 @@ async def get_channel_keys(
 
     excluded_ids = (
         room_state.excluded_user_ids(channel.id)
-        if room_state is not None and not channel.is_private
+        if room_state is not None and not channel.is_private and channel.type != "dm"
         else set()
     )
     rows = (await db.execute(stmt)).all()

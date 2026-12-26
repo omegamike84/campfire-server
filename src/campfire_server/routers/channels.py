@@ -38,10 +38,13 @@ from campfire_server.pqc import (
 from campfire_server.rooms.livekit_service import LiveKitServiceProtocol, build_room_name
 from campfire_server.rooms.manifests import RoomManifestRegistry
 from campfire_server.rooms.state import RoomStateManager
+from campfire_server.routers.friends import ensure_dm_not_blocked
 from campfire_server.routers.schemas import ChannelType, FederationAccessType, RoleType
 from campfire_server.security.deps import (
+    STAFF_ROLES,
     AuthContext,
     check_moderation_hierarchy,
+    ensure_staff_mfa_enrolled,
     get_current_auth,
     get_db,
     require_role,
@@ -221,14 +224,14 @@ def _channel_to_public(row: Channel, *, occupant_count: int = 0) -> ChannelPubli
 
 
 async def ensure_channel_access(db: AsyncSession, channel_id: UUID, user_id: UUID) -> Channel:
-    """Load a channel and enforce membership checks for ``is_private`` channels."""
+    """Load a channel and enforce membership for private/DM channels (no admin bypass)."""
     channel = await db.get(Channel, channel_id)
     if channel is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Channel not found",
         )
-    if channel.is_private:
+    if channel.is_private or channel.type == "dm":
         membership = await db.get(ChannelMember, (channel.id, user_id))
         if membership is None:
             raise HTTPException(
@@ -271,7 +274,8 @@ async def list_channels(
     stmt = (
         select(Channel)
         .where(
-            (Channel.is_private.is_(False)) | (Channel.id.in_(member_channel_ids))
+            Channel.type != "dm",
+            (Channel.is_private.is_(False)) | (Channel.id.in_(member_channel_ids)),
         )
         .order_by(Channel.position.asc(), Channel.created_at.asc())
     )
@@ -403,7 +407,7 @@ async def update_channel(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> ChannelPublic:
     channel = await db.get(Channel, channel_id)
-    if channel is None:
+    if channel is None or channel.type == "dm":
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Channel not found",
@@ -626,7 +630,7 @@ async def delete_channel(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> Response:
     channel = await db.get(Channel, channel_id)
-    if channel is None:
+    if channel is None or channel.type == "dm":
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Channel not found",
@@ -729,6 +733,12 @@ async def list_channel_members(
     auth: AuthContext = Depends(require_role("owner", "admin", "moderator")),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> list[ChannelMemberPublic]:
+    channel = await db.get(Channel, channel_id)
+    if channel is None or channel.type == "dm":
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Channel not found",
+        )
     channel = await ensure_channel_access(db, channel_id, auth.user.id)
     if channel.is_private:
         rows = (
@@ -783,6 +793,12 @@ async def add_channel_member(
     auth: AuthContext = Depends(require_role("owner", "admin", "moderator")),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> ChannelMemberPublic:
+    channel = await db.get(Channel, channel_id)
+    if channel is None or channel.type == "dm":
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Channel not found",
+        )
     channel = await ensure_channel_access(db, channel_id, auth.user.id)
     if not channel.is_private:
         raise HTTPException(
@@ -847,6 +863,12 @@ async def remove_channel_member(
     auth: AuthContext = Depends(require_role("owner", "admin", "moderator")),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> Response:
+    channel = await db.get(Channel, channel_id)
+    if channel is None or channel.type == "dm":
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Channel not found",
+        )
     channel = await ensure_channel_access(db, channel_id, auth.user.id)
     if not channel.is_private:
         raise HTTPException(
@@ -1056,7 +1078,7 @@ async def create_channel_epoch(
     channel_id: UUID,
     payload: CreateEpochRequest,
     request: Request,
-    auth: AuthContext = Depends(require_role("owner", "admin", "moderator")),  # noqa: B008
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> EpochPublic:
     check_rate_limit(
@@ -1072,6 +1094,15 @@ async def create_channel_epoch(
             detail="sender_device_id must match the authenticated device",
         )
     channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    if channel.type == "dm":
+        await ensure_dm_not_blocked(db, channel, auth.user.id)
+    else:
+        if auth.role not in STAFF_ROLES:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Insufficient permissions for this action",
+            )
+        await ensure_staff_mfa_enrolled(db, auth)
     await require_active_device(db, auth.user.id, payload.sender_device_id)
 
     # Allow bootstrapping epoch 1 metadata row for seeded channels that have none yet.
@@ -1090,7 +1121,14 @@ async def create_channel_epoch(
             rotation_reason=payload.rotation_reason,
         )
         db.add(epoch_row)
-        await db.commit()
+        try:
+            await db.commit()
+        except IntegrityError as exc:
+            await db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Epoch already exists; sync winning epoch envelopes",
+            ) from exc
         await db.refresh(epoch_row)
         return EpochPublic(
             epoch=epoch_row.epoch,
@@ -1148,7 +1186,7 @@ async def upload_cek_envelopes(
     channel_id: UUID,
     payload: UploadEnvelopesRequest,
     request: Request,
-    auth: AuthContext = Depends(require_role("owner", "admin", "moderator")),  # noqa: B008
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> UploadEnvelopesResponse:
     check_rate_limit(
@@ -1164,6 +1202,15 @@ async def upload_cek_envelopes(
             detail="sender_device_id must match the authenticated device",
         )
     channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    if channel.type == "dm":
+        await ensure_dm_not_blocked(db, channel, auth.user.id)
+    else:
+        if auth.role not in STAFF_ROLES:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Insufficient permissions for this action",
+            )
+        await ensure_staff_mfa_enrolled(db, auth)
     room_state = getattr(request.app.state, "room_state", None)
     if room_state is not None and room_state.is_kicked_excluded(channel.id, auth.user.id):
         raise HTTPException(

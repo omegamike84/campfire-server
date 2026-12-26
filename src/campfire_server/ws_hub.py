@@ -285,12 +285,17 @@ class AppWsHub:
         payload: dict[str, Any],
         *,
         exclude_user_id: str | UUID | None = None,
+        exclude_user_ids: set[str] | set[UUID] | None = None,
     ) -> int:
         """Broadcast a pre-serialized event envelope non-blockingly to all connected users."""
-        excluded = _norm_id(exclude_user_id) if exclude_user_id is not None else None
+        excluded: set[str] = set()
+        if exclude_user_id is not None:
+            excluded.add(_norm_id(exclude_user_id))
+        if exclude_user_ids is not None:
+            excluded.update(_norm_id(uid) for uid in exclude_user_ids)
         targets: list[WsConnection] = []
         for ukey, bucket in list(self._connections.items()):
-            if excluded is not None and ukey == excluded:
+            if excluded and ukey in excluded:
                 continue
             targets.extend(bucket)
         if not targets:

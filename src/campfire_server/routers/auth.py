@@ -32,6 +32,8 @@ from campfire_server.db.models import (
     Channel,
     ChannelMember,
     ChannelReadState,
+    DmParticipant,
+    Friendship,
     Invite,
     ModerationLog,
     PasswordResetToken,
@@ -365,13 +367,17 @@ def _normalize_username(raw: str) -> str:
 
 
 def _user_to_public(user: User) -> UserPublic:
+    has_avatar = bool(user.avatar_sha256)
     return UserPublic(
         id=user.id,
         username=user.username,
         display_name=user.display_name,
         home_domain=user.home_domain,
+        handle=f"{user.username}@{user.home_domain}",
         role=user.role,  # type: ignore[arg-type]
         is_bot=user.is_bot,
+        has_avatar=has_avatar,
+        avatar_sha256=user.avatar_sha256 if has_avatar else None,
         mfa_enabled=user.mfa_enabled,
         default_avatar_preset_id=user.default_avatar_preset_id,
     )
@@ -1325,6 +1331,8 @@ async def delete_me(
             )
 
     user_id = user.id
+    anon_username = f"deleted-{user_id.hex[:12]}"
+    anon_handle = f"{anon_username}@{user.home_domain.lower()}"
     now = datetime.now(UTC)
 
     # Record all channels the user belonged to, plus any channel where they hold room/stream state.
@@ -1389,6 +1397,36 @@ async def delete_me(
     await db.execute(delete(ChannelReadState).where(ChannelReadState.user_id == user_id))
     await db.execute(delete(UserCampfireAvatar).where(UserCampfireAvatar.user_id == user_id))
     await db.execute(delete(AvatarPreset).where(AvatarPreset.user_id == user_id))
+    # Scrub caller's friendships and any peer non-blocked rows; anonymize retained blocks.
+    await db.execute(
+        delete(Friendship).where(
+            (Friendship.user_id == user_id)
+            | ((Friendship.peer_user_id == user_id) & (Friendship.status != "blocked"))
+        )
+    )
+    await db.execute(
+        update(Friendship)
+        .where(
+            Friendship.peer_user_id == user_id,
+            Friendship.status == "blocked",
+        )
+        .values(peer_handle=anon_handle)
+    )
+    # Scrub deleted user's handle from peers' dm_participants rows (stores the other party).
+    dm_thread_ids = (
+        await db.execute(
+            select(DmParticipant.dm_thread_id).where(DmParticipant.user_id == user_id)
+        )
+    ).scalars().all()
+    if dm_thread_ids:
+        await db.execute(
+            update(DmParticipant)
+            .where(
+                DmParticipant.dm_thread_id.in_(dm_thread_ids),
+                DmParticipant.user_id != user_id,
+            )
+            .values(peer_handle=anon_handle)
+        )
     await db.flush()
 
     private_ch_ids = [ch_id for ch_id, ch_priv, _, _ in affected_channels if ch_priv]
@@ -1415,8 +1453,11 @@ async def delete_me(
     user.email_ciphertext = None
     user.email_lookup_hmac = None
     user.default_avatar_preset_id = None
+    user.avatar_bytes = None
+    user.avatar_mime = None
+    user.avatar_sha256 = None
     user.display_name = "Deleted User"
-    user.username = f"deleted-{user_id.hex[:12]}"
+    user.username = anon_username
     user.role = "member"
     user.status = "deleted"
 
@@ -1546,6 +1587,16 @@ async def delete_me(
                 )
 
     if ws_hub is not None:
+        await ws_hub.broadcast_all(
+            "user_avatar_updated",
+            {
+                "user_id": str(user_id),
+                "username": anon_username,
+                "has_avatar": False,
+                "avatar_sha256": None,
+            },
+            exclude_user_id=user_id,
+        )
         await ws_hub.disconnect_user(user_id, code=4401, reason="account_deleted")
 
     return AccountDeleteResponse(

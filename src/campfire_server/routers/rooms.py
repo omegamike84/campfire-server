@@ -219,8 +219,8 @@ class UnbindSurfaceResponse(BaseModel):
 
 
 async def get_channel_member_ids(db: AsyncSession, channel: Channel) -> set[str] | None:
-    """Return member user ID strings for private channels, or ``None`` for public channels."""
-    if not channel.is_private:
+    """Return member user ID strings for private/DM channels, or ``None`` for public channels."""
+    if not channel.is_private and channel.type != "dm":
         return None
     rows = (
         await db.execute(
@@ -259,6 +259,11 @@ async def join_channel(
         extra_key=str(auth.user.id),
     )
     channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    if channel.type == "dm":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot join a DM channel as a live room",
+        )
     if channel.type == "text":
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,

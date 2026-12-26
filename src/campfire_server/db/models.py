@@ -26,6 +26,7 @@ from sqlalchemy import (
     Integer,
     LargeBinary,
     String,
+    UniqueConstraint,
     func,
     text,
 )
@@ -148,6 +149,9 @@ class User(Base):
     email_ciphertext: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
     email_lookup_hmac: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
     default_avatar_preset_id: Mapped[UUID | None] = mapped_column(_UUID, nullable=True)
+    avatar_bytes: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True, deferred=True)
+    avatar_mime: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    avatar_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
     is_banned: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=text("false")
     )
@@ -338,7 +342,7 @@ class Channel(Base):
 
     __tablename__ = "channels"
     __table_args__ = (
-        CheckConstraint("type IN ('text','video','campfire')", name="type_valid"),
+        CheckConstraint("type IN ('text','video','campfire','dm')", name="type_valid"),
         CheckConstraint(
             "federation_access IN ('local_only','federated_public','federated_allowlist')",
             name="federation_access_valid",
@@ -725,5 +729,72 @@ class PollVote(Base):
         _UUID, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
     )
     created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+
+
+class Friendship(Base):
+    """Per-user directed friendship/block edge preserving canonical ``user@domain`` handles."""
+
+    __tablename__ = "friendships"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('pending_in','pending_out','accepted','blocked')",
+            name="status_valid",
+        ),
+        UniqueConstraint("user_id", "peer_handle", name="uq_friendships_user_peer_handle"),
+        Index("ix_friendships_user_id_status", "user_id", "status"),
+        Index("ix_friendships_peer_user_id", "peer_user_id"),
+    )
+
+    id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
+    user_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    peer_user_id: Mapped[UUID | None] = mapped_column(
+        _UUID, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    peer_handle: Mapped[str] = mapped_column(String(320), nullable=False)
+    peer_domain: Mapped[str] = mapped_column(String(255), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=_utcnow,
+        onupdate=_utcnow,
+        server_default=func.now(),
+    )
+
+
+class DmThread(Base):
+    """Zero-plaintext 1:1 DM thread backed by a private ``channels`` row (``type='dm'``)."""
+
+    __tablename__ = "dm_threads"
+
+    id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("channels.id", ondelete="CASCADE"), primary_key=True
+    )
+    pair_key: Mapped[str] = mapped_column(String(160), nullable=False, unique=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+
+
+class DmParticipant(Base):
+    """Participant binding for a 1:1 DM thread (stores the peer's canonical handle)."""
+
+    __tablename__ = "dm_participants"
+
+    dm_thread_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("dm_threads.id", ondelete="CASCADE"), primary_key=True
+    )
+    user_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    peer_handle: Mapped[str] = mapped_column(String(320), nullable=False)
+    joined_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
     )

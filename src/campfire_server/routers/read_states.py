@@ -79,7 +79,10 @@ async def list_read_states(
     channels = (
         await db.execute(
             select(Channel)
-            .where((Channel.is_private.is_(False)) | (Channel.id.in_(member_channel_ids)))
+            .where(
+                Channel.type != "dm",
+                (Channel.is_private.is_(False)) | (Channel.id.in_(member_channel_ids)),
+            )
             .order_by(Channel.position.asc(), Channel.created_at.asc())
         )
     ).scalars().all()

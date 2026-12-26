@@ -71,7 +71,9 @@ from campfire_server.routers import (
     auth,
     avatars,
     channels,
+    dms,
     emojis,
+    friends,
     invites,
     keys,
     messages,
@@ -79,6 +81,7 @@ from campfire_server.routers import (
     reactions,
     read_states,
     rooms,
+    users,
     webhooks,
     ws,
 )
@@ -469,8 +472,9 @@ def create_app(
                 server_cfg = None
 
         caps = list(cfg.capabilities)
-        if "mfa_totp" not in caps:
-            caps.append("mfa_totp")
+        for cap in ("mfa_totp", "user_avatars", "friends_local", "dm_e2ee"):
+            if cap not in caps:
+                caps.append(cap)
         if is_smtp_configured(cfg, server_cfg) and "smtp_reset" not in caps:
             caps.append("smtp_reset")
 
@@ -644,6 +648,9 @@ def create_app(
 
     # Register Phase 1 REST & WebSocket routers.
     app.include_router(auth.router)
+    app.include_router(users.router)
+    app.include_router(friends.router)
+    app.include_router(dms.router)
     app.include_router(keys.router)
     app.include_router(channels.router)
     app.include_router(messages.router)

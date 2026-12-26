@@ -1,10 +1,10 @@
-# Campfire Protocol Specification — v0.5 (Phase 5)
+# Campfire Protocol Specification — v0.6 (Phase 5.1)
 
-> **Status:** Draft v0.5 (Phase 5: Self-Service Account Deletion, Admin Health Diagnostics & Join Deep-Link URI)  
+> **Status:** Draft v0.6 (Phase 5.1: User Profile Avatars, Local Friends Graph & E2EE Direct Messages)  
 > **Suite Version:** `mlkem768-mldsa65-aes256gcm-v1`  
 > **Transport Baseline:** TLS 1.3 with Post-Quantum Hybrid Key Exchange (`X25519MLKEM768`)
 
-This document defines the public wire contract between `campfire-server` and native clients (`campfire-client` or compatible third-party clients/bots) for Phase 0, Phase 1, Phase 2, Phase 3 Wave 1, and Phase 5. All byte layouts, domain-separation labels, and HTTP/WebSocket schemas in this spec are normative and verified by cross-language test vectors in `tests/vectors/pqc_v1_vectors.json`.
+This document defines the public wire contract between `campfire-server` and native clients (`campfire-client` or compatible third-party clients/bots) for Phase 0, Phase 1, Phase 2, Phase 3 Wave 1, Phase 5, and Phase 5.1. All byte layouts, domain-separation labels, and HTTP/WebSocket schemas in this spec are normative and verified by cross-language test vectors in `tests/vectors/pqc_v1_vectors.json`.
 
 ---
 
@@ -825,6 +825,33 @@ Role hierarchy: **`owner > admin > moderator > member`**. Moderators cannot act 
     * `POST /api/v1/auth/smtp-reset/request` — Always returns `200 OK` `{ "status": "if_configured_email_sent" }` and dispatches SMTP delivery asynchronously via `BackgroundTasks` (timing-equalized anti-enumeration). Looks up user via blind index `users.email_lookup_hmac`, mints a single-use `password_reset_tokens` row (`source='smtp'`), and sends via strict TLS (`SMTP_SSL` or `STARTTLS`; cleartext refused when `CAMPFIRE_DEV_MODE=false`).
     * `POST /api/v1/auth/token-reset/complete` — Consumes a single-use `source='admin'` or `source='smtp'` token using the same flow as `POST /api/v1/auth/admin-reset` (requiring a new PQ identity keypair if vault cannot be unlocked).
 
+### 7.9 Phase 5.1 User Avatars, Local Friends Graph & E2EE Direct Messages
+
+Canonical handles follow **`username@home_domain`** (lowercase). REST inputs accepting handles normalize bare `username` to `username@<server home_domain>`. Non-local domains are rejected cleanly until federation is enabled (`federated_friends_not_enabled` / `federated_dms_not_enabled`). `GET /api/v1/info` advertises `"user_avatars"`, `"friends_local"`, and `"dm_e2ee"` in `capabilities`.
+
+* **User Directory & Profile Avatars (`/api/v1/users/*`):**
+  * `GET /api/v1/users/me` — Returns caller profile (`id`, `username`, `home_domain`, `handle`, `display_name`, `role`, `is_bot`, `has_avatar`, `avatar_sha256`).
+  * `GET /api/v1/users` — Returns active, non-deleted, non-banned local users enriched with live `presence` (`online|idle|dnd|offline`).
+  * `PUT /api/v1/users/me/avatar` *(rate-limited `10/60s`)* — Body `{ "image_b64": "<base64 PNG/WebP>" }` (`extra="forbid"`, `16..256 px`, `<= 256 KiB`, magic-byte validated). Broadcasts `user_avatar_updated`.
+  * `DELETE /api/v1/users/me/avatar` — Clears caller avatar columns and broadcasts `user_avatar_updated` (`has_avatar: false`, `avatar_sha256: null`).
+  * `GET /api/v1/users/{user_id}/avatar` *(Authenticated)* — Queries metadata first (`404` if missing/deleted), returns `304 Not Modified` on matching `If-None-Match`, and serves bytes with `ETag: "<sha256>"`, `Cache-Control: private, max-age=300`, `X-Content-Type-Options: nosniff`, and `Content-Security-Policy: default-src 'none'`.
+  * `UserPublic` and `AdminUserPublic` include `handle`, `has_avatar`, `avatar_sha256`, and `is_bot`.
+* **Local Friends & Blocking (`/api/v1/friends/*`):**
+  * `GET /api/v1/friends` — Lists caller's `friendships` rows (`pending_in`, `pending_out`, `accepted`, `blocked`) enriched with peer metadata. **`blocked` rows never leak `presence` (`presence: null`).**
+  * `POST /api/v1/friends/request` — Body `{ "handle": "<username or username@domain>" }` (`extra="forbid"`). Rejects self (`400`), non-local domain (`400 federated_friends_not_enabled`), bot (`400`), missing/banned/deleted (`404`), or block in either direction (`403`, generic message). *Privacy tradeoff:* returning a symmetric `403` in either direction hides *who* initiated the block, though it still reveals that a block exists between the pair. Auto-accepts mutual `pending_in` requests; otherwise creates paired `pending_out` / `pending_in` rows and emits `friend_request_received` (target) and `friend_updated` (caller).
+  * `POST /api/v1/friends/{peer_user_id}/accept` — Requires caller `pending_in` row; upgrades both sides to `accepted` and emits `friend_updated` to both.
+  * `DELETE /api/v1/friends/{peer_user_id}` — Deletes caller and peer non-`blocked` rows (never deletes the peer's `blocked` row). Emits `friend_removed` to caller, and to peer only if peer held a non-`blocked` row. Returns `204 No Content`.
+  * `POST /api/v1/friends/{peer_user_id}/block` — Upserts caller's row to `blocked`, deletes target's non-`blocked` row, emits `friend_updated` to caller and `friend_removed` to target (never revealing block status).
+  * `DELETE /api/v1/friends/{peer_user_id}/block` — Removes caller's `blocked` row and emits `friend_removed` to caller's active devices. Returns `204 No Content`.
+* **E2EE Direct Messages (`/api/v1/dms/*`):**
+  * Backed by `channels` rows with `type='dm'`, `is_private=true`, `federation_access='local_only'`, `max_occupants=2`, plus `dm_threads` (unique order-independent `pair_key`) and `dm_participants`.
+  * **Strict Admin Isolation:** `GET /api/v1/channels` and `GET /api/v1/read-states` exclude `type='dm'`. All channel management routes (`PATCH/DELETE /api/v1/channels/{id}`, `GET/POST/DELETE /api/v1/channels/{id}/members*`) reject `type='dm'` with `404`. `ensure_channel_access()`, `GET /api/v1/channels/{id}/keys`, and `GET /api/v1/dms/{dm_id}/keys` strictly require membership with **no admin override**. LiveKit `/join` rejects `type='dm'` (`400`).
+  * `GET /api/v1/dms` — Lists caller's DM threads (`dm_id`, `channel_id`, `peer`, `current_key_epoch`, `unread_count`, `muted`, `last_message_at`). Hides `peer.presence` when blocked.
+  * `POST /api/v1/dms` — Body `{ "peer_user_id"?: "<UUID>", "peer_handle"?: "<str>" }` (`extra="forbid"`). Idempotently fetches or creates the pair thread (handling unique `pair_key` races cleanly). Rejects self (`400`), bots (`400`), non-local handles (`400 federated_dms_not_enabled`), and blocked pairs (`403`, symmetric generic message with the same existence-disclosure tradeoff as `/api/v1/friends/request`). Emits `dm_thread_created` to both participants when newly created.
+  * `GET /api/v1/dms/{dm_id}/keys` — Strictly returns active PQ device keys for both participants (`403` for non-participants including admins).
+  * Regular `'member'` participants may bootstrap/rotate epochs (`POST /api/v1/channels/{dm_id}/epochs`) and upload PQ-wrapped CEK envelopes (`POST /api/v1/channels/{dm_id}/envelopes`) when `type='dm'` and not blocked.
+  * Block checks (`403`) are enforced on DM epoch/envelope writes, message send/edit, reactions, polls, and attachment uploads. DM WS broadcasts always scope strictly to the 2 participant UUIDs.
+
 ---
 
 ## 8. Realtime App WebSocket (`WSS /api/v1/ws`)
@@ -872,6 +899,11 @@ All events follow `{ "type": "<event>", "ts": "<ISO-8601 UTC>", "payload": { ...
 | `cek_rotation_required` | `{ channel_id, current_epoch, next_epoch, reason, excluded_user_id \| null, excluded_device_id \| null }` |
 | `member_kicked` | `{ channel_id, target_user_id, banned }` |
 | `member_muted` | `{ channel_id, target_user_id, muted }` |
+| `user_avatar_updated` | `{ user_id, username, has_avatar, avatar_sha256 \| null }` |
+| `friend_request_received` | `<FriendshipPublic>` *(sent to target user)* |
+| `friend_updated` | `<FriendshipPublic>` *(sent to affected user(s))* |
+| `friend_removed` | `{ peer_user_id }` *(sent to caller; sent to peer only if peer had non-blocked row)* |
+| `dm_thread_created` | `<DmThreadPublic>` *(sent individually to both DM participants)* |
 
 ---
 
