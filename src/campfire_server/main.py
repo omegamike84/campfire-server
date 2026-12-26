@@ -42,6 +42,7 @@ from campfire_server.db.models import (
     AccountClaimToken,
     Attachment,
     CustomRoom,
+    FederationDmOutbox,
     FederationReplayNonce,
     PasswordResetToken,
     RecoveryResetChallenge,
@@ -271,7 +272,10 @@ async def run_maintenance_sweep(
     password_reset_tokens_deleted = 0
     account_claim_tokens_deleted = 0
     federation_nonces_deleted = 0
+    federation_outbox_deleted = 0
     orphan_attachments_deleted = 0
+    outbox_delivered_cutoff = now - timedelta(days=7)
+    outbox_failed_cutoff = now - timedelta(days=30)
 
     if session_factory is not None:
         sessions_deleted = await _batch_delete_by_pk(
@@ -315,6 +319,17 @@ async def run_maintenance_sweep(
             )
             await db.commit()
             federation_nonces_deleted = int(nonce_res.rowcount or 0)
+        federation_outbox_deleted = await _batch_delete_by_pk(
+            session_factory,
+            FederationDmOutbox,
+            or_(
+                (FederationDmOutbox.status == "delivered")
+                & (FederationDmOutbox.updated_at < outbox_delivered_cutoff),
+                (FederationDmOutbox.status == "failed")
+                & (FederationDmOutbox.updated_at < outbox_failed_cutoff),
+            ),
+            batch_size=batch_size,
+        )
 
         while True:
             async with session_factory() as db:
@@ -361,6 +376,7 @@ async def run_maintenance_sweep(
         "password_reset_tokens_deleted": password_reset_tokens_deleted,
         "account_claim_tokens_deleted": account_claim_tokens_deleted,
         "federation_nonces_deleted": federation_nonces_deleted,
+        "federation_outbox_deleted": federation_outbox_deleted,
         "orphan_attachments_deleted": orphan_attachments_deleted,
         "rooms_pruned": rooms_pruned,
     }

@@ -19,6 +19,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from campfire_server.db.models import ChannelKeyEpoch, Message, MessageReaction
+from campfire_server.federation.service import get_active_guest_grant
 from campfire_server.pqc import AES256GCM_NONCE_LEN, AES256GCM_TAG_LEN
 from campfire_server.routers.channels import ensure_channel_access
 from campfire_server.routers.friends import ensure_dm_not_blocked
@@ -172,6 +173,15 @@ async def add_reaction(
     )
     slot_id = _validate_reaction_slot_id(payload.reaction_slot_id)
     channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    guest_min_epoch: int | None = None
+    if auth.role == "guest" or auth.user.is_remote:
+        grant = await get_active_guest_grant(db, auth.user.id, channel.id)
+        if grant is None:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Active guest grant required to react to messages",
+            )
+        guest_min_epoch = int(grant.min_epoch)
     await ensure_dm_not_blocked(db, channel, auth.user.id)
     room_state = getattr(request.app.state, "room_state", None)
     if room_state is not None and room_state.is_kicked_excluded(channel.id, auth.user.id):
@@ -185,6 +195,13 @@ async def add_reaction(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Message not found in this channel",
+        )
+    if guest_min_epoch is not None and (
+        int(msg.epoch) < guest_min_epoch or int(payload.epoch) < guest_min_epoch
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Cannot react to a message before guest grant min_epoch",
         )
     if msg.deleted_at is not None:
         raise HTTPException(
@@ -298,6 +315,15 @@ async def remove_reaction(
     )
     slot_id = _validate_reaction_slot_id(reaction_slot_id)
     channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    guest_min_epoch: int | None = None
+    if auth.role == "guest" or auth.user.is_remote:
+        grant = await get_active_guest_grant(db, auth.user.id, channel.id)
+        if grant is None:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Active guest grant required to remove reactions",
+            )
+        guest_min_epoch = int(grant.min_epoch)
     await ensure_dm_not_blocked(db, channel, auth.user.id)
     room_state = getattr(request.app.state, "room_state", None)
     if room_state is not None and room_state.is_kicked_excluded(channel.id, auth.user.id):
@@ -311,6 +337,11 @@ async def remove_reaction(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Message not found in this channel",
+        )
+    if guest_min_epoch is not None and int(msg.epoch) < guest_min_epoch:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Cannot modify reactions on a message before guest grant min_epoch",
         )
     if msg.deleted_at is not None:
         raise HTTPException(

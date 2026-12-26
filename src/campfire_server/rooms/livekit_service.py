@@ -45,6 +45,7 @@ class LiveKitServiceProtocol(Protocol):
         toast_active: bool = False,
         home_domain: str = "",
         is_guest: bool = False,
+        allow_stream_broadcast: bool = False,
         ttl_seconds: int = LIVEKIT_TOKEN_TTL_SECONDS,
     ) -> str: ...
 
@@ -126,6 +127,7 @@ class LiveKitService:
         toast_active: bool = False,
         home_domain: str = "",
         is_guest: bool = False,
+        allow_stream_broadcast: bool = False,
         ttl_seconds: int = LIVEKIT_TOKEN_TTL_SECONDS,
     ) -> str:
         """Mint a 10-minute LiveKit JWT with ``canUpdateOwnMetadata = false``.
@@ -150,12 +152,16 @@ class LiveKitService:
             attributes["home_domain"] = home_domain.strip().lower()
         if is_guest:
             attributes["is_guest"] = "true"
+        publish_sources: list[str] | None = (
+            ["microphone"] if (is_guest and not allow_stream_broadcast) else None
+        )
         grants = livekit_api.VideoGrants(
             room_join=True,
             room=room_name,
             can_publish=True,
             can_subscribe=True,
             can_publish_data=True,
+            can_publish_sources=publish_sources,
             can_update_own_metadata=False,
         )
         return (

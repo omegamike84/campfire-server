@@ -1181,7 +1181,7 @@ def test_guest_passport_default_deny_zero_history_lockdown_and_suspension(
             assert stream_res.status_code == 403
             assert stream_res.json()["detail"] == "guest_stream_broadcast_forbidden"
 
-            # max_concurrent_guests=1 enforced for second guest from alpha.test
+            # max_concurrent_guests=1 enforced atomically at guest/enter for second guest
             alice2 = _register_user(ca, db_a, "alice2", role="member")
             p2 = ca.post(
                 "/api/v1/federation/passports",
@@ -1189,14 +1189,13 @@ def test_guest_passport_default_deny_zero_history_lockdown_and_suspension(
                 json={"target_domain": "beta.test"},
             ).json()["passport"]
             ex2 = cb.post("/api/v1/federation/guest/exchange", json={"passport": p2}).json()
+            assert ex2["allow_stream_broadcast"] is False
             g2_headers = {"Authorization": f"Bearer {ex2['access_token']}"}
-            assert (
-                cb.post(f"/api/v1/channels/{pub_id}/guest/enter", headers=g2_headers).status_code
-                == 200
+            enter2_res = cb.post(
+                f"/api/v1/channels/{pub_id}/guest/enter", headers=g2_headers
             )
-            assert (
-                cb.post(f"/api/v1/channels/{pub_id}/join", headers=g2_headers).status_code == 409
-            )
+            assert enter2_res.status_code == 409
+            assert enter2_res.json()["detail"] == "peer_guest_limit_reached"
 
             # One-click peer suspension evicts guests, deletes grants/envelopes, rotates CEK
             susp = cb.post(
@@ -1268,3 +1267,722 @@ def test_secret_key_rotation_reencrypts_federated_domain_rules(tmp_path: Path) -
             assert text_new == "Abuse reports"
     finally:
         db.dispose()
+
+
+def test_remediation_antispam_s2s_body_cap_and_malformed_dm(tmp_path: Path) -> None:
+    import json as _json
+
+    from campfire_server.federation.crypto import (
+        S2S_MAX_BODY_BYTES,
+        build_s2s_canonical_bytes,
+    )
+
+    mesh = _AsgiMeshFederationClient()
+    app_a, db_a, _, _, _ = _make_server(tmp_path, mesh, "alpha.test", "Alpha Camp")
+    app_b, db_b, ws_b, _, _ = _make_server(tmp_path, mesh, "beta.test", "Beta Camp")
+
+    try:
+        with TestClient(app_a) as ca, TestClient(app_b) as cb:
+            owner_a = _register_user(ca, db_a, "owner_a", role="owner")
+            alice = _register_user(ca, db_a, "alice", role="member")
+            owner_b = _register_user(cb, db_b, "owner_b", role="owner")
+            bob = _register_user(cb, db_b, "bob", role="member")
+            _peer_servers(ca, cb, owner_a, owner_b)
+
+            # Canonical signing rejects bad nonce, bad domain, and '|' in path
+            with pytest.raises(ValueError):
+                build_s2s_canonical_bytes(
+                    method="POST",
+                    path_with_query="/api/v1/federation/dm/deliver",
+                    origin_domain="alpha.test",
+                    target_domain="beta.test",
+                    timestamp=int(time.time()),
+                    nonce="bad nonce!",
+                    raw_body=b"{}",
+                )
+            with pytest.raises(ValueError):
+                build_s2s_canonical_bytes(
+                    method="POST",
+                    path_with_query="/api/v1/federation/dm/deliver?x=1|2",
+                    origin_domain="alpha.test",
+                    target_domain="beta.test",
+                    timestamp=int(time.time()),
+                    nonce="good_nonce_1234",
+                    raw_body=b"{}",
+                )
+
+            # Oversized S2S body (> 256 KiB) rejected with 413 BEFORE replay/sig
+            big_body = b"x" * (S2S_MAX_BODY_BYTES + 16)
+            big_hdrs = asyncio.run(
+                sign_s2s_request(
+                    server_sig_priv=app_a.state.server_identity.private_key,
+                    server_sig_fp_hex=app_a.state.server_sig_fingerprint_sha384,
+                    method="POST",
+                    path_with_query="/api/v1/federation/dm/deliver",
+                    origin_domain="alpha.test",
+                    target_domain="beta.test",
+                    raw_body=big_body,
+                    nonce="oversize_nonce_123",
+                )
+            )
+            assert (
+                cb.post(
+                    "/api/v1/federation/dm/deliver",
+                    headers={**big_hdrs, "Content-Type": "application/json"},
+                    content=big_body,
+                ).status_code
+                == 413
+            )
+
+            # Friend request leaves edge in pending_in on Beta / pending_out on Alpha
+            fr = ca.post(
+                "/api/v1/friends/request",
+                headers=alice["headers"],
+                json={"handle": "bob@beta.test"},
+            )
+            assert fr.status_code == 201
+
+            # create_or_get_dm MUST block pending_out (Alice) AND pending_in (Bob)
+            assert (
+                ca.post(
+                    "/api/v1/dms",
+                    headers=alice["headers"],
+                    json={"peer_handle": "bob@beta.test"},
+                ).status_code
+                == 403
+            )
+            assert (
+                cb.post(
+                    "/api/v1/dms",
+                    headers=bob["headers"],
+                    json={"peer_handle": "alice@alpha.test"},
+                ).status_code
+                == 403
+            )
+
+            # s2s_deliver_dm MUST reject pending_in on Beta with 403 friend_acceptance_required
+            pending_payload = _json.dumps(
+                {
+                    "kind": "message",
+                    "from_username": "alice",
+                    "from_domain": "alpha.test",
+                    "to_username": "bob",
+                    "id": str(uuid4()),
+                    "sender_device_id": str(alice["device_id"]),
+                    "epoch": 1,
+                }
+            ).encode()
+            p_hdrs = asyncio.run(
+                sign_s2s_request(
+                    server_sig_priv=app_a.state.server_identity.private_key,
+                    server_sig_fp_hex=app_a.state.server_sig_fingerprint_sha384,
+                    method="POST",
+                    path_with_query="/api/v1/federation/dm/deliver",
+                    origin_domain="alpha.test",
+                    target_domain="beta.test",
+                    raw_body=pending_payload,
+                    nonce="pending_dm_nonce_1",
+                )
+            )
+            pend_res = cb.post(
+                "/api/v1/federation/dm/deliver",
+                headers={**p_hdrs, "Content-Type": "application/json"},
+                content=pending_payload,
+            )
+            assert pend_res.status_code == 403
+            assert pend_res.json()["detail"] == "friend_acceptance_required"
+
+            # Accept friend request -> now malformed payloads return 400 (never 500)
+            assert (
+                cb.post(
+                    f"/api/v1/friends/{alice['user_id']}/accept",
+                    headers=bob["headers"],
+                ).status_code
+                == 200
+            )
+            for bad_idx, bad_obj in enumerate(
+                [
+                    {"from_username": "alice", "from_domain": "alpha.test", "to_username": "bob"},
+                    {
+                        "from_username": "alice",
+                        "from_domain": "alpha.test",
+                        "to_username": "bob",
+                        "id": "not-a-uuid",
+                        "sender_device_id": str(alice["device_id"]),
+                        "epoch": 1,
+                    },
+                    {
+                        "from_username": "alice",
+                        "from_domain": "alpha.test",
+                        "to_username": "bob",
+                        "id": str(uuid4()),
+                        "sender_device_id": str(alice["device_id"]),
+                        "epoch": 999,
+                    },
+                    {
+                        "kind": "cek_envelope",
+                        "from_username": "alice",
+                        "from_domain": "alpha.test",
+                        "to_username": "bob",
+                        "epoch": "not-an-int",
+                    },
+                ]
+            ):
+                raw = _json.dumps(bad_obj).encode()
+                hdrs = asyncio.run(
+                    sign_s2s_request(
+                        server_sig_priv=app_a.state.server_identity.private_key,
+                        server_sig_fp_hex=app_a.state.server_sig_fingerprint_sha384,
+                        method="POST",
+                        path_with_query="/api/v1/federation/dm/deliver",
+                        origin_domain="alpha.test",
+                        target_domain="beta.test",
+                        raw_body=raw,
+                        nonce=f"malformed_dm_nonce_{bad_idx}",
+                    )
+                )
+                r = cb.post(
+                    "/api/v1/federation/dm/deliver",
+                    headers={**hdrs, "Content-Type": "application/json"},
+                    content=raw,
+                )
+                assert r.status_code == 400, f"payload {bad_idx} got {r.status_code}: {r.text}"
+
+            # Valid DM CEK envelope delivery emits dm_thread_created + cek_envelope_available
+            dm_id = make_federated_dm_id("alice@alpha.test", "bob@beta.test")
+            dm_cek = secrets.token_bytes(32)
+            env_bob = _wrap_cek_envelope(
+                channel_id=dm_id,
+                epoch=1,
+                sender=alice,
+                recipient_device_id=bob["device_id"],
+                recipient_dk_kem_pub=bob["kem_kp"].public_key,
+                cek=dm_cek,
+            )
+            env_raw = _json.dumps(
+                {
+                    "kind": "cek_envelope",
+                    "dm_id": str(dm_id),
+                    "from_username": "alice",
+                    "from_domain": "alpha.test",
+                    "to_username": "bob",
+                    "epoch": 1,
+                    "sender_device_id": str(alice["device_id"]),
+                    "recipient_device_id": str(bob["device_id"]),
+                    "kem_ciphertext": env_bob["kem_ciphertext"],
+                    "wrapped_cek": env_bob["wrapped_cek"],
+                    "sender_sig": env_bob["sender_sig"],
+                }
+            ).encode()
+            env_hdrs = asyncio.run(
+                sign_s2s_request(
+                    server_sig_priv=app_a.state.server_identity.private_key,
+                    server_sig_fp_hex=app_a.state.server_sig_fingerprint_sha384,
+                    method="POST",
+                    path_with_query="/api/v1/federation/dm/deliver",
+                    origin_domain="alpha.test",
+                    target_domain="beta.test",
+                    raw_body=env_raw,
+                    nonce="valid_dm_env_nonce_1",
+                )
+            )
+            env_res = cb.post(
+                "/api/v1/federation/dm/deliver",
+                headers={**env_hdrs, "Content-Type": "application/json"},
+                content=env_raw,
+            )
+            assert env_res.status_code == 200, env_res.text
+            assert any(
+                uid == str(bob["user_id"]).lower() and evt == "dm_thread_created"
+                for uid, evt, _ in ws_b.user_events
+            )
+            assert any(
+                uid == str(bob["user_id"]).lower()
+                and evt == "cek_envelope_available"
+                and pld.get("channel_id") == str(dm_id)
+                for uid, evt, pld in ws_b.user_events
+            )
+
+            # Domain rule block prevents admin_add_peer
+            cb.put(
+                "/api/v1/admin/federation/domain-rules/gamma.test",
+                headers=owner_b["headers"],
+                json={"rule": "block", "reason": "blocked"},
+            )
+            assert (
+                cb.post(
+                    "/api/v1/admin/federation/peers",
+                    headers=owner_b["headers"],
+                    json={"domain": "gamma.test"},
+                ).status_code
+                == 403
+            )
+    finally:
+        db_a.dispose()
+        db_b.dispose()
+
+
+def test_remediation_well_known_origin_binding_and_discovery_cache(tmp_path: Path) -> None:
+    import json as _json
+
+    class _SpoofDiscoveryClient:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.wk_body: dict[str, Any] = {}
+            self.info_body: dict[str, Any] = {}
+
+        def register(self, domain: str, app: Any) -> None:
+            del domain, app
+
+        async def request(self, method: str, url: str, **kwargs: Any) -> FederationHttpResponse:
+            del method, kwargs
+            self.calls += 1
+            if url.endswith("/.well-known/campfire-server"):
+                return FederationHttpResponse(200, {}, _json.dumps(self.wk_body).encode())
+            return FederationHttpResponse(200, {}, _json.dumps(self.info_body).encode())
+
+    spoof = _SpoofDiscoveryClient()
+    kp = sig_keygen()
+    from campfire_server.pqc import PQC_SUITE_VERSION, sig_fingerprint_sha384
+
+    fp = sig_fingerprint_sha384(kp.public_key).hex()
+    spoof.wk_body = {
+        "domain": "gamma.test",
+        "api_base_url": "http://alpha.test",  # wrong host!
+        "pqc_suite_version": PQC_SUITE_VERSION,
+        "server_sig_fingerprint_sha384": fp,
+        "federation_enabled": True,
+    }
+    spoof.info_body = {
+        "home_domain": "gamma.test",
+        "federation_enabled": True,
+        "pqc_suite_version": PQC_SUITE_VERSION,
+        "server_sig_public_key": _b64(kp.public_key),
+        "server_sig_fingerprint_sha384": fp,
+        "community_name": "Gamma",
+    }
+
+    app_a, db_a, _, _, _ = _make_server(tmp_path, spoof, "alpha.test", "Alpha Camp")
+    try:
+        with TestClient(app_a) as ca:
+            owner_a = _register_user(ca, db_a, "owner_a", role="owner")
+            bad = ca.post(
+                "/api/v1/admin/federation/peers",
+                headers=owner_a["headers"],
+                json={"domain": "gamma.test"},
+            )
+            assert bad.status_code == 400
+            assert "host mismatch" in bad.json()["detail"]
+
+            # Fix api_base_url, break /api/v1/info home_domain
+            spoof.wk_body["api_base_url"] = "http://gamma.test"
+            spoof.info_body["home_domain"] = "wrong.test"
+            bad2 = ca.post(
+                "/api/v1/admin/federation/peers",
+                headers=owner_a["headers"],
+                json={"domain": "gamma.test"},
+            )
+            assert bad2.status_code == 400
+            assert "home_domain mismatch" in bad2.json()["detail"]
+
+            # Fix home_domain, disable federation_enabled in /api/v1/info
+            spoof.info_body["home_domain"] = "gamma.test"
+            spoof.info_body["federation_enabled"] = False
+            bad3 = ca.post(
+                "/api/v1/admin/federation/peers",
+                headers=owner_a["headers"],
+                json={"domain": "gamma.test"},
+            )
+            assert bad3.status_code == 403
+    finally:
+        db_a.dispose()
+
+
+def test_remediation_livekit_guest_grants_and_ssrf_ipv6() -> None:
+    import jwt as _jwt
+
+    from campfire_server.rooms.livekit_service import LiveKitService
+
+    cfg = Settings(
+        secret_key=secrets.token_hex(32),
+        livekit_api_key=TEST_LK_KEY,
+        livekit_api_secret=TEST_LK_SECRET,
+    )
+    lk = LiveKitService(cfg)
+    tok_restricted = lk.mint_join_token(
+        channel_id=uuid4(),
+        user_id=uuid4(),
+        device_id=uuid4(),
+        display_name="Guest",
+        ik_fingerprint="a" * 96,
+        role="guest",
+        is_guest=True,
+        allow_stream_broadcast=False,
+    )
+    claims_r = _jwt.decode(tok_restricted, options={"verify_signature": False})
+    assert claims_r["video"]["canPublishSources"] == ["microphone"]
+
+    tok_allowed = lk.mint_join_token(
+        channel_id=uuid4(),
+        user_id=uuid4(),
+        device_id=uuid4(),
+        display_name="Guest",
+        ik_fingerprint="a" * 96,
+        role="guest",
+        is_guest=True,
+        allow_stream_broadcast=True,
+    )
+    claims_a = _jwt.decode(tok_allowed, options={"verify_signature": False})
+    assert claims_a["video"].get("canPublishSources") is None
+
+    # SSRF rejects IPv6 zone IDs (%) and unwraps 6to4 (2002:7f00:0001:: -> 127.0.0.1)
+    for bad in (
+        "https://[fe80::1%25eth0]",
+        "https://[fe80::1%eth0]",
+        "https://[2002:7f00:0001::1]",
+        "https://[2002:a9fe:a9fe::1]",
+    ):
+        with pytest.raises(SsrfValidationError):
+            validate_and_resolve_federation_url(bad, resolve_dns=False)
+
+
+def test_remediation_guest_min_epoch_wakeup_eviction_and_device_sync(tmp_path: Path) -> None:
+    mesh = _AsgiMeshFederationClient()
+    app_a, db_a, _, _, _ = _make_server(tmp_path, mesh, "alpha.test", "Alpha Camp")
+    app_b, db_b, ws_b, lk_b, _ = _make_server(tmp_path, mesh, "beta.test", "Beta Camp")
+
+    try:
+        with TestClient(app_a) as ca, TestClient(app_b) as cb:
+            owner_a = _register_user(ca, db_a, "owner_a", role="owner")
+            alice = _register_user(ca, db_a, "alice", role="member")
+            owner_b = _register_user(cb, db_b, "owner_b", role="owner")
+            _peer_servers(
+                ca,
+                cb,
+                owner_a,
+                owner_b,
+                allow_campfires=True,
+                allow_text_channels=True,
+                allow_stream_broadcast=True,
+                max_concurrent_guests=4,
+            )
+
+            # Create two public campfire channels on Beta
+            ch1 = cb.post(
+                "/api/v1/channels",
+                headers=owner_b["headers"],
+                json={
+                    "name": "fire-one",
+                    "type": "campfire",
+                    "federation_access": "federated_public",
+                    "creator_device_id": str(owner_b["device_id"]),
+                },
+            ).json()
+            ch1_id = UUID(ch1["id"])
+            ch2 = cb.post(
+                "/api/v1/channels",
+                headers=owner_b["headers"],
+                json={
+                    "name": "fire-two",
+                    "type": "campfire",
+                    "federation_access": "federated_public",
+                    "creator_device_id": str(owner_b["device_id"]),
+                },
+            ).json()
+            ch2_id = UUID(ch2["id"])
+
+            # Post epoch-1 message + attachment in ch1 BEFORE guest enters
+            cek1 = secrets.token_bytes(32)
+            env1 = _wrap_cek_envelope(
+                channel_id=ch1_id,
+                epoch=1,
+                sender=owner_b,
+                recipient_device_id=owner_b["device_id"],
+                recipient_dk_kem_pub=owner_b["kem_kp"].public_key,
+                cek=cek1,
+            )
+            cb.post(
+                f"/api/v1/channels/{ch1_id}/envelopes",
+                headers=owner_b["headers"],
+                json={
+                    "epoch": 1,
+                    "sender_device_id": str(owner_b["device_id"]),
+                    "envelopes": [env1],
+                },
+            )
+            att_res = cb.post(
+                f"/api/v1/channels/{ch1_id}/attachments",
+                headers={**owner_b["headers"], "Content-Type": "application/octet-stream"},
+                content=b"encrypted-attachment-bytes",
+            )
+            assert att_res.status_code == 201
+            att_id = att_res.json()["attachment_id"]
+            msg1_id = uuid4()
+            mn, mc, ms = _sign_and_encrypt_message(
+                channel_id=ch1_id,
+                msg_id=msg1_id,
+                author=owner_b,
+                epoch=1,
+                cek=cek1,
+                plaintext=b"history-with-att",
+            )
+            assert (
+                cb.post(
+                    f"/api/v1/channels/{ch1_id}/messages",
+                    headers=owner_b["headers"],
+                    json={
+                        "id": str(msg1_id),
+                        "sender_device_id": str(owner_b["device_id"]),
+                        "epoch": 1,
+                        "nonce": mn,
+                        "ciphertext": mc,
+                        "sender_sig": ms,
+                        "attachment_ids": [att_id],
+                    },
+                ).status_code
+                == 201
+            )
+
+            # Scoped passport for ch1 only
+            p_res = ca.post(
+                "/api/v1/federation/passports",
+                headers=alice["headers"],
+                json={"target_domain": "beta.test", "channel_id": str(ch1_id)},
+            )
+            ex = cb.post(
+                "/api/v1/federation/guest/exchange",
+                json={"passport": p_res.json()["passport"]},
+            ).json()
+            assert ex["allow_stream_broadcast"] is True
+            assert [c["id"] for c in ex["accessible_channels"]] == [str(ch1_id)]
+            g_headers = {"Authorization": f"Bearer {ex['access_token']}"}
+
+            # Scoped passport blocks entering ch2
+            assert (
+                cb.post(f"/api/v1/channels/{ch2_id}/guest/enter", headers=g_headers).status_code
+                == 403
+            )
+
+            # Guest blocked from non-guest endpoints
+            assert cb.get("/api/v1/users", headers=g_headers).status_code == 403
+            assert cb.get("/api/v1/custom-rooms", headers=g_headers).status_code == 403
+            assert cb.get("/api/v1/emojis", headers=g_headers).status_code == 403
+            assert (
+                cb.get(f"/api/v1/channels/{ch1_id}/commands", headers=g_headers).status_code == 403
+            )
+
+            # Enter ch1 -> rotation needed -> WS grant deferred until envelope upload!
+            enter = cb.post(f"/api/v1/channels/{ch1_id}/guest/enter", headers=g_headers)
+            assert enter.status_code == 200
+            assert enter.json()["min_epoch"] == 2
+            assert enter.json()["cek_rotation_required"] is True
+            assert (
+                str(ch1_id).lower()
+                not in ws_b._guest_channel_grants.get(str(alice["user_id"]).lower(), set())
+            )
+
+            # Pre-grant epoch-1 attachment & reaction MUST be rejected with 403
+            assert (
+                cb.get(f"/api/v1/attachments/{att_id}", headers=g_headers).status_code == 403
+            )
+            assert (
+                cb.post(
+                    f"/api/v1/channels/{ch1_id}/messages/{msg1_id}/reactions",
+                    headers=g_headers,
+                    json={
+                        "reaction_slot_id": "a" * 32,
+                        "ciphertext_emoji": _b64(b"x" * 24),
+                        "nonce": _b64(secrets.token_bytes(12)),
+                        "epoch": 1,
+                    },
+                ).status_code
+                == 403
+            )
+
+            # Rotate to epoch 2 and upload envelope for Alice -> grants WS & emits wake-up!
+            assert (
+                cb.post(
+                    f"/api/v1/channels/{ch1_id}/epochs",
+                    headers=owner_b["headers"],
+                    json={
+                        "epoch": 2,
+                        "sender_device_id": str(owner_b["device_id"]),
+                        "rotation_reason": "guest_joined",
+                    },
+                ).status_code
+                == 201
+            )
+            cek2 = secrets.token_bytes(32)
+            env2 = _wrap_cek_envelope(
+                channel_id=ch1_id,
+                epoch=2,
+                sender=owner_b,
+                recipient_device_id=alice["device_id"],
+                recipient_dk_kem_pub=alice["kem_kp"].public_key,
+                cek=cek2,
+            )
+            assert (
+                cb.post(
+                    f"/api/v1/channels/{ch1_id}/envelopes",
+                    headers=owner_b["headers"],
+                    json={
+                        "epoch": 2,
+                        "sender_device_id": str(owner_b["device_id"]),
+                        "envelopes": [env2],
+                    },
+                ).status_code
+                == 201
+            )
+            assert (
+                str(ch1_id).lower()
+                in ws_b._guest_channel_grants.get(str(alice["user_id"]).lower(), set())
+            )
+            assert any(
+                uid == str(alice["user_id"]).lower()
+                and evt == "cek_envelope_available"
+                and pld.get("epoch") == 2
+                for uid, evt, pld in ws_b.user_events
+            )
+
+            # admin_ban_guest evicts LiveKit, revokes identity keys, blocks S2S friend request
+            assert (
+                cb.post(f"/api/v1/channels/{ch1_id}/join", headers=g_headers).status_code == 200
+            )
+            lk_b.removed_calls.clear()
+            ban = cb.post(
+                "/api/v1/admin/federation/guests/alice@alpha.test/ban",
+                headers=owner_b["headers"],
+            )
+            assert ban.status_code == 200
+            assert lk_b.removed_calls
+            from campfire_server.db.models import UserIdentityKey
+
+            with db_b.sync_session() as sb:
+                key_row = sb.execute(
+                    select(UserIdentityKey).where(UserIdentityKey.user_id == alice["user_id"])
+                ).scalar_one()
+                assert key_row.revoked_at is not None
+
+            # Banned remote user cannot re-register keys via upsert_shadow_user_and_keys
+            from campfire_server.federation.service import upsert_shadow_user_and_keys
+
+            async def _try_resurrect() -> None:
+                async with db_b.session_factory() as s:
+                    await upsert_shadow_user_and_keys(
+                        s,
+                        remote_user_id=alice["user_id"],
+                        remote_username="alice",
+                        remote_domain="alpha.test",
+                        display_name="Alice",
+                        devices=[
+                            {
+                                "device_id": str(alice["device_id"]),
+                                "ik_sig_pub": _b64(alice["sig_kp"].public_key),
+                                "dk_kem_pub": _b64(alice["kem_kp"].public_key),
+                                "device_self_sig": _b64(
+                                    sig_sign(
+                                        alice["sig_kp"].private_key,
+                                        build_device_self_sig_message(
+                                            alice["device_id"],
+                                            alice["sig_kp"].public_key,
+                                            alice["kem_kp"].public_key,
+                                        ),
+                                        domain_prefix=DEVICE_SELF_SIG_DOMAIN,
+                                    )
+                                ),
+                            }
+                        ],
+                    )
+                    await s.commit()
+
+            asyncio.run(_try_resurrect())
+            with db_b.sync_session() as sb:
+                key_row = sb.execute(
+                    select(UserIdentityKey).where(UserIdentityKey.user_id == alice["user_id"])
+                ).scalar_one()
+                assert key_row.revoked_at is not None
+
+            # Cross-channel max_concurrent_guests=1 on /join
+            cb.patch(
+                "/api/v1/admin/federation/peers/alpha.test",
+                headers=owner_b["headers"],
+                json={"max_concurrent_guests": 2},
+            )
+            bob_a = _register_user(ca, db_a, "bob_a", role="member")
+            carol_a = _register_user(ca, db_a, "carol_a", role="member")
+            pb = ca.post(
+                "/api/v1/federation/passports",
+                headers=bob_a["headers"],
+                json={"target_domain": "beta.test"},
+            ).json()["passport"]
+            pc = ca.post(
+                "/api/v1/federation/passports",
+                headers=carol_a["headers"],
+                json={"target_domain": "beta.test"},
+            ).json()["passport"]
+            tb = cb.post(
+                "/api/v1/federation/guest/exchange", json={"passport": pb}
+            ).json()["access_token"]
+            tc = cb.post(
+                "/api/v1/federation/guest/exchange", json={"passport": pc}
+            ).json()["access_token"]
+            hb = {"Authorization": f"Bearer {tb}"}
+            hc = {"Authorization": f"Bearer {tc}"}
+            assert cb.post(f"/api/v1/channels/{ch1_id}/guest/enter", headers=hb).status_code == 200
+            assert cb.post(f"/api/v1/channels/{ch2_id}/guest/enter", headers=hc).status_code == 200
+            # Lower cap to 1 -> bob_a stays, carol_a is evicted; both can't join simultaneously
+            cb.patch(
+                "/api/v1/admin/federation/peers/alpha.test",
+                headers=owner_b["headers"],
+                json={"max_concurrent_guests": 1},
+            )
+            assert cb.post(f"/api/v1/channels/{ch1_id}/join", headers=hb).status_code == 200
+            assert cb.post(f"/api/v1/channels/{ch2_id}/guest/enter", headers=hc).status_code == 409
+
+            # Remote device revocation propagation on full authoritative sync
+            from campfire_server.federation.service import fetch_and_sync_remote_user
+
+            # Unban alice on Beta & revoke alice's device on Alpha -> sync revokes shadow key
+            cb.delete(
+                "/api/v1/admin/federation/guests/alice@alpha.test/ban",
+                headers=owner_b["headers"],
+            )
+            with db_b.sync_session() as sb:
+                key_row = sb.execute(
+                    select(UserIdentityKey).where(UserIdentityKey.user_id == alice["user_id"])
+                ).scalar_one()
+                key_row.revoked_at = None
+                sb.commit()
+            # Simulate alice's device revoked on Alpha
+            with db_a.sync_session() as sa:
+                from datetime import UTC, datetime
+
+                ak = sa.execute(
+                    select(UserIdentityKey).where(UserIdentityKey.user_id == alice["user_id"])
+                ).scalar_one()
+                ak.revoked_at = datetime.now(UTC)
+                sa.commit()
+
+            from types import SimpleNamespace
+
+            fake_req = SimpleNamespace(app=app_b)
+
+            async def _sync_revoked() -> None:
+                async with db_b.session_factory() as s:
+                    await fetch_and_sync_remote_user(
+                        fake_req,  # type: ignore[arg-type]
+                        s,
+                        remote_username="alice",
+                        remote_domain="alpha.test",
+                    )
+                    await s.commit()
+
+            asyncio.run(_sync_revoked())
+            with db_b.sync_session() as sb:
+                key_row = sb.execute(
+                    select(UserIdentityKey).where(UserIdentityKey.user_id == alice["user_id"])
+                ).scalar_one()
+                assert key_row.revoked_at is not None
+    finally:
+        db_a.dispose()
+        db_b.dispose()

@@ -49,8 +49,11 @@ def _has_control_or_whitespace(value: str) -> bool:
 def _unwrap_ip(
     addr: ipaddress.IPv4Address | ipaddress.IPv6Address,
 ) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
-    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
-        return addr.ipv4_mapped
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.ipv4_mapped is not None:
+            return addr.ipv4_mapped
+        if addr.sixtofour is not None:
+            return addr.sixtofour
     return addr
 
 
@@ -120,11 +123,12 @@ def _parse_obfuscated_ipv4(host: str) -> ipaddress.IPv4Address | None:
 def _parse_literal_ip(
     host: str,
 ) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
-    candidate = host.split("%", 1)[0]
+    if "%" in host:
+        raise SsrfValidationError("Endpoint IP zone identifiers (%) are blocked")
     try:
-        return ipaddress.ip_address(candidate)
+        return ipaddress.ip_address(host)
     except ValueError:
-        return _parse_obfuscated_ipv4(candidate)
+        return _parse_obfuscated_ipv4(host)
 
 
 def is_host_in_ollama_allowlist(
@@ -196,6 +200,8 @@ def validate_and_resolve_provider_endpoint(
     norm_host = _normalize_hostname(raw_host)
     if not norm_host:
         raise SsrfValidationError("Endpoint URL must specify a valid hostname")
+    if "%" in norm_host:
+        raise SsrfValidationError("Endpoint URL must not contain zone identifiers (%)")
 
     norm_allowlist = {_normalize_hostname(h) for h in ollama_allowlist if _normalize_hostname(h)}
     is_allowlisted_ollama = (
@@ -352,6 +358,8 @@ def validate_and_resolve_federation_url(
     norm_host = _normalize_hostname(raw_host)
     if not norm_host:
         raise SsrfValidationError("Federation URL must specify a valid hostname")
+    if "%" in norm_host:
+        raise SsrfValidationError("Federation URL must not contain zone identifiers (%)")
 
     norm_allowlist = {_normalize_hostname(h) for h in allowlist if _normalize_hostname(h)}
     is_allowlisted = norm_host in norm_allowlist

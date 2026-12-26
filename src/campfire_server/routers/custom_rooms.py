@@ -45,6 +45,7 @@ from campfire_server.security.blobs import (
 )
 from campfire_server.security.deps import (
     AuthContext,
+    ensure_not_guest,
     get_current_auth,
     get_db,
     require_role,
@@ -193,7 +194,7 @@ async def list_custom_rooms(
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> list[CustomRoomPublic]:
-    del auth
+    ensure_not_guest(auth, "Guests cannot list custom room packs")
     rows = (
         await db.execute(select(CustomRoom).order_by(CustomRoom.scene_id.asc()))
     ).scalars().all()
@@ -461,7 +462,7 @@ async def get_custom_room_blob(
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> StreamingResponse:
-    del auth
+    ensure_not_guest(auth, "Guests cannot download custom room packs")
     row = (
         await db.execute(select(CustomRoom).where(CustomRoom.scene_id == scene_id))
     ).scalar_one_or_none()

@@ -29,6 +29,7 @@ from campfire_server.db.models import (
 from campfire_server.federation.service import (
     get_active_guest_grant,
     revoke_guest_channel_grant,
+    revoke_guest_grants_matching,
 )
 from campfire_server.rooms.livekit_service import (
     LIVEKIT_TOKEN_TTL_SECONDS,
@@ -286,6 +287,9 @@ async def join_channel(
     device_key = await require_active_device(db, auth.user.id, auth.device_id)
     is_guest = bool(auth.role == "guest" or auth.user.is_remote)
     home_domain = auth.user.home_domain.strip().lower()
+    guest_allow_stream = False
+    peer_max_guests: int | None = None
+    peer_guest_uuid_set: set[str] = set()
     if is_guest:
         grant = await get_active_guest_grant(db, auth.user.id, channel.id)
         if grant is None:
@@ -299,31 +303,17 @@ async def join_channel(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Peer server is no longer trusted",
             )
-        current_occupants = room_state.occupant_ids(channel.id)
-        if str(auth.user.id).lower() not in current_occupants:
-            occ_uuids: list[UUID] = []
-            for raw_uid in current_occupants:
-                try:
-                    occ_uuids.append(UUID(raw_uid))
-                except ValueError:
-                    continue
-            peer_guest_count = 0
-            if occ_uuids:
-                occ_rows = (
-                    await db.execute(
-                        select(User.id).where(
-                            User.id.in_(occ_uuids),
-                            User.is_remote.is_(True),
-                            User.home_domain == home_domain,
-                        )
-                    )
-                ).scalars().all()
-                peer_guest_count = len(occ_rows)
-            if peer_guest_count >= int(peer.max_concurrent_guests):
-                raise HTTPException(
-                    status_code=status.HTTP_409_CONFLICT,
-                    detail="peer_guest_limit_reached",
+        guest_allow_stream = bool(peer.allow_stream_broadcast)
+        peer_max_guests = int(peer.max_concurrent_guests)
+        peer_guest_rows = (
+            await db.execute(
+                select(User.id).where(
+                    User.is_remote.is_(True),
+                    User.home_domain == home_domain,
                 )
+            )
+        ).scalars().all()
+        peer_guest_uuid_set = {str(uid).lower() for uid in peer_guest_rows}
     avatar_recipe_str = _compact_avatar_recipe_json(
         payload.avatar_recipe if payload is not None else None
     )
@@ -347,12 +337,36 @@ async def join_channel(
     lk_service: LiveKitServiceProtocol = request.app.state.livekit_service
     ws_hub: AppWsHub = request.app.state.ws_hub
 
-    reserved = await room_state.reserve_slot(
-        ch_id,
-        user_id,
-        max_occupants,
-        ttl_s=DEFAULT_RESERVATION_TTL_S,
-    )
+    if is_guest and peer_max_guests is not None:
+        import asyncio as _asyncio
+
+        guest_cap_lock = getattr(request.app.state, "peer_guest_join_lock", None)
+        if guest_cap_lock is None:
+            guest_cap_lock = _asyncio.Lock()
+            request.app.state.peer_guest_join_lock = guest_cap_lock
+        async with guest_cap_lock:
+            active_across_all = room_state.all_active_occupant_ids()
+            user_key = str(user_id).lower()
+            if user_key not in active_across_all:
+                active_peer_guests = active_across_all & peer_guest_uuid_set
+                if len(active_peer_guests) >= peer_max_guests:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="peer_guest_limit_reached",
+                    )
+            reserved = await room_state.reserve_slot(
+                ch_id,
+                user_id,
+                max_occupants,
+                ttl_s=DEFAULT_RESERVATION_TTL_S,
+            )
+    else:
+        reserved = await room_state.reserve_slot(
+            ch_id,
+            user_id,
+            max_occupants,
+            ttl_s=DEFAULT_RESERVATION_TTL_S,
+        )
     await _broadcast_pruned_streams(room_state, ws_hub, ch_id, member_ids)
     if not reserved:
         raise HTTPException(
@@ -382,6 +396,7 @@ async def join_channel(
             toast_active=False,
             home_domain=home_domain,
             is_guest=is_guest,
+            allow_stream_broadcast=guest_allow_stream if is_guest else True,
             ttl_seconds=LIVEKIT_TOKEN_TTL_SECONDS,
         )
     except LiveKitNotConfiguredError as exc:
@@ -545,6 +560,14 @@ async def claim_seat(
     """Atomically claim a manifest-validated seat inside a channel."""
     ensure_not_bot(auth, "Bots cannot claim room seats")
     channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    if (
+        (auth.role == "guest" or auth.user.is_remote)
+        and await get_active_guest_grant(db, auth.user.id, channel.id) is None
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Active guest grant required to claim a seat",
+        )
     member_ids = await get_channel_member_ids(db, channel)
     ch_id = channel.id
     scene_id = channel.scene_id or "retro_forest_camp_2d_v1"
@@ -703,6 +726,14 @@ async def set_toast(
     """Set or clear the authoritative room-wide Toast/Announce state."""
     ensure_not_bot(auth, "Bots cannot trigger room toast announcements")
     channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    if (
+        (auth.role == "guest" or auth.user.is_remote)
+        and await get_active_guest_grant(db, auth.user.id, channel.id) is None
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Active guest grant required for toast",
+        )
     member_ids = await get_channel_member_ids(db, channel)
     ch_id = channel.id
     user_id = auth.user.id
@@ -838,7 +869,7 @@ async def kick_member(
             and target.recovery_salt is not None
             and target.recovery_auth_hash is not None
         )
-        if has_credentials:
+        if has_credentials or target.is_remote or target.is_bot:
             target.status = "banned"
         else:
             await db.execute(
@@ -891,13 +922,37 @@ async def kick_member(
                 ChannelMember.user_id == target_id,
             )
         )
-    if target.is_remote or target.role == "guest":
-        await revoke_guest_channel_grant(
-            db,
-            user_id=target_id,
-            channel=channel,
-            reason="guest_kicked",
-        )
+    target_is_guest = bool(target.is_remote or target.role == "guest")
+    if target_is_guest:
+        if payload.ban:
+            guest_plan = await revoke_guest_grants_matching(
+                db,
+                user_id=target_id,
+                revoke_sessions=True,
+                revoke_identity_keys=True,
+            )
+            seen_rot = {r_id for r_id, *_ in rotation_channels}
+            for g_ch_id, _ in guest_plan.affected_channels:
+                if g_ch_id not in seen_rot:
+                    g_ch = await db.get(Channel, g_ch_id)
+                    if g_ch is not None:
+                        rotation_channels.append(
+                            (
+                                g_ch.id,
+                                g_ch.is_private,
+                                g_ch.current_key_epoch,
+                                g_ch.type,
+                                g_ch.max_occupants,
+                            )
+                        )
+                        seen_rot.add(g_ch.id)
+        else:
+            await revoke_guest_channel_grant(
+                db,
+                user_id=target_id,
+                channel=channel,
+                reason="guest_kicked",
+            )
 
     await db.execute(
         update(Channel)
@@ -1061,7 +1116,12 @@ async def kick_member(
                 exclude_user_id=target_id,
             )
 
-    # 4. Close target's active App WebSocket connections.
+    # 4. Close target's active App WebSocket connections & revoke guest WS grants.
+    if target_is_guest:
+        if payload.ban:
+            ws_hub.clear_guest_channels(target_id)
+        else:
+            ws_hub.revoke_guest_channel(target_id, ch_id)
     await ws_hub.disconnect_user(
         target_id,
         code=4403,
@@ -1528,6 +1588,14 @@ async def bind_surface(
         extra_key=str(auth.user.id),
     )
     channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    if (
+        (auth.role == "guest" or auth.user.is_remote)
+        and await get_active_guest_grant(db, auth.user.id, channel.id) is None
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Active guest grant required to bind surfaces",
+        )
     if channel.type != "campfire":
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -1680,6 +1748,14 @@ async def unbind_surface(
         extra_key=str(auth.user.id),
     )
     channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    if (
+        (auth.role == "guest" or auth.user.is_remote)
+        and await get_active_guest_grant(db, auth.user.id, channel.id) is None
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Active guest grant required to unbind surfaces",
+        )
     if channel.type != "campfire":
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,

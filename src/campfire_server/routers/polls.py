@@ -471,7 +471,7 @@ async def vote_poll(
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> PollSummary:
-    ensure_not_guest(auth, "Guests cannot create polls")
+    ensure_not_guest(auth, "Guests cannot vote on polls")
     check_rate_limit(
         request,
         "poll_vote",

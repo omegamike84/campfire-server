@@ -60,15 +60,18 @@ from campfire_server.federation.crypto import (
 )
 from campfire_server.federation.service import (
     GUEST_GRANT_TTL_SECONDS,
+    GuestEvictionPlan,
     can_guest_access_channel,
     check_dm_domain_allowed,
     compute_guest_min_epoch,
     discover_and_verify_peer,
+    execute_guest_eviction_post_commit,
     fetch_and_sync_remote_user,
     flush_federation_outbox,
     list_guest_accessible_channels,
     revoke_all_peer_guests,
     revoke_guest_channel_grant,
+    revoke_guest_grants_matching,
     upsert_shadow_user_and_keys,
 )
 from campfire_server.pqc import (
@@ -101,6 +104,7 @@ from campfire_server.security.tokens import (
     b64_encode,
     create_access_token,
     decode_b64_bytes,
+    ensure_utc,
     hash_opaque_token,
 )
 from campfire_server.ws_hub import AppWsHub
@@ -115,6 +119,61 @@ DomainRuleType = Literal["allow", "block"]
 _MAX_CIPHERTEXT_BYTES = 64 * 1024
 _MIN_WRAPPED_CEK_BYTES = AES256GCM_NONCE_LEN + AES256GCM_TAG_LEN
 _MAX_WRAPPED_CEK_BYTES = 256
+_MAX_FEDERATED_EPOCH_JUMP = 16
+
+
+def _parse_required_uuid(body: dict[str, Any], field_name: str) -> UUID:
+    raw = body.get(field_name)
+    if raw is None or not str(raw).strip():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Missing required field '{field_name}'",
+        )
+    try:
+        return UUID(str(raw))
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid UUID for field '{field_name}'",
+        ) from exc
+
+
+def _parse_required_int(body: dict[str, Any], field_name: str) -> int:
+    raw = body.get(field_name)
+    if raw is None or isinstance(raw, bool):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Missing required integer field '{field_name}'",
+        )
+    try:
+        return int(raw)
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid integer for field '{field_name}'",
+        ) from exc
+
+
+def _parse_required_str(body: dict[str, Any], field_name: str) -> str:
+    raw = body.get(field_name)
+    if not isinstance(raw, str) or not raw.strip():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Missing required field '{field_name}'",
+        )
+    return raw.strip()
+
+
+def _get_guest_channel_scopes(app_state: Any) -> dict[str, tuple[UUID, datetime]]:
+    scopes = getattr(app_state, "guest_channel_scopes", None)
+    if scopes is None:
+        scopes = {}
+        app_state.guest_channel_scopes = scopes
+    now = datetime.now(UTC)
+    expired = [sid for sid, (_, exp) in scopes.items() if exp <= now]
+    for sid in expired:
+        scopes.pop(sid, None)
+    return scopes
 
 
 # ---------------------------------------------------------------------------
@@ -256,6 +315,7 @@ class GuestExchangeResponse(BaseModel):
     user: UserPublic
     device_id: UUID
     peer_domain: str
+    allow_stream_broadcast: bool = False
     accessible_channels: list[GuestChannelSummary]
 
 
@@ -537,9 +597,10 @@ async def s2s_receive_friend_request(
     raw_from_uid = body.get("from_user_id")
     raw_devices = body.get("devices")
     if raw_from_uid and isinstance(raw_devices, list):
+        from_uid = _parse_required_uuid(body, "from_user_id")
         remote_user = await upsert_shadow_user_and_keys(
             db,
-            remote_user_id=UUID(str(raw_from_uid)),
+            remote_user_id=from_uid,
             remote_username=from_username,
             remote_domain=from_domain,
             display_name=str(body.get("from_display_name") or from_username),
@@ -552,6 +613,12 @@ async def s2s_receive_friend_request(
             db,
             remote_username=from_username,
             remote_domain=from_domain,
+        )
+    if remote_user.is_banned or remote_user.status != "active":
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Sender account is banned on this server",
         )
 
     event_name = "friend_updated"
@@ -678,7 +745,7 @@ async def s2s_deliver_dm(
     from_handle = f"{from_username}@{from_domain}"
     recipient_handle = format_handle(recipient.username, local_domain)
 
-    # Check recipient blocklist & anti-spam gate (must be accepted or pending_in/out friend).
+    # Check recipient blocklist & strict anti-spam gate (must be accepted friend).
     edge = (
         await db.execute(
             select(Friendship).where(
@@ -692,7 +759,7 @@ async def s2s_deliver_dm(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Unable to deliver message to recipient",
         )
-    if edge is None or edge.status not in ("accepted", "pending_in", "pending_out"):
+    if edge is None or edge.status != "accepted":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="friend_acceptance_required",
@@ -702,9 +769,10 @@ async def s2s_deliver_dm(
     raw_from_uid = body.get("from_user_id")
     raw_devices = body.get("devices")
     if raw_from_uid and isinstance(raw_devices, list) and raw_devices:
+        from_uid = _parse_required_uuid(body, "from_user_id")
         author = await upsert_shadow_user_and_keys(
             db,
-            remote_user_id=UUID(str(raw_from_uid)),
+            remote_user_id=from_uid,
             remote_username=from_username,
             remote_domain=from_domain,
             display_name=str(body.get("from_display_name") or from_username),
@@ -718,64 +786,98 @@ async def s2s_deliver_dm(
             remote_username=from_username,
             remote_domain=from_domain,
         )
+    if author.is_banned or author.status != "active":
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Sender account is banned on this server",
+        )
 
     # Ensure deterministic federated 1:1 DM channel & thread exist.
     expected_dm_id = make_federated_dm_id(from_handle, recipient_handle)
     supplied_dm_id = body.get("dm_id") or body.get("channel_id")
-    if supplied_dm_id is not None and UUID(str(supplied_dm_id)) != expected_dm_id:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Federated dm_id does not match deterministic pair UUID",
-        )
+    if supplied_dm_id is not None:
+        try:
+            parsed_dm_id = UUID(str(supplied_dm_id))
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid UUID for dm_id",
+            ) from exc
+        if parsed_dm_id != expected_dm_id:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Federated dm_id does not match deterministic pair UUID",
+            )
     pair_key = make_federated_dm_pair_key(from_handle, recipient_handle)
     channel = await db.get(Channel, expected_dm_id)
-    if channel is None:
+    current_dm_epoch = int(channel.current_key_epoch) if channel is not None else 1
+    recipient_id = recipient.id
+    author_id = author.id
+
+    async def _ensure_dm_channel() -> tuple[Channel, bool]:
+        existing_ch = await db.get(Channel, expected_dm_id)
+        if existing_ch is not None:
+            return existing_ch, False
         short = pair_key.replace(":", "")[:12]
-        channel = Channel(
-            id=expected_dm_id,
-            name=f"dm-{short}",
-            type="dm",
-            position=0,
-            is_private=True,
-            federation_access="local_only",
-            current_key_epoch=1,
-            max_occupants=2,
-        )
-        db.add(channel)
-        await db.flush()
-        db.add(ChannelMember(channel_id=expected_dm_id, user_id=recipient.id))
-        db.add(ChannelMember(channel_id=expected_dm_id, user_id=author.id))
-        db.add(DmThread(id=expected_dm_id, pair_key=pair_key, is_group=False))
-        await db.flush()
-        db.add(
-            DmParticipant(
-                dm_thread_id=expected_dm_id, user_id=recipient.id, peer_handle=from_handle
+        try:
+            new_ch = Channel(
+                id=expected_dm_id,
+                name=f"dm-{short}",
+                type="dm",
+                position=0,
+                is_private=True,
+                federation_access="local_only",
+                current_key_epoch=1,
+                max_occupants=2,
             )
-        )
-        db.add(
-            DmParticipant(
-                dm_thread_id=expected_dm_id, user_id=author.id, peer_handle=recipient_handle
+            db.add(new_ch)
+            await db.flush()
+            db.add(ChannelMember(channel_id=expected_dm_id, user_id=recipient_id))
+            db.add(ChannelMember(channel_id=expected_dm_id, user_id=author_id))
+            db.add(DmThread(id=expected_dm_id, pair_key=pair_key, is_group=False))
+            await db.flush()
+            db.add(
+                DmParticipant(
+                    dm_thread_id=expected_dm_id, user_id=recipient_id, peer_handle=from_handle
+                )
             )
-        )
-        await db.flush()
+            db.add(
+                DmParticipant(
+                    dm_thread_id=expected_dm_id, user_id=author_id, peer_handle=recipient_handle
+                )
+            )
+            await db.commit()
+            return new_ch, True
+        except IntegrityError:
+            await db.rollback()
+            recovered = await db.get(Channel, expected_dm_id)
+            if recovered is None:
+                raise
+            return recovered, False
 
     if delivery_kind == "cek_envelope":
-        epoch = int(body["epoch"])
-        sender_device_id = UUID(str(body["sender_device_id"]))
-        recipient_device_id = UUID(str(body["recipient_device_id"]))
+        epoch = _parse_required_int(body, "epoch")
+        if epoch < 1 or epoch > current_dm_epoch + _MAX_FEDERATED_EPOCH_JUMP:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Federated envelope epoch out of allowed range",
+            )
+        sender_device_id = _parse_required_uuid(body, "sender_device_id")
+        recipient_device_id = _parse_required_uuid(body, "recipient_device_id")
         kem_ct = decode_b64_bytes(
-            str(body["kem_ciphertext"]),
+            _parse_required_str(body, "kem_ciphertext"),
             field_name="kem_ciphertext",
             exact_len=HYBRID_KEM_CT_LEN,
         )
         wrapped_cek = decode_b64_bytes(
-            str(body["wrapped_cek"]),
+            _parse_required_str(body, "wrapped_cek"),
             field_name="wrapped_cek",
             min_len=_MIN_WRAPPED_CEK_BYTES,
             max_len=_MAX_WRAPPED_CEK_BYTES,
         )
         sender_sig = decode_b64_bytes(
-            str(body["sender_sig"]),
+            _parse_required_str(body, "sender_sig"),
             field_name="sender_sig",
             exact_len=HYBRID_SIG_LEN,
         )
@@ -843,6 +945,7 @@ async def s2s_deliver_dm(
                 detail="Invalid hybrid sender_sig over CEK envelope",
             )
 
+        channel, newly_created_dm = await _ensure_dm_channel()
         if epoch > channel.current_key_epoch:
             channel.current_key_epoch = epoch
         epoch_row = await db.get(ChannelKeyEpoch, (expected_dm_id, epoch))
@@ -874,33 +977,73 @@ async def s2s_deliver_dm(
                 sender_sig=sender_sig,
             )
         )
+        recipient_id = recipient.id
         await db.commit()
+        dm_summary_payload: dict[str, Any] | None = None
+        if newly_created_dm:
+            from campfire_server.routers.dms import _load_dm_summary_for_user
+
+            ws_hub_local: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
+            dm_summary_payload = (
+                await _load_dm_summary_for_user(db, expected_dm_id, recipient_id, ws_hub_local)
+            ).model_dump(mode="json")
+        await db.close()
+
+        ws_hub_env: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
+        if ws_hub_env is not None:
+            if dm_summary_payload is not None:
+                await ws_hub_env.send_to_user(
+                    recipient_id, "dm_thread_created", dm_summary_payload
+                )
+            await ws_hub_env.send_to_user(
+                recipient_id,
+                "cek_envelope_available",
+                {"channel_id": str(expected_dm_id), "epoch": epoch},
+            )
         return {"ok": True, "duplicate": False, "kind": "cek_envelope"}
 
     # Standard encrypted message delivery.
-    msg_id = UUID(str(body["id"]))
+    msg_id = _parse_required_uuid(body, "id")
     existing_msg = await db.get(Message, msg_id)
     if existing_msg is not None:
+        if existing_msg.channel_id != expected_dm_id:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Message ID is already assigned to another channel",
+            )
         return {"ok": True, "duplicate": True, "id": str(msg_id)}
 
-    sender_device_id = UUID(str(body["sender_device_id"]))
-    epoch = int(body["epoch"])
-    reply_to_id = UUID(str(body["reply_to_id"])) if body.get("reply_to_id") else None
+    sender_device_id = _parse_required_uuid(body, "sender_device_id")
+    epoch = _parse_required_int(body, "epoch")
+    if epoch < 1 or epoch > current_dm_epoch + _MAX_FEDERATED_EPOCH_JUMP:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Federated message epoch out of allowed range",
+        )
+    reply_to_id: UUID | None = None
+    if body.get("reply_to_id") is not None and str(body.get("reply_to_id")).strip():
+        try:
+            reply_to_id = UUID(str(body["reply_to_id"]))
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid UUID for reply_to_id",
+            ) from exc
     message_type: MessageType = (
         body.get("message_type") if body.get("message_type") in ("default", "poll", "system")
         else "default"
     )
     nonce = decode_b64_bytes(
-        str(body["nonce"]), field_name="nonce", exact_len=AES256GCM_NONCE_LEN
+        _parse_required_str(body, "nonce"), field_name="nonce", exact_len=AES256GCM_NONCE_LEN
     )
     ciphertext = decode_b64_bytes(
-        str(body["ciphertext"]),
+        _parse_required_str(body, "ciphertext"),
         field_name="ciphertext",
         min_len=AES256GCM_TAG_LEN,
         max_len=_MAX_CIPHERTEXT_BYTES,
     )
     sender_sig = decode_b64_bytes(
-        str(body["sender_sig"]), field_name="sender_sig", exact_len=HYBRID_SIG_LEN
+        _parse_required_str(body, "sender_sig"), field_name="sender_sig", exact_len=HYBRID_SIG_LEN
     )
 
     sender_key = (
@@ -952,6 +1095,7 @@ async def s2s_deliver_dm(
             detail="Invalid hybrid sender_sig over federated DM message",
         )
 
+    channel, newly_created_dm = await _ensure_dm_channel()
     now = datetime.now(UTC)
     if epoch > channel.current_key_epoch:
         channel.current_key_epoch = epoch
@@ -1018,10 +1162,20 @@ async def s2s_deliver_dm(
         "attachments": [],
     }
     recipient_id = recipient.id
+    dm_summary_payload = None
+    if newly_created_dm:
+        from campfire_server.routers.dms import _load_dm_summary_for_user
+
+        ws_hub_local = getattr(request.app.state, "ws_hub", None)
+        dm_summary_payload = (
+            await _load_dm_summary_for_user(db, expected_dm_id, recipient_id, ws_hub_local)
+        ).model_dump(mode="json")
     await db.close()
 
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
     if ws_hub is not None:
+        if dm_summary_payload is not None:
+            await ws_hub.send_to_user(recipient_id, "dm_thread_created", dm_summary_payload)
         await ws_hub.send_to_user(recipient_id, "message_created", ws_payload)
 
     return {"ok": True, "duplicate": False, "id": str(msg_id), "dm_id": str(expected_dm_id)}
@@ -1202,13 +1356,29 @@ async def exchange_guest_passport(
         peer_sig_public_key=peer.server_sig_public_key,
         expected_kid=peer.fingerprint_sha384,
     )
+    verified_iss = str(verified_claims.get("iss") or "").strip().lower()
+    if verified_iss != iss_domain:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Guest passport issuer mismatch",
+        )
+    passport_channel_id: UUID | None = None
+    raw_passport_ch = verified_claims.get("channel_id")
+    if raw_passport_ch is not None and str(raw_passport_ch).strip():
+        try:
+            passport_channel_id = UUID(str(raw_passport_ch))
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Malformed guest passport channel_id claim",
+            ) from exc
 
     # Atomic jti replay rejection.
     passport_jti = str(verified_claims["jti"]).strip()
     db.add(
         FederationReplayNonce(
             origin_domain=f"passport:{iss_domain}",
-            nonce=passport_jti[:128],
+            nonce=passport_jti,
             expires_at=datetime.now(UTC) + timedelta(seconds=S2S_NONCE_TTL_SECONDS),
         )
     )
@@ -1265,6 +1435,10 @@ async def exchange_guest_passport(
     db.add(session)
     await db.commit()
 
+    if passport_channel_id is not None:
+        scopes = _get_guest_channel_scopes(request.app.state)
+        scopes[str(session.id).lower()] = (passport_channel_id, expires_at)
+
     access_ttl = min(cfg.jwt_access_ttl_seconds, GUEST_GRANT_TTL_SECONDS)
     access_token, _jti = create_access_token(
         secret_key_bytes=cfg.secret_key_bytes,
@@ -1276,6 +1450,8 @@ async def exchange_guest_passport(
     )
 
     accessible = await list_guest_accessible_channels(db, guest_user)
+    if passport_channel_id is not None:
+        accessible = [ch for ch in accessible if ch.id == passport_channel_id]
     return GuestExchangeResponse(
         access_token=access_token,
         expires_in_seconds=access_ttl,
@@ -1295,6 +1471,7 @@ async def exchange_guest_passport(
         ),
         device_id=device_id,
         peer_domain=iss_domain,
+        allow_stream_broadcast=bool(peer.allow_stream_broadcast),
         accessible_channels=[
             GuestChannelSummary(
                 id=ch.id,
@@ -1326,20 +1503,61 @@ async def guest_enter_channel(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Only federated guests may call guest/enter",
         )
-    channel = await db.get(Channel, channel_id)
+    # Enforce optional passport channel_id scoping.
+    scopes = _get_guest_channel_scopes(request.app.state)
+    scope_entry = scopes.get(str(auth.session_id).lower()) if auth.session_id else None
+    if scope_entry is not None and scope_entry[0] != channel_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="passport_channel_scope_mismatch",
+        )
+
+    channel = (
+        await db.execute(
+            select(Channel).where(Channel.id == channel_id).with_for_update()
+        )
+    ).scalar_one_or_none()
     if channel is None or channel.type == "dm":
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Channel not found",
         )
-    if not await can_guest_access_channel(db, auth.user, channel):
+    guest_domain = auth.user.home_domain.lower()
+    peer = (
+        await db.execute(
+            select(FederatedPeer).where(FederatedPeer.domain == guest_domain).with_for_update()
+        )
+    ).scalar_one_or_none()
+    if not await can_guest_access_channel(db, auth.user, channel, peer=peer):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Guest access to this channel is not permitted",
         )
+    assert peer is not None
 
     now = datetime.now(UTC)
     expires_at = now + timedelta(seconds=GUEST_GRANT_TTL_SECONDS)
+
+    # Atomic max_concurrent_guests enforcement across distinct active guests from peer_domain.
+    active_peer_grants = (
+        await db.execute(
+            select(FederatedGuestGrant.user_id, FederatedGuestGrant.expires_at).where(
+                FederatedGuestGrant.peer_domain == guest_domain,
+            )
+        )
+    ).all()
+    active_peer_user_ids = {
+        uid for uid, exp in active_peer_grants if ensure_utc(exp) > now
+    }
+    if (
+        auth.user.id not in active_peer_user_ids
+        and len(active_peer_user_ids) >= int(peer.max_concurrent_guests)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="peer_guest_limit_reached",
+        )
+
     min_epoch = await compute_guest_min_epoch(db, channel)
     rotation_needed = min_epoch > int(channel.current_key_epoch)
 
@@ -1348,7 +1566,7 @@ async def guest_enter_channel(
         grant = FederatedGuestGrant(
             user_id=auth.user.id,
             channel_id=channel.id,
-            peer_domain=auth.user.home_domain.lower(),
+            peer_domain=guest_domain,
             min_epoch=min_epoch,
             granted_at=now,
             expires_at=expires_at,
@@ -1367,14 +1585,17 @@ async def guest_enter_channel(
     current_epoch = int(channel.current_key_epoch)
     guest_uid = auth.user.id
     guest_handle = format_user_handle(auth.user)
-    guest_domain = auth.user.home_domain.lower()
     guest_display = auth.user.display_name
     await db.commit()
     await db.close()
 
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
     if ws_hub is not None:
-        ws_hub.grant_guest_channel(guest_uid, ch_id, home_domain=guest_domain)
+        # Defer WS channel grant when CEK rotation is pending so the guest cannot
+        # receive pre-rotation epoch messages; upload_cek_envelopes grants WS access
+        # as soon as the new epoch envelopes are stored.
+        if not rotation_needed:
+            ws_hub.grant_guest_channel(guest_uid, ch_id, home_domain=guest_domain)
         await ws_hub.broadcast_channel(
             ch_id,
             None,
@@ -1515,6 +1736,7 @@ async def get_federation_settings(
 )
 async def patch_federation_settings(
     payload: FederationSettingsPatch,
+    request: Request,
     _auth: AuthContext = Depends(require_role("owner", "admin")),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> FederationSettingsPublic:
@@ -1525,16 +1747,32 @@ async def patch_federation_settings(
             detail="Server settings not initialized",
         )
     fields = payload.model_fields_set
+    eviction_plan: GuestEvictionPlan | None = None
     if "federation_enabled" in fields and payload.federation_enabled is not None:
+        was_enabled = bool(server_cfg.federation_enabled)
         server_cfg.federation_enabled = payload.federation_enabled
+        if was_enabled and not payload.federation_enabled:
+            eviction_plan = await revoke_guest_grants_matching(
+                db,
+                revoke_sessions=True,
+            )
     if "dm_federation_policy" in fields and payload.dm_federation_policy is not None:
         server_cfg.dm_federation_policy = payload.dm_federation_policy
     await db.commit()
     await db.refresh(server_cfg)
-    return FederationSettingsPublic(
+    out = FederationSettingsPublic(
         federation_enabled=bool(server_cfg.federation_enabled),
         dm_federation_policy=server_cfg.dm_federation_policy,  # type: ignore[arg-type]
     )
+    if eviction_plan is not None:
+        await db.close()
+        await execute_guest_eviction_post_commit(
+            request.app.state,
+            eviction_plan,
+            reason="federation_disabled",
+            disconnect_users=True,
+        )
+    return out
 
 
 @router.get("/api/v1/admin/federation/peers", response_model=list[PeerPublic])
@@ -1571,11 +1809,18 @@ async def admin_add_peer(
             status_code=status.HTTP_409_CONFLICT,
             detail="Peer already exists",
         )
+    domain_rule = await db.get(FederatedDomainRule, norm_domain)
+    if domain_rule is not None and domain_rule.rule == "block":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Domain is blocked by a domain rule; remove the block before peering",
+        )
 
     discovered = await discover_and_verify_peer(
         request,
         domain=norm_domain,
         base_url=payload.base_url,
+        use_cache=False,
     )
     if payload.expected_fingerprint_sha384 is not None and not hmac.compare_digest(
         payload.expected_fingerprint_sha384.strip().lower(),
@@ -1615,7 +1860,14 @@ async def admin_add_peer(
             ),
         )
     )
-    await db.commit()
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Peer already exists",
+        ) from exc
     await db.refresh(peer)
     return _peer_to_public(peer)
 
@@ -1624,6 +1876,7 @@ async def admin_add_peer(
 async def admin_update_peer(
     domain: str,
     payload: UpdatePeerRequest,
+    request: Request,
     _auth: AuthContext = Depends(require_role("owner", "admin")),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> PeerPublic:
@@ -1635,18 +1888,93 @@ async def admin_update_peer(
             detail="Peer not found",
         )
     fields = payload.model_fields_set
+    disabled_types: list[str] = []
+    lowered_cap: int | None = None
+    stream_broadcast_revoked = False
+
     if "allow_campfires" in fields and payload.allow_campfires is not None:
+        if peer.allow_campfires and not payload.allow_campfires:
+            disabled_types.extend(("campfire", "video"))
         peer.allow_campfires = payload.allow_campfires
     if "allow_text_channels" in fields and payload.allow_text_channels is not None:
+        if peer.allow_text_channels and not payload.allow_text_channels:
+            disabled_types.append("text")
         peer.allow_text_channels = payload.allow_text_channels
     if "allow_stream_broadcast" in fields and payload.allow_stream_broadcast is not None:
+        if peer.allow_stream_broadcast and not payload.allow_stream_broadcast:
+            stream_broadcast_revoked = True
         peer.allow_stream_broadcast = payload.allow_stream_broadcast
     if "max_concurrent_guests" in fields and payload.max_concurrent_guests is not None:
+        if payload.max_concurrent_guests < int(peer.max_concurrent_guests):
+            lowered_cap = int(payload.max_concurrent_guests)
         peer.max_concurrent_guests = payload.max_concurrent_guests
     peer.updated_at = datetime.now(UTC)
+
+    eviction_plans: list[GuestEvictionPlan] = []
+    if disabled_types:
+        eviction_plans.append(
+            await revoke_guest_grants_matching(
+                db,
+                peer_domain=norm_domain,
+                channel_types=tuple(disabled_types),
+            )
+        )
+    if lowered_cap is not None:
+        eviction_plans.append(
+            await revoke_guest_grants_matching(
+                db,
+                peer_domain=norm_domain,
+                keep_latest_n_for_peer=lowered_cap,
+            )
+        )
     await db.commit()
     await db.refresh(peer)
-    return _peer_to_public(peer)
+    out = _peer_to_public(peer)
+
+    streaming_peer_uids: list[tuple[UUID, UUID]] = []
+    if stream_broadcast_revoked:
+        room_state: RoomStateManager | None = getattr(request.app.state, "room_state", None)
+        if room_state is not None:
+            peer_uids = (
+                await db.execute(
+                    select(User.id).where(
+                        User.is_remote.is_(True),
+                        User.home_domain == norm_domain,
+                    )
+                )
+            ).scalars().all()
+            for puid in peer_uids:
+                for ch_str in room_state.active_channel_ids_for_user(puid):
+                    try:
+                        streaming_peer_uids.append((UUID(ch_str), puid))
+                    except ValueError:
+                        continue
+    await db.close()
+
+    for plan in eviction_plans:
+        if plan.affected_channels or plan.revoked_user_ids:
+            await execute_guest_eviction_post_commit(
+                request.app.state,
+                plan,
+                reason="peer_policy_updated",
+            )
+    if stream_broadcast_revoked and streaming_peer_uids:
+        lk_service: LiveKitServiceProtocol | None = getattr(
+            request.app.state, "livekit_service", None
+        )
+        room_state = getattr(request.app.state, "room_state", None)
+        for ch_id, puid in streaming_peer_uids:
+            if lk_service is not None:
+                try:
+                    await lk_service.remove_participant(build_room_name(ch_id), str(puid).lower())
+                except Exception as exc:
+                    logger.warning(
+                        "failed removing peer guest after stream broadcast revoked",
+                        extra={"error": type(exc).__name__},
+                    )
+            if room_state is not None:
+                await room_state.mark_left(ch_id, puid)
+    return out
 
 
 async def _evict_peer_guests_post_commit(
@@ -1954,6 +2282,7 @@ async def admin_get_channel_federation_peers(
 async def admin_put_channel_federation_peers(
     channel_id: UUID,
     payload: ChannelFederationPeersBody,
+    request: Request,
     _auth: AuthContext = Depends(require_role("owner", "admin")),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> ChannelFederationPeersPublic:
@@ -1988,12 +2317,28 @@ async def admin_put_channel_federation_peers(
     )
     for dom in norm_domains:
         db.add(ChannelFederationPeer(channel_id=channel_id, peer_domain=dom))
+
+    eviction_plan: GuestEvictionPlan | None = None
+    if channel.federation_access == "federated_allowlist":
+        eviction_plan = await revoke_guest_grants_matching(
+            db,
+            channel=channel,
+            exclude_peer_domains=set(norm_domains),
+        )
     await db.commit()
-    return ChannelFederationPeersPublic(
+    out = ChannelFederationPeersPublic(
         channel_id=channel.id,
         federation_access=channel.federation_access,
         peer_domains=norm_domains,
     )
+    if eviction_plan is not None and eviction_plan.affected_channels:
+        await db.close()
+        await execute_guest_eviction_post_commit(
+            request.app.state,
+            eviction_plan,
+            reason="channel_allowlist_updated",
+        )
+    return out
 
 
 @router.post("/api/v1/admin/federation/guests/{handle}/ban")
@@ -2021,25 +2366,12 @@ async def admin_ban_guest(
         )
     guest.is_banned = True
     guest.status = "banned"
-    now = datetime.now(UTC)
-    await db.execute(
-        update(Session)
-        .where(Session.user_id == guest.id, Session.revoked_at.is_(None))
-        .values(revoked_at=now)
+    eviction_plan = await revoke_guest_grants_matching(
+        db,
+        user_id=guest.id,
+        revoke_sessions=True,
+        revoke_identity_keys=True,
     )
-    grants = (
-        await db.execute(
-            select(FederatedGuestGrant).where(FederatedGuestGrant.user_id == guest.id)
-        )
-    ).scalars().all()
-    affected: list[tuple[UUID, int]] = []
-    for g in grants:
-        ch = await db.get(Channel, g.channel_id)
-        if ch is not None:
-            await revoke_guest_channel_grant(
-                db, user_id=guest.id, channel=ch, reason="guest_kicked"
-            )
-            affected.append((ch.id, int(ch.current_key_epoch)))
     db.add(
         ModerationLog(
             id=uuid4(),
@@ -2055,25 +2387,13 @@ async def admin_ban_guest(
     await db.commit()
     await db.close()
 
-    ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
-    if ws_hub is not None:
-        ws_hub.clear_guest_channels(guest_id)
-        await ws_hub.disconnect_user(guest_id, code=4403, reason="banned")
-        for ch_id, cur_epoch in affected:
-            await ws_hub.broadcast_channel(
-                ch_id,
-                None,
-                "cek_rotation_required",
-                {
-                    "channel_id": str(ch_id),
-                    "current_epoch": cur_epoch,
-                    "next_epoch": cur_epoch + 1,
-                    "reason": "guest_kicked",
-                    "excluded_user_id": str(guest_id),
-                    "excluded_device_id": None,
-                },
-                exclude_user_id=guest_id,
-            )
+    await execute_guest_eviction_post_commit(
+        request.app.state,
+        eviction_plan,
+        reason="guest_kicked",
+        disconnect_users=True,
+        excluded_user_id=guest_id,
+    )
     return {"ok": True, "user_id": str(guest_id), "banned": True}
 
 
@@ -2141,15 +2461,37 @@ async def admin_list_outbox(
 @router.post("/api/v1/admin/federation/outbox/retry", response_model=OutboxRetryResponse)
 async def admin_retry_outbox(
     request: Request,
+    include_permanent: bool = False,
     _auth: AuthContext = Depends(require_role("owner", "admin")),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> OutboxRetryResponse:
     now = datetime.now(UTC)
-    await db.execute(
-        update(FederationDmOutbox)
-        .where(FederationDmOutbox.status.in_(("pending", "failed")))
-        .values(status="pending", next_attempt_at=now, attempts=0)
-    )
+    if include_permanent:
+        await db.execute(
+            update(FederationDmOutbox)
+            .where(FederationDmOutbox.status.in_(("pending", "failed")))
+            .values(status="pending", next_attempt_at=now, attempts=0)
+        )
+    else:
+        failed_rows = (
+            await db.execute(
+                select(FederationDmOutbox).where(
+                    FederationDmOutbox.status.in_(("pending", "failed"))
+                )
+            )
+        ).scalars().all()
+        for row in failed_rows:
+            err = row.last_error or ""
+            is_permanent_4xx = (
+                row.status == "failed"
+                and err.startswith("HTTP 4")
+                and not err.startswith(("HTTP 408", "HTTP 429"))
+            )
+            if is_permanent_4xx:
+                continue
+            row.status = "pending"
+            row.next_attempt_at = now
+            row.attempts = 0
     await db.commit()
     await db.close()
 

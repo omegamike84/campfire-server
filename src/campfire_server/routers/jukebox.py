@@ -22,6 +22,7 @@ from campfire_server.db.models import (
     ChannelMember,
     CustomJukeboxTrack,
 )
+from campfire_server.federation.service import list_guest_accessible_channels
 from campfire_server.pqc import (
     AES256GCM_NONCE_LEN,
     AES256GCM_TAG_LEN,
@@ -175,6 +176,16 @@ async def list_jukebox_tracks(
                     CustomJukeboxTrack.channel_id.in_(granted_ids),
                 )
             )
+            .order_by(CustomJukeboxTrack.created_at.asc(), CustomJukeboxTrack.id.asc())
+        )
+    elif auth.role == "guest" or auth.user.is_remote:
+        guest_channels = await list_guest_accessible_channels(db, auth.user)
+        if not guest_channels:
+            return []
+        allowed_ids = [ch.id for ch in guest_channels]
+        stmt = (
+            select(CustomJukeboxTrack)
+            .where(CustomJukeboxTrack.channel_id.in_(allowed_ids))
             .order_by(CustomJukeboxTrack.created_at.asc(), CustomJukeboxTrack.id.asc())
         )
     else:
@@ -429,6 +440,11 @@ async def get_jukebox_track_blob(
             row.channel_id,
             auth.user.id,
             is_bot=bool(auth.user.is_bot or auth.is_bot_token),
+        )
+    elif auth.role == "guest" or auth.user.is_remote:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Guests cannot download global jukebox tracks",
         )
     cfg: Settings = request.app.state.settings
     blob_path = resolve_safe_upload_path(cfg.uploads_dir, row.storage_uuid_path)

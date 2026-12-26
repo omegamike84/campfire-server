@@ -135,6 +135,7 @@ async def list_users(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> list[UserDirectoryWithPresence]:
     """List active, non-deleted, non-banned users on this server with live presence."""
+    ensure_not_guest(auth, "Guests cannot list the server user directory")
     rows = (
         await db.execute(
             select(User)

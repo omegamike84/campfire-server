@@ -37,7 +37,13 @@ from campfire_server.routers.channels import (
     ensure_channel_access,
 )
 from campfire_server.routers.schemas import AiAgentBadgePublic
-from campfire_server.security.deps import AuthContext, get_current_auth, get_db, require_role
+from campfire_server.security.deps import (
+    AuthContext,
+    ensure_not_guest,
+    get_current_auth,
+    get_db,
+    require_role,
+)
 from campfire_server.security.rate_limit import check_rate_limit
 from campfire_server.security.server_secrets import encrypt_mod_log_note
 from campfire_server.security.tokens import generate_bot_token
@@ -1127,6 +1133,7 @@ async def get_channel_commands(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> ChannelCommandsResponse:
     """Return active granted bots and their merged ``/command`` manifests for a channel."""
+    ensure_not_guest(auth, "Guests cannot query bot command manifests")
     channel = await ensure_channel_access(db, channel_id, auth.user.id, is_bot=auth.user.is_bot)
     if channel.type == "dm":
         return ChannelCommandsResponse(channel_id=channel.id, bots=[])

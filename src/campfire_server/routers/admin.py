@@ -36,6 +36,7 @@ from campfire_server.db.models import (
     UserIdentityKey,
     UserMfaBackupCode,
 )
+from campfire_server.federation.service import revoke_guest_grants_matching
 from campfire_server.pqc import ARGON2_SALT_LEN, PQC_SUITE_VERSION
 from campfire_server.rooms.livekit_service import LiveKitServiceProtocol, build_room_name
 from campfire_server.rooms.manifests import RoomManifestRegistry
@@ -628,7 +629,7 @@ async def ban_user(
         and target.recovery_salt is not None
         and target.recovery_auth_hash is not None
     )
-    if has_credentials:
+    if has_credentials or target.is_remote or target.is_bot:
         target.status = "banned"
     else:
         await db.execute(
@@ -657,17 +658,41 @@ async def ban_user(
     )
     keys_revoked = int(key_res.rowcount or 0)
 
-    # Gather all channels accessible to target before removing memberships.
-    member_ch_ids_subq = select(ChannelMember.channel_id).where(
-        ChannelMember.user_id == target.id
-    )
-    accessible_channels = (
-        await db.execute(
-            select(Channel.id, Channel.is_private, Channel.current_key_epoch).where(
-                (Channel.is_private.is_(False)) | (Channel.id.in_(member_ch_ids_subq))
-            )
+    target_is_guest = bool(target.is_remote or target.role == "guest")
+    guest_evict_ch_ids: set[UUID] = set()
+    if target_is_guest:
+        guest_plan = await revoke_guest_grants_matching(
+            db,
+            user_id=target.id,
+            revoke_sessions=True,
+            revoke_identity_keys=True,
         )
-    ).all()
+        guest_evict_ch_ids = {cid for cid, _ in guest_plan.affected_channels}
+
+    # Gather all channels accessible to target before removing memberships.
+    if target_is_guest:
+        accessible_channels = (
+            (
+                await db.execute(
+                    select(Channel.id, Channel.is_private, Channel.current_key_epoch).where(
+                        Channel.id.in_(guest_evict_ch_ids)
+                    )
+                )
+            ).all()
+            if guest_evict_ch_ids
+            else []
+        )
+    else:
+        member_ch_ids_subq = select(ChannelMember.channel_id).where(
+            ChannelMember.user_id == target.id
+        )
+        accessible_channels = (
+            await db.execute(
+                select(Channel.id, Channel.is_private, Channel.current_key_epoch).where(
+                    (Channel.is_private.is_(False)) | (Channel.id.in_(member_ch_ids_subq))
+                )
+            )
+        ).all()
     if accessible_channels:
         await db.execute(
             update(Channel)
@@ -813,6 +838,8 @@ async def ban_user(
             )
 
     if ws_hub is not None:
+        if target_is_guest:
+            ws_hub.clear_guest_channels(target_id)
         await ws_hub.disconnect_user(target_id, code=4403, reason="banned")
         await ws_hub.broadcast_all(
             "member_updated",
@@ -860,9 +887,13 @@ async def unban_user(
     cfg: Settings = request.app.state.settings
     target.is_banned = False
     if (
-        target.password_hash is not None
-        and target.recovery_salt is not None
-        and target.recovery_auth_hash is not None
+        target.is_remote
+        or target.is_bot
+        or (
+            target.password_hash is not None
+            and target.recovery_salt is not None
+            and target.recovery_auth_hash is not None
+        )
     ):
         target.status = "active"
     else:

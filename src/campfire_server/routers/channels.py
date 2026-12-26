@@ -21,6 +21,7 @@ from campfire_server.db.models import (
     Attachment,
     BotChannelGrant,
     Channel,
+    ChannelFederationPeer,
     ChannelKeyEnvelope,
     ChannelKeyEpoch,
     ChannelMember,
@@ -34,11 +35,14 @@ from campfire_server.db.models import (
     effective_username,
 )
 from campfire_server.federation.service import (
+    GuestEvictionPlan,
     can_guest_access_channel,
     enqueue_federation_outbox,
+    execute_guest_eviction_post_commit,
     flush_federation_outbox,
     get_active_guest_grant,
     list_guest_accessible_channels,
+    revoke_guest_grants_matching,
 )
 from campfire_server.pqc import (
     AES256GCM_NONCE_LEN,
@@ -634,8 +638,21 @@ async def update_channel(
             )
     if "position" in fields and payload.position is not None:
         channel.position = payload.position
+    was_fed_access = channel.federation_access
     if "federation_access" in fields and payload.federation_access is not None:
         channel.federation_access = payload.federation_access
+    fed_access_narrowed = (
+        "federation_access" in fields
+        and payload.federation_access is not None
+        and (
+            payload.federation_access == "local_only"
+            and was_fed_access != "local_only"
+            or (
+                payload.federation_access == "federated_allowlist"
+                and was_fed_access == "federated_public"
+            )
+        )
+    )
     if "theme_tag" in fields:
         channel.theme_tag = payload.theme_tag
     if "max_occupants" in fields and payload.max_occupants is not None:
@@ -680,6 +697,27 @@ async def update_channel(
             if existing_member is None:
                 db.add(ChannelMember(channel_id=channel.id, user_id=auth.user.id))
 
+    guest_eviction_plan: GuestEvictionPlan | None = None
+    if flipped_to_private or (
+        fed_access_narrowed and channel.federation_access == "local_only"
+    ):
+        guest_eviction_plan = await revoke_guest_grants_matching(db, channel=channel)
+    elif fed_access_narrowed and channel.federation_access == "federated_allowlist":
+        allowed_doms = set(
+            (
+                await db.execute(
+                    select(ChannelFederationPeer.peer_domain).where(
+                        ChannelFederationPeer.channel_id == channel.id
+                    )
+                )
+            ).scalars().all()
+        )
+        guest_eviction_plan = await revoke_guest_grants_matching(
+            db,
+            channel=channel,
+            exclude_peer_domains=allowed_doms,
+        )
+
     await db.commit()
     await db.refresh(channel)
 
@@ -710,6 +748,15 @@ async def update_channel(
     )
     # Release DB connection before LiveKit RPCs and WS broadcasts.
     await db.close()
+
+    if guest_eviction_plan is not None and (
+        guest_eviction_plan.affected_channels or guest_eviction_plan.revoked_user_ids
+    ):
+        await execute_guest_eviction_post_commit(
+            request.app.state,
+            guest_eviction_plan,
+            reason="visibility_changed" if flipped_to_private else "federation_access_changed",
+        )
 
     if flipped_to_private and ch_type in ("campfire", "video") and room_state is not None:
         allowed_members = target_members or set()
@@ -1752,6 +1799,29 @@ async def upload_cek_envelopes(
                     },
                 )
                 fed_outbox_ids.add(ob_row.id)
+    # Build post-commit recipient wake-up list (for non-DM envelopes & waiting guests).
+    recipient_user_info: list[tuple[UUID, str]] = []
+    if channel.type != "dm":
+        seen_rec_uids: set[UUID] = set()
+        for rec_id, *_ in decoded_items:
+            rec_uid = recipient_keys_by_device[rec_id].user_id
+            if rec_uid not in seen_rec_uids:
+                seen_rec_uids.add(rec_uid)
+                recipient_user_info.append((rec_uid, ""))
+    guests_to_grant_ws: list[tuple[UUID, str]] = []
+    if guest_rec_ids and channel.type != "dm":
+        now_wake = datetime.now(UTC)
+        wake_grants = (
+            await db.execute(
+                select(FederatedGuestGrant.user_id, FederatedGuestGrant.peer_domain).where(
+                    FederatedGuestGrant.channel_id == channel.id,
+                    FederatedGuestGrant.user_id.in_(guest_rec_ids),
+                    FederatedGuestGrant.min_epoch <= payload.epoch,
+                    FederatedGuestGrant.expires_at > now_wake,
+                )
+            )
+        ).all()
+        guests_to_grant_ws = [(uid, dom) for uid, dom in wake_grants]
     try:
         await db.commit()
     except IntegrityError as exc:
@@ -1760,6 +1830,9 @@ async def upload_cek_envelopes(
             status_code=status.HTTP_409_CONFLICT,
             detail="One or more envelopes already exist for this epoch",
         ) from exc
+    ch_id = channel.id
+    env_epoch = int(payload.epoch)
+    is_dm_channel = channel.type == "dm"
     if fed_outbox_ids and getattr(request.app.state, "db_session_factory", None):
         await db.close()
         try:
@@ -1773,9 +1846,23 @@ async def upload_cek_envelopes(
                 "best-effort federated CEK envelope flush deferred",
                 extra={"error": type(exc).__name__},
             )
+    elif not is_dm_channel:
+        await db.close()
+
+    if not is_dm_channel:
+        ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
+        if ws_hub is not None:
+            for g_uid, g_dom in guests_to_grant_ws:
+                ws_hub.grant_guest_channel(g_uid, ch_id, home_domain=g_dom)
+            for rec_uid, _ in recipient_user_info:
+                await ws_hub.send_to_user(
+                    rec_uid,
+                    "cek_envelope_available",
+                    {"channel_id": str(ch_id), "epoch": env_epoch},
+                )
     return UploadEnvelopesResponse(
-        channel_id=channel.id,
-        epoch=payload.epoch,
+        channel_id=ch_id,
+        epoch=env_epoch,
         stored_count=len(to_insert),
     )
 

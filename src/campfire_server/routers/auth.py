@@ -1283,7 +1283,6 @@ async def delete_me(
         extra_key=str(auth.user.id),
     )
     settings: Settings = request.app.state.settings
-    ensure_not_guest(auth, "Guests cannot configure recovery email on this server")
     auth_secret = decode_b64_bytes(
         payload.auth_secret_b64, field_name="auth_secret_b64", exact_len=ARGON2_HASH_LEN
     )

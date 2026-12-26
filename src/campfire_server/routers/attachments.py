@@ -27,7 +27,8 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from campfire_server.config import Settings
-from campfire_server.db.models import Attachment, CustomAvatarAsset, ServerSettings, User
+from campfire_server.db.models import Attachment, CustomAvatarAsset, Message, ServerSettings, User
+from campfire_server.federation.service import get_active_guest_grant
 from campfire_server.routers.channels import ensure_channel_access
 from campfire_server.routers.friends import ensure_dm_not_blocked
 from campfire_server.routers.schemas import AttachmentSummary
@@ -388,6 +389,14 @@ async def upload_attachment(
         extra_key=str(auth.user.id),
     )
     channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    if (
+        (auth.role == "guest" or auth.user.is_remote)
+        and await get_active_guest_grant(db, auth.user.id, channel.id) is None
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Active guest grant required to upload attachments",
+        )
     await ensure_dm_not_blocked(db, channel, auth.user.id)
     target_channel_id = channel.id
     _ensure_not_kicked(request, target_channel_id, auth.user.id)
@@ -490,6 +499,14 @@ async def upload_attachment_preview(
             detail="Attachment not found",
         )
     channel = await ensure_channel_access(db, row.channel_id, auth.user.id)
+    if (
+        (auth.role == "guest" or auth.user.is_remote)
+        and await get_active_guest_grant(db, auth.user.id, channel.id) is None
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Active guest grant required to upload attachment previews",
+        )
     await ensure_dm_not_blocked(db, channel, auth.user.id)
     _ensure_not_kicked(request, channel.id, auth.user.id)
     if row.uploader_id != auth.user.id:
@@ -599,6 +616,26 @@ async def download_attachment(
             detail="Attachment not found",
         )
     channel = await ensure_channel_access(db, row.channel_id, auth.user.id)
+    if auth.role == "guest" or auth.user.is_remote:
+        grant = await get_active_guest_grant(db, auth.user.id, channel.id)
+        if grant is None:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Active guest grant required to download attachments",
+            )
+        if row.message_id is None:
+            if row.uploader_id != auth.user.id:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Attachment is not available to guest",
+                )
+        else:
+            msg = await db.get(Message, row.message_id)
+            if msg is None or int(msg.epoch) < int(grant.min_epoch):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Attachment belongs to an epoch before guest grant min_epoch",
+                )
     _ensure_not_kicked(request, channel.id, auth.user.id)
 
     cfg: Settings = request.app.state.settings
@@ -633,6 +670,26 @@ async def download_attachment_preview(
             detail="Attachment preview not found",
         )
     channel = await ensure_channel_access(db, row.channel_id, auth.user.id)
+    if auth.role == "guest" or auth.user.is_remote:
+        grant = await get_active_guest_grant(db, auth.user.id, channel.id)
+        if grant is None:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Active guest grant required to download attachment previews",
+            )
+        if row.message_id is None:
+            if row.uploader_id != auth.user.id:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Attachment preview is not available to guest",
+                )
+        else:
+            msg = await db.get(Message, row.message_id)
+            if msg is None or int(msg.epoch) < int(grant.min_epoch):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Attachment preview belongs to an epoch before guest grant min_epoch",
+                )
     _ensure_not_kicked(request, channel.id, auth.user.id)
 
     cfg: Settings = request.app.state.settings

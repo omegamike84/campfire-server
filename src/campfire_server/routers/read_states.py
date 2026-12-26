@@ -17,6 +17,7 @@ from campfire_server.db.models import (
     ChannelReadState,
     Message,
 )
+from campfire_server.federation.service import list_guest_accessible_channels
 from campfire_server.routers.channels import ensure_channel_access
 from campfire_server.security.deps import AuthContext, get_current_auth, get_db
 from campfire_server.ws_hub import AppWsHub
@@ -93,6 +94,8 @@ async def list_read_states(
                 .order_by(Channel.position.asc(), Channel.created_at.asc())
             )
         ).scalars().all()
+    elif auth.role == "guest" or auth.user.is_remote:
+        channels = await list_guest_accessible_channels(db, auth.user)
     else:
         member_channel_ids = select(ChannelMember.channel_id).where(
             ChannelMember.user_id == auth.user.id

@@ -6,6 +6,7 @@ import base64
 import hashlib
 import hmac
 import json
+import re
 import secrets
 import time
 from dataclasses import dataclass
@@ -33,14 +34,38 @@ from campfire_server.pqc import (
     sig_sign_async,
     sig_verify_async,
 )
+from campfire_server.security.rate_limit import (
+    SlidingWindowRateLimiter,
+    check_rate_limit,
+)
 from campfire_server.security.tokens import b64_encode, decode_b64_bytes
 
 S2S_MAX_CLOCK_SKEW_SECONDS: Final[int] = 300
 S2S_NONCE_TTL_SECONDS: Final[int] = 600
+S2S_MAX_BODY_BYTES: Final[int] = 256 * 1024  # 256 KiB
+S2S_RATE_LIMIT_PER_IP: Final[int] = 120
+S2S_RATE_LIMIT_PER_ORIGIN: Final[int] = 120
+S2S_RATE_LIMIT_WINDOW_SECONDS: Final[int] = 60
 PASSPORT_PREFIX: Final[str] = "cfp1"
 PASSPORT_MAX_TTL_SECONDS: Final[int] = 300
+PASSPORT_MAX_JTI_LEN: Final[int] = 128
 PASSPORT_ALG: Final[str] = "Ed25519+ML-DSA-65"
 PASSPORT_TYP: Final[str] = "cf-passport+jwt"
+
+_S2S_NONCE_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
+_S2S_DOMAIN_RE: Final[re.Pattern[str]] = re.compile(
+    r"^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*"
+    r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"
+)
+_KEY_ID_HEX_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{96}$")
+
+
+def _validate_s2s_domain(domain: str) -> bool:
+    return bool(_S2S_DOMAIN_RE.fullmatch(domain))
+
+
+def _has_pipe_or_control(value: str) -> bool:
+    return "|" in value or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
 
 S2S_HEADER_ORIGIN: Final[str] = "X-Campfire-Origin-Domain"
 S2S_HEADER_TARGET: Final[str] = "X-Campfire-Target-Domain"
@@ -100,10 +125,18 @@ def build_s2s_canonical_bytes(
     raw_body: bytes,
 ) -> bytes:
     """Build canonical signing bytes for S2S requests per PROTOCOL.md."""
+    origin_norm = origin_domain.strip().lower()
+    target_norm = target_domain.strip().lower()
+    if not _validate_s2s_domain(origin_norm) or not _validate_s2s_domain(target_norm):
+        raise ValueError("Invalid S2S domain syntax")
+    if not _S2S_NONCE_RE.fullmatch(nonce):
+        raise ValueError("Invalid S2S nonce format")
+    if _has_pipe_or_control(path_with_query):
+        raise ValueError("S2S path_with_query contains forbidden delimiter or control characters")
     body_hash = sha384_hex(raw_body)
     canonical = (
-        f"{method.upper()}|{path_with_query}|{origin_domain.strip().lower()}|"
-        f"{target_domain.strip().lower()}|{timestamp}|{nonce}|{body_hash}"
+        f"{method.upper()}|{path_with_query}|{origin_norm}|"
+        f"{target_norm}|{timestamp}|{nonce}|{body_hash}"
     )
     return canonical.encode("utf-8")
 
@@ -160,20 +193,58 @@ class VerifiedS2SRequest:
     raw_body: bytes
 
 
+async def _read_bounded_s2s_body(request: Request, max_bytes: int = S2S_MAX_BODY_BYTES) -> bytes:
+    """Read inbound S2S request body with a strict pre-auth size cap."""
+    cl_raw = request.headers.get("content-length")
+    if cl_raw is not None:
+        try:
+            cl_val = int(cl_raw.strip())
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid Content-Length header",
+            ) from exc
+        if cl_val < 0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid Content-Length header",
+            )
+        if cl_val > max_bytes:
+            raise HTTPException(
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                detail=f"S2S request body exceeds maximum allowed size ({max_bytes} bytes)",
+            )
+
+    buf = bytearray()
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        if len(buf) + len(chunk) > max_bytes:
+            raise HTTPException(
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                detail=f"S2S request body exceeds maximum allowed size ({max_bytes} bytes)",
+            )
+        buf.extend(chunk)
+    return bytes(buf)
+
+
 async def verify_s2s_request(
     request: Request,
     db: AsyncSession,
     *,
     require_peered: bool = False,
 ) -> VerifiedS2SRequest:
-    """Verify an inbound S2S request fail-closed (kill-switch, skew, replay, PQ sig)."""
-    server_cfg = await db.get(ServerSettings, 1)
-    if server_cfg is None or not server_cfg.federation_enabled:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="federation_disabled",
-        )
+    """Verify an inbound S2S request fail-closed (rate limit, size, skew, replay, PQ sig)."""
+    # 1. Per-IP rate limit before reading body, DB lookup, or discovery.
+    check_rate_limit(
+        request,
+        "federation_s2s",
+        limit=S2S_RATE_LIMIT_PER_IP,
+        window_seconds=S2S_RATE_LIMIT_WINDOW_SECONDS,
+    )
 
+    # 2. Enforce header syntax, domain, nonce, key_id, timestamp skew, and sig format
+    #    BEFORE any body read, DB lookup, or outbound discovery.
     local_domain = request.app.state.settings.home_domain.strip().lower()
     origin_domain = (request.headers.get(S2S_HEADER_ORIGIN) or "").strip().lower()
     target_domain = (request.headers.get(S2S_HEADER_TARGET) or "").strip().lower()
@@ -187,12 +258,17 @@ async def verify_s2s_request(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Missing required federation signature headers",
         )
-    if len(nonce) < 8 or len(nonce) > 128:
+    if not _validate_s2s_domain(origin_domain) or not _validate_s2s_domain(target_domain):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid federation nonce length",
+            detail="Invalid federation domain header syntax",
         )
-    if len(key_id) != 96:
+    if not _S2S_NONCE_RE.fullmatch(nonce):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid federation nonce format",
+        )
+    if not _KEY_ID_HEX_RE.fullmatch(key_id):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid federation key ID",
@@ -206,6 +282,15 @@ async def verify_s2s_request(
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Origin domain cannot equal local domain",
+        )
+
+    path_with_query = request.url.path
+    if request.url.query:
+        path_with_query = f"{path_with_query}?{request.url.query}"
+    if _has_pipe_or_control(path_with_query):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Request path contains forbidden characters",
         )
 
     try:
@@ -228,6 +313,33 @@ async def verify_s2s_request(
         field_name=S2S_HEADER_SIGNATURE,
         exact_len=HYBRID_SIG_LEN,
     )
+
+    # 3. Per-origin-domain rate limit (across IPs) + per-IP-per-origin bucket.
+    limiter: SlidingWindowRateLimiter | None = getattr(request.app.state, "rate_limiter", None)
+    if limiter is not None:
+        limiter.check(
+            f"federation_s2s_origin:{origin_domain}",
+            limit=S2S_RATE_LIMIT_PER_ORIGIN,
+            window_seconds=S2S_RATE_LIMIT_WINDOW_SECONDS,
+        )
+    check_rate_limit(
+        request,
+        "federation_s2s_pair",
+        limit=S2S_RATE_LIMIT_PER_ORIGIN,
+        window_seconds=S2S_RATE_LIMIT_WINDOW_SECONDS,
+        extra_key=origin_domain,
+    )
+
+    # 4. Enforce strict 256 KiB body cap before DB queries, replay check, sig verify, or discovery.
+    raw_body = await _read_bounded_s2s_body(request, S2S_MAX_BODY_BYTES)
+
+    # 5. Kill-switch check.
+    server_cfg = await db.get(ServerSettings, 1)
+    if server_cfg is None or not server_cfg.federation_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="federation_disabled",
+        )
 
     # Check domain blocklist first (fail-closed regardless of peer or policy).
     domain_rule = await db.get(FederatedDomainRule, origin_domain)
@@ -263,6 +375,7 @@ async def verify_s2s_request(
             request,
             domain=origin_domain,
             base_url=None,
+            use_cache=True,
         )
         if not hmac.compare_digest(discovered.fingerprint_sha384.lower(), key_id):
             raise HTTPException(
@@ -270,11 +383,6 @@ async def verify_s2s_request(
                 detail="Federation key ID does not match discovered origin key",
             )
         origin_pub_key = discovered.server_sig_public_key
-
-    raw_body = await request.body()
-    path_with_query = request.url.path
-    if request.url.query:
-        path_with_query = f"{path_with_query}?{request.url.query}"
 
     canonical = build_s2s_canonical_bytes(
         method=request.method,
@@ -487,9 +595,14 @@ async def verify_guest_passport_token(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Guest passport is expired or not yet valid",
         )
-    if not isinstance(payload.get("jti"), str) or not payload["jti"].strip():
+    jti_val = payload.get("jti")
+    if (
+        not isinstance(jti_val, str)
+        or not jti_val.strip()
+        or len(jti_val.strip()) > PASSPORT_MAX_JTI_LEN
+    ):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Guest passport missing jti",
+            detail="Guest passport missing valid jti",
         )
     return payload

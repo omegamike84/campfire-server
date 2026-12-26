@@ -5,7 +5,8 @@ from __future__ import annotations
 import hmac
 import json
 import logging
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, Final
 from urllib.parse import urlsplit
@@ -62,6 +63,9 @@ logger = logging.getLogger("campfire_server.federation.service")
 GUEST_GRANT_TTL_SECONDS: Final[int] = 3600  # 1 hour max per grant / guest session
 OUTBOX_BASE_BACKOFF_SECONDS: Final[int] = 15
 OUTBOX_MAX_BACKOFF_SECONDS: Final[int] = 3600
+DISCOVERY_CACHE_POS_TTL_SECONDS: Final[float] = 60.0
+DISCOVERY_CACHE_NEG_TTL_SECONDS: Final[float] = 15.0
+DISCOVERY_CACHE_MAX_ENTRIES: Final[int] = 512
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,6 +76,42 @@ class DiscoveredPeerInfo:
     server_sig_public_key: bytes
     fingerprint_sha384: str
     pqc_suite_version: str
+
+
+@dataclass(slots=True)
+class GuestEvictionPlan:
+    """Result of revoking guest grants/envelopes before post-commit WS/LiveKit eviction."""
+
+    affected_channels: list[tuple[UUID, int]] = field(default_factory=list)
+    revoked_user_ids: list[UUID] = field(default_factory=list)
+    per_channel_users: dict[UUID, set[UUID]] = field(default_factory=dict)
+
+
+def _get_discovery_cache(
+    app_state: Any,
+) -> dict[tuple[str, str], tuple[float, DiscoveredPeerInfo | tuple[int, str]]]:
+    cache = getattr(app_state, "federation_discovery_cache", None)
+    if cache is None:
+        cache = {}
+        app_state.federation_discovery_cache = cache
+    return cache
+
+
+def _cache_put_discovery(
+    cache: dict[tuple[str, str], tuple[float, DiscoveredPeerInfo | tuple[int, str]]],
+    key: tuple[str, str],
+    value: DiscoveredPeerInfo | tuple[int, str],
+    ttl_seconds: float,
+) -> None:
+    now = time.monotonic()
+    if len(cache) >= DISCOVERY_CACHE_MAX_ENTRIES:
+        expired = [k for k, (exp, _) in cache.items() if exp <= now]
+        for k in expired:
+            cache.pop(k, None)
+        while len(cache) >= DISCOVERY_CACHE_MAX_ENTRIES:
+            oldest_key = next(iter(cache))
+            cache.pop(oldest_key, None)
+    cache[key] = (now + ttl_seconds, value)
 
 
 def get_federation_client(app_state: Any) -> FederationClientProtocol:
@@ -91,6 +131,7 @@ async def discover_and_verify_peer(
     *,
     domain: str,
     base_url: str | None = None,
+    use_cache: bool = True,
 ) -> DiscoveredPeerInfo:
     """Discover ``/.well-known/campfire-server`` -> ``/api/v1/info`` and verify PQ key."""
     cfg: Settings = request.app.state.settings
@@ -104,12 +145,34 @@ async def discover_and_verify_peer(
             detail="Invalid peer domain",
         )
 
+    explicit_base_host: str | None = None
     candidate_base: str
     if base_url is not None and base_url.strip():
         candidate_base = normalize_base_url(base_url)
+        explicit_base_host = (urlsplit(candidate_base).hostname or "").strip().lower().rstrip(".")
     else:
         scheme = "http" if norm_domain in allowlist else "https"
         candidate_base = f"{scheme}://{norm_domain}"
+
+    cache_key = (
+        norm_domain,
+        normalize_base_url(base_url) if (base_url and base_url.strip()) else "",
+    )
+    cache = _get_discovery_cache(request.app.state)
+    if use_cache:
+        cached = cache.get(cache_key)
+        if cached is not None:
+            exp, cached_val = cached
+            if exp > time.monotonic():
+                if isinstance(cached_val, DiscoveredPeerInfo):
+                    return cached_val
+                raise HTTPException(status_code=cached_val[0], detail=cached_val[1])
+            cache.pop(cache_key, None)
+
+    def _neg(code: int, detail: str) -> HTTPException:
+        if use_cache:
+            _cache_put_discovery(cache, cache_key, (code, detail), DISCOVERY_CACHE_NEG_TTL_SECONDS)
+        return HTTPException(status_code=code, detail=detail)
 
     try:
         candidate_base, _ = validate_and_resolve_federation_url(
@@ -118,18 +181,19 @@ async def discover_and_verify_peer(
             resolve_dns=False,
         )
     except SsrfValidationError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Peer URL rejected by SSRF guard: {exc}",
-        ) from exc
+        raise _neg(status.HTTP_400_BAD_REQUEST, f"Peer URL rejected by SSRF guard: {exc}") from exc
+
+    allowed_api_hosts = {norm_domain}
+    if explicit_base_host:
+        allowed_api_hosts.add(explicit_base_host)
 
     well_known_url = f"{candidate_base.rstrip('/')}/.well-known/campfire-server"
     try:
         wk_resp = await client.request("GET", well_known_url, allowlist=allowlist)
     except FederationTransportError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Failed contacting peer discovery endpoint: {exc}",
+        raise _neg(
+            status.HTTP_502_BAD_GATEWAY,
+            f"Failed contacting peer discovery endpoint: {type(exc).__name__}",
         ) from exc
 
     api_base_url = candidate_base.rstrip("/")
@@ -138,26 +202,27 @@ async def discover_and_verify_peer(
         try:
             wk_data = json.loads(wk_resp.content.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail="Peer .well-known response was not valid JSON",
+            raise _neg(
+                status.HTTP_502_BAD_GATEWAY,
+                "Peer .well-known response was not valid JSON",
             ) from exc
         if not isinstance(wk_data, dict):
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail="Peer .well-known response must be a JSON object",
+            raise _neg(
+                status.HTTP_502_BAD_GATEWAY,
+                "Peer .well-known response must be a JSON object",
             )
         if wk_data.get("federation_enabled") is False:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Remote peer has federation disabled",
+            raise _neg(
+                status.HTTP_403_FORBIDDEN,
+                "Remote peer has federation disabled",
             )
-        wk_domain = str(wk_data.get("domain") or "").strip().lower().rstrip(".")
-        if wk_domain and wk_domain != norm_domain:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Peer .well-known domain mismatch",
-            )
+        if "domain" in wk_data and wk_data.get("domain") is not None:
+            wk_domain = str(wk_data.get("domain") or "").strip().lower().rstrip(".")
+            if wk_domain != norm_domain:
+                raise _neg(
+                    status.HTTP_400_BAD_REQUEST,
+                    "Peer .well-known domain mismatch",
+                )
         wk_api_base = wk_data.get("api_base_url")
         if isinstance(wk_api_base, str) and wk_api_base.strip():
             api_base_url = normalize_base_url(wk_api_base)
@@ -168,71 +233,92 @@ async def discover_and_verify_peer(
                     resolve_dns=False,
                 )
             except SsrfValidationError as exc:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=f"Peer api_base_url rejected by SSRF guard: {exc}",
+                raise _neg(
+                    status.HTTP_400_BAD_REQUEST,
+                    f"Peer api_base_url rejected by SSRF guard: {exc}",
                 ) from exc
+            api_host = (urlsplit(api_base_url).hostname or "").strip().lower().rstrip(".")
+            if api_host not in allowed_api_hosts:
+                raise _neg(
+                    status.HTTP_400_BAD_REQUEST,
+                    "Peer .well-known api_base_url host mismatch",
+                )
         raw_wk_fp = wk_data.get("server_sig_fingerprint_sha384")
         if isinstance(raw_wk_fp, str) and raw_wk_fp.strip():
             wk_fp = raw_wk_fp.strip().lower()
     elif wk_resp.status_code != 404:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Peer .well-known returned HTTP {wk_resp.status_code}",
+        raise _neg(
+            status.HTTP_502_BAD_GATEWAY,
+            f"Peer .well-known returned HTTP {wk_resp.status_code}",
         )
 
     info_url = f"{api_base_url.rstrip('/')}/api/v1/info"
     try:
         info_resp = await client.request("GET", info_url, allowlist=allowlist)
     except FederationTransportError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Failed fetching peer /api/v1/info: {exc}",
+        raise _neg(
+            status.HTTP_502_BAD_GATEWAY,
+            f"Failed fetching peer /api/v1/info: {type(exc).__name__}",
         ) from exc
     if info_resp.status_code != 200:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Peer /api/v1/info returned HTTP {info_resp.status_code}",
+        raise _neg(
+            status.HTTP_502_BAD_GATEWAY,
+            f"Peer /api/v1/info returned HTTP {info_resp.status_code}",
         )
     try:
         info = json.loads(info_resp.content.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="Peer /api/v1/info response was not valid JSON",
+        raise _neg(
+            status.HTTP_502_BAD_GATEWAY,
+            "Peer /api/v1/info response was not valid JSON",
         ) from exc
     if not isinstance(info, dict):
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="Peer /api/v1/info must be a JSON object",
+        raise _neg(
+            status.HTTP_502_BAD_GATEWAY,
+            "Peer /api/v1/info must be a JSON object",
+        )
+
+    info_domain = str(info.get("home_domain") or "").strip().lower().rstrip(".")
+    if info_domain != norm_domain:
+        raise _neg(
+            status.HTTP_400_BAD_REQUEST,
+            "Peer /api/v1/info home_domain mismatch",
+        )
+    if info.get("federation_enabled") is not True:
+        raise _neg(
+            status.HTTP_403_FORBIDDEN,
+            "Remote peer has federation disabled",
         )
 
     pqc_suite = str(info.get("pqc_suite_version") or "")
     if pqc_suite != PQC_SUITE_VERSION:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Incompatible peer PQC suite: {pqc_suite}",
+        raise _neg(
+            status.HTTP_400_BAD_REQUEST,
+            f"Incompatible peer PQC suite: {pqc_suite}",
         )
-    sig_pub = decode_b64_bytes(
-        str(info.get("server_sig_public_key") or ""),
-        field_name="server_sig_public_key",
-        exact_len=HYBRID_SIG_PUB_LEN,
-    )
+    try:
+        sig_pub = decode_b64_bytes(
+            str(info.get("server_sig_public_key") or ""),
+            field_name="server_sig_public_key",
+            exact_len=HYBRID_SIG_PUB_LEN,
+        )
+    except HTTPException as exc:
+        raise _neg(exc.status_code, str(exc.detail)) from exc
     computed_fp = sig_fingerprint_sha384(sig_pub).hex().lower()
     advertised_fp = str(info.get("server_sig_fingerprint_sha384") or "").strip().lower()
     if not hmac.compare_digest(computed_fp, advertised_fp):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Peer server_sig_fingerprint_sha384 mismatch",
+        raise _neg(
+            status.HTTP_400_BAD_REQUEST,
+            "Peer server_sig_fingerprint_sha384 mismatch",
         )
     if wk_fp is not None and not hmac.compare_digest(wk_fp, computed_fp):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Peer .well-known fingerprint does not match /api/v1/info key",
+        raise _neg(
+            status.HTTP_400_BAD_REQUEST,
+            "Peer .well-known fingerprint does not match /api/v1/info key",
         )
 
     community_name = str(info.get("community_name") or norm_domain).strip()[:120] or norm_domain
-    return DiscoveredPeerInfo(
+    discovered = DiscoveredPeerInfo(
         domain=norm_domain,
         base_url=api_base_url.rstrip("/"),
         community_name=community_name,
@@ -240,6 +326,9 @@ async def discover_and_verify_peer(
         fingerprint_sha384=computed_fp,
         pqc_suite_version=pqc_suite,
     )
+    if use_cache:
+        _cache_put_discovery(cache, cache_key, discovered, DISCOVERY_CACHE_POS_TTL_SECONDS)
+    return discovered
 
 
 async def check_dm_domain_allowed(
@@ -344,6 +433,7 @@ async def upsert_shadow_user_and_keys(
     display_name: str,
     devices: list[dict[str, Any]],
     avatar_sha256: str | None = None,
+    authoritative_sync: bool = False,
 ) -> User:
     """Create or update a remote shadow user & verify ``device_self_sig`` on every key."""
     norm_user = remote_username.strip().lower()
@@ -405,6 +495,9 @@ async def upsert_shadow_user_and_keys(
         await db.flush()
 
     # Verify EVERY remote device key's Hybrid Ed25519+ML-DSA-65 device_self_sig.
+    user_is_banned = bool(user.is_banned or user.status != "active")
+    now = datetime.now(UTC)
+    active_dev_ids: set[UUID] = set()
     for dev in devices:
         dev_id = UUID(str(dev["device_id"]))
         ik_sig_pub = decode_b64_bytes(
@@ -440,6 +533,8 @@ async def upsert_shadow_user_and_keys(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"Remote device fingerprint mismatch for device {dev_id}",
             )
+        if not dev.get("revoked_at"):
+            active_dev_ids.add(dev_id)
         existing_key = (
             await db.execute(
                 select(UserIdentityKey).where(UserIdentityKey.device_id == dev_id)
@@ -456,8 +551,9 @@ async def upsert_shadow_user_and_keys(
             existing_key.device_self_sig = device_self_sig
             existing_key.fingerprint_sha384 = fp_hex
             if dev.get("revoked_at"):
-                existing_key.revoked_at = datetime.now(UTC)
-            else:
+                existing_key.revoked_at = existing_key.revoked_at or now
+            elif not user_is_banned:
+                # Never resurrect revoked keys for banned/inactive remote users.
                 existing_key.revoked_at = None
         else:
             db.add(
@@ -470,8 +566,23 @@ async def upsert_shadow_user_and_keys(
                     dk_kem_pub=dk_kem_pub,
                     device_self_sig=device_self_sig,
                     fingerprint_sha384=fp_hex,
+                    revoked_at=now if (dev.get("revoked_at") or user_is_banned) else None,
                 )
             )
+
+    # On full authoritative sync from the remote home server, propagate device revocations.
+    if authoritative_sync:
+        existing_active_keys = (
+            await db.execute(
+                select(UserIdentityKey).where(
+                    UserIdentityKey.user_id == user.id,
+                    UserIdentityKey.revoked_at.is_(None),
+                )
+            )
+        ).scalars().all()
+        for key_row in existing_active_keys:
+            if key_row.device_id not in active_dev_ids:
+                key_row.revoked_at = now
     await db.flush()
     return user
 
@@ -538,6 +649,7 @@ async def fetch_and_sync_remote_user(
         display_name=str(data.get("display_name") or norm_user),
         devices=devices,
         avatar_sha256=data.get("avatar_sha256"),
+        authoritative_sync=True,
     )
     return user, devices
 
@@ -758,7 +870,7 @@ async def flush_federation_outbox(
                 # Non-retryable 4xx (except 408/429) fail immediately.
                 permanent = 400 <= status_code < 500 and status_code not in (408, 429)
             except Exception as exc:
-                err_text = f"{type(exc).__name__}: {str(exc)[:200]}"
+                err_text = type(exc).__name__
                 permanent = False
 
             item.attempts += 1
@@ -852,3 +964,222 @@ async def revoke_all_peer_guests(
             affected_channels.append((ch.id, int(ch.current_key_epoch)))
 
     return affected_channels, revoked_user_ids
+
+
+async def _delete_guest_envelopes(
+    db: AsyncSession,
+    *,
+    channel_ids: set[UUID],
+    user_ids: set[UUID],
+) -> None:
+    if not channel_ids or not user_ids:
+        return
+    guest_device_ids = (
+        await db.execute(
+            select(UserIdentityKey.device_id).where(UserIdentityKey.user_id.in_(user_ids))
+        )
+    ).scalars().all()
+    if guest_device_ids:
+        await db.execute(
+            delete(ChannelKeyEnvelope).where(
+                ChannelKeyEnvelope.channel_id.in_(channel_ids),
+                ChannelKeyEnvelope.recipient_device_id.in_(guest_device_ids),
+            )
+        )
+
+
+async def revoke_guest_grants_matching(
+    db: AsyncSession,
+    *,
+    channel: Channel | None = None,
+    channel_types: tuple[str, ...] | None = None,
+    peer_domain: str | None = None,
+    exclude_peer_domains: set[str] | None = None,
+    user_id: UUID | None = None,
+    revoke_sessions: bool = False,
+    revoke_identity_keys: bool = False,
+    keep_latest_n_for_peer: int | None = None,
+) -> GuestEvictionPlan:
+    """Centralized helper to revoke ``FederatedGuestGrant`` + guest ``ChannelKeyEnvelope`` rows.
+
+    Sets ``cek_rotation_pending = True`` on every affected channel and returns a
+    ``GuestEvictionPlan`` for post-commit LiveKit/WS eviction via
+    ``execute_guest_eviction_post_commit``.
+    """
+    stmt = select(FederatedGuestGrant)
+    if channel is not None:
+        stmt = stmt.where(FederatedGuestGrant.channel_id == channel.id)
+    if peer_domain is not None:
+        stmt = stmt.where(FederatedGuestGrant.peer_domain == peer_domain.strip().lower())
+    if user_id is not None:
+        stmt = stmt.where(FederatedGuestGrant.user_id == user_id)
+    stmt = stmt.order_by(FederatedGuestGrant.granted_at.asc())
+    grants = list((await db.execute(stmt)).scalars().all())
+
+    if exclude_peer_domains is not None:
+        norm_excl = {d.strip().lower() for d in exclude_peer_domains}
+        grants = [g for g in grants if g.peer_domain.lower() not in norm_excl]
+
+    ch_map: dict[UUID, Channel] = {}
+    if channel is not None:
+        ch_map[channel.id] = channel
+    else:
+        grant_ch_ids = {g.channel_id for g in grants}
+        if grant_ch_ids:
+            ch_rows = (
+                await db.execute(select(Channel).where(Channel.id.in_(grant_ch_ids)))
+            ).scalars().all()
+            ch_map = {c.id: c for c in ch_rows}
+
+    if channel_types is not None:
+        allowed_types = set(channel_types)
+        grants = [
+            g
+            for g in grants
+            if g.channel_id in ch_map and ch_map[g.channel_id].type in allowed_types
+        ]
+
+    if keep_latest_n_for_peer is not None:
+        # Keep the earliest N distinct guest user_ids active; revoke excess users across grants.
+        distinct_users: list[UUID] = []
+        seen_u: set[UUID] = set()
+        now = datetime.now(UTC)
+        for g in grants:
+            if ensure_utc(g.expires_at) <= now:
+                continue
+            if g.user_id not in seen_u:
+                seen_u.add(g.user_id)
+                distinct_users.append(g.user_id)
+        keep_set = set(distinct_users[: max(0, keep_latest_n_for_peer)])
+        grants = [g for g in grants if g.user_id not in keep_set]
+
+    plan = GuestEvictionPlan()
+    per_ch_users: dict[UUID, set[UUID]] = {}
+    for g in grants:
+        per_ch_users.setdefault(g.channel_id, set()).add(g.user_id)
+        await db.delete(g)
+
+    all_revoked_users: set[UUID] = set()
+    for ch_id, uids in per_ch_users.items():
+        all_revoked_users.update(uids)
+        await _delete_guest_envelopes(db, channel_ids={ch_id}, user_ids=uids)
+        ch_obj = ch_map.get(ch_id)
+        if ch_obj is not None:
+            ch_obj.cek_rotation_pending = True
+            plan.affected_channels.append((ch_obj.id, int(ch_obj.current_key_epoch)))
+
+    if revoke_sessions or revoke_identity_keys:
+        target_users = set(all_revoked_users)
+        if user_id is not None:
+            target_users.add(user_id)
+        elif peer_domain is not None:
+            dom_users = (
+                await db.execute(
+                    select(User.id).where(
+                        User.is_remote.is_(True),
+                        User.home_domain == peer_domain.strip().lower(),
+                    )
+                )
+            ).scalars().all()
+            target_users.update(dom_users)
+        elif channel is None and channel_types is None and exclude_peer_domains is None:
+            all_remote = (
+                await db.execute(select(User.id).where(User.is_remote.is_(True)))
+            ).scalars().all()
+            target_users.update(all_remote)
+
+        now = datetime.now(UTC)
+        if target_users:
+            if revoke_sessions:
+                from campfire_server.db.models import Session
+
+                await db.execute(
+                    update(Session)
+                    .where(
+                        Session.user_id.in_(target_users),
+                        Session.revoked_at.is_(None),
+                    )
+                    .values(revoked_at=now)
+                )
+            if revoke_identity_keys:
+                await db.execute(
+                    update(UserIdentityKey)
+                    .where(
+                        UserIdentityKey.user_id.in_(target_users),
+                        UserIdentityKey.revoked_at.is_(None),
+                    )
+                    .values(revoked_at=now)
+                )
+            all_revoked_users.update(target_users)
+
+    plan.per_channel_users = per_ch_users
+    plan.revoked_user_ids = sorted(all_revoked_users, key=str)
+    return plan
+
+
+async def execute_guest_eviction_post_commit(
+    app_state: Any,
+    plan: GuestEvictionPlan,
+    *,
+    reason: str,
+    disconnect_users: bool = False,
+    disconnect_domain: str | None = None,
+    peer_suspended_event_domain: str | None = None,
+    excluded_user_id: UUID | None = None,
+) -> None:
+    """Execute LiveKit eviction, room_state cleanup, WS revocation & CEK rotation broadcast."""
+    from campfire_server.rooms.livekit_service import build_room_name
+
+    room_state = getattr(app_state, "room_state", None)
+    lk_service = getattr(app_state, "livekit_service", None)
+    ws_hub = getattr(app_state, "ws_hub", None)
+
+    for ch_id, _ in plan.affected_channels:
+        ch_users = plan.per_channel_users.get(ch_id, set())
+        for uid in ch_users:
+            if lk_service is not None:
+                try:
+                    await lk_service.remove_participant(build_room_name(ch_id), str(uid).lower())
+                except Exception as exc:
+                    logger.warning(
+                        "failed removing revoked guest from LiveKit",
+                        extra={"error": type(exc).__name__},
+                    )
+            if room_state is not None:
+                await room_state.mark_left(ch_id, uid)
+            if ws_hub is not None and not disconnect_users and disconnect_domain is None:
+                ws_hub.revoke_guest_channel(uid, ch_id)
+
+    if ws_hub is not None:
+        if disconnect_domain is not None:
+            await ws_hub.disconnect_domain_guests(
+                disconnect_domain,
+                code=4403,
+                reason=reason,
+            )
+        if disconnect_users:
+            for uid in plan.revoked_user_ids:
+                ws_hub.clear_guest_channels(uid)
+                await ws_hub.disconnect_user(uid, code=4403, reason=reason)
+        for ch_id, current_epoch in plan.affected_channels:
+            if peer_suspended_event_domain is not None:
+                await ws_hub.broadcast_channel(
+                    ch_id,
+                    None,
+                    "peer_suspended",
+                    {"channel_id": str(ch_id), "peer_domain": peer_suspended_event_domain},
+                )
+            await ws_hub.broadcast_channel(
+                ch_id,
+                None,
+                "cek_rotation_required",
+                {
+                    "channel_id": str(ch_id),
+                    "current_epoch": current_epoch,
+                    "next_epoch": current_epoch + 1,
+                    "reason": reason,
+                    "excluded_user_id": str(excluded_user_id) if excluded_user_id else None,
+                    "excluded_device_id": None,
+                },
+                exclude_user_id=excluded_user_id,
+            )

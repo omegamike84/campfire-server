@@ -40,6 +40,7 @@ from campfire_server.routers.channels import require_active_device
 from campfire_server.security.deps import (
     AuthContext,
     check_moderation_hierarchy,
+    ensure_not_guest,
     get_current_auth,
     get_db,
     require_role,
@@ -136,7 +137,7 @@ async def list_emojis(
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> list[EmojiPublic]:
-    del auth
+    ensure_not_guest(auth, "Guests cannot list custom emojis")
     rows = (
         await db.execute(select(CustomEmoji).order_by(CustomEmoji.shortcode.asc()))
     ).scalars().all()
@@ -278,7 +279,7 @@ async def get_emoji_blob(
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> StreamingResponse:
-    del auth
+    ensure_not_guest(auth, "Guests cannot download custom emojis")
     row = await db.get(CustomEmoji, emoji_id)
     if row is None:
         raise HTTPException(

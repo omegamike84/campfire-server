@@ -1177,7 +1177,7 @@ Outbound HTTP uses DNS-pinned `httpcore` transport with `follow_redirects=False`
 * Header: `{"alg": "Ed25519+ML-DSA-65", "typ": "cf-passport+jwt", "kid": "<server_sig_fp_sha384>"}`
 * Payload: `iss`, `aud`, `sub`, `username`, `handle`, `display_name`, `device_id`, `ik_sig_pub`, `dk_kem_pub`, `device_self_sig`, `fingerprint_sha384`, `iat`, `exp` (`exp - iat <= 300`), `jti` (single-use), optional `channel_id`.
 * Signing input: `f"{b64url_header}.{b64url_payload}"` with `GUEST_PASSPORT_SIG_DOMAIN`.
-* Exchange via `POST /api/v1/federation/guest/exchange` verifies pinned peer key, `aud`, `kid`, TTL, `jti` replay, and `device_self_sig`, issuing a **non-refreshable** 1-hour `role="guest"` session (`is_remote=true`).
+* Exchange via `POST /api/v1/federation/guest/exchange` verifies pinned peer key, `iss`, `aud`, `kid`, TTL, `jti` (`<= 128` chars) replay, and `device_self_sig`, issuing a **non-refreshable** 1-hour `role="guest"` session (`is_remote=true`). `GuestExchangeResponse` includes the host peer's `allow_stream_broadcast: bool` flag. If the passport carries `channel_id`, the session is strictly scoped to that channel.
 
 ### 10.5 Default-Deny Channel Access & Zero-History E2EE Floor
 
@@ -1190,9 +1190,11 @@ A guest can see/enter a channel **only** if ALL hold:
 6. Channel type allowed (`text` -> `peer.allow_text_channels`, `campfire`/`video` -> `peer.allow_campfires`)
 
 On `POST /api/v1/channels/{id}/guest/enter`:
-* Computes `min_epoch = current_key_epoch + 1` if ANY messages exist in `current_key_epoch`, else `current_key_epoch`.
-* Guests can NEVER read messages or fetch/receive CEK envelopes below `min_epoch` (upload and fetch both enforce it).
-* Leaving, kicking, banning, or suspending a peer deletes grants + guest envelopes, disconnects guest WS sockets (`4403`), sets `cek_rotation_pending = true`, and emits `cek_rotation_required`.
+* Computes `min_epoch = current_key_epoch + 1` if ANY messages exist in `current_key_epoch`, else `current_key_epoch` under a channel row lock, and atomically enforces `peer.max_concurrent_guests`.
+* When `cek_rotation_required` is `true`, WebSocket channel delivery is deferred until `POST /api/v1/channels/{id}/envelopes` stores envelopes for `epoch >= min_epoch`.
+* After committing new non-DM envelopes or federated DM envelopes, the server emits WebSocket event `cek_envelope_available` (`{"channel_id": "<uuid>", "epoch": <int>}`) directly to recipients (and immediately grants WS access to waiting guests whose `min_epoch <= epoch`).
+* Guests can NEVER read messages, download attachments, react, or fetch/receive CEK envelopes below `min_epoch`.
+* Leaving, kicking, banning, narrowing `federation_access`, disabling federation, or suspending a peer deletes grants + guest envelopes, evicts LiveKit, disconnects guest WS sockets (`4403`), sets `cek_rotation_pending = true`, and emits `cek_rotation_required`.
 
 ### 10.6 Endpoints Summary
 

@@ -506,11 +506,7 @@ async def create_or_get_dm(
                 )
             )
         ).scalar_one_or_none()
-        if friend_edge is None or friend_edge.status not in (
-            "accepted",
-            "pending_in",
-            "pending_out",
-        ):
+        if friend_edge is None or friend_edge.status != "accepted":
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="friend_acceptance_required",
