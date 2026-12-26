@@ -24,6 +24,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from campfire_server.config import Settings
 from campfire_server.db.models import (
     AccountClaimToken,
+    AiAgentConfig,
+    AiMemoryRequest,
     Channel,
     ChannelMember,
     ModerationLog,
@@ -221,6 +223,7 @@ class AdminSettingsResponse(BaseModel):
     require_invite: bool
     require_mfa_for_staff: bool
     default_campfire_scene_id: str = "retro_forest_camp_2d_v1"
+    ai_agents_enabled: bool = False
     smtp_configured: bool
     smtp_host: str | None = None
     smtp_port: int | None = None
@@ -250,6 +253,7 @@ class UpdateAdminSettingsRequest(BaseModel):
     require_invite: bool | None = None
     require_mfa_for_staff: bool | None = None
     default_campfire_scene_id: str | None = Field(default=None, min_length=1, max_length=64)
+    ai_agents_enabled: bool | None = None
     smtp: SmtpSettingsUpdate | None = None
     clear_smtp: bool = False
 
@@ -351,6 +355,7 @@ async def _broadcast_server_settings(ws_hub: AppWsHub | None, row: ServerSetting
             "max_stream_bitrate_kbps": row.max_stream_bitrate_kbps,
             "max_concurrent_streams": row.max_concurrent_streams,
             "default_campfire_scene_id": row.default_campfire_scene_id,
+            "ai_agents_enabled": row.ai_agents_enabled,
             "has_server_icon": has_icon,
             "icon_sha256": row.icon_sha256 if has_icon else None,
         },
@@ -380,6 +385,7 @@ def _build_settings_response(
         require_invite=row.require_invite,
         require_mfa_for_staff=row.require_mfa_for_staff,
         default_campfire_scene_id=row.default_campfire_scene_id,
+        ai_agents_enabled=row.ai_agents_enabled,
         smtp_configured=smtp_configured,
         smtp_host=str(smtp_host) if smtp_host else None,
         smtp_port=int(smtp_cfg["port"]) if smtp_cfg.get("port") is not None else None,
@@ -693,6 +699,31 @@ async def ban_user(
             notes_encrypted=encrypt_mod_log_note(cfg.secret_key_bytes, note_payload),
         )
     )
+    active_ai_bot_ids = list(
+        (
+            await db.execute(
+                select(AiAgentConfig.bot_user_id)
+                .join(User, User.id == AiAgentConfig.bot_user_id)
+                .where(
+                    User.is_bot.is_(True),
+                    User.status == "active",
+                    User.is_banned.is_(False),
+                )
+            )
+        ).scalars().all()
+    )
+    purge_requests: list[tuple[UUID, UUID, str]] = []
+    for bot_uid in active_ai_bot_ids:
+        req = AiMemoryRequest(
+            id=uuid4(),
+            bot_user_id=bot_uid,
+            user_id=target.id,
+            action="ban_purge",
+            status="pending",
+            created_at=now,
+        )
+        db.add(req)
+        purge_requests.append((req.id, bot_uid, now.isoformat()))
     await db.commit()
     target_id = target.id
     target_role = target.role
@@ -703,6 +734,20 @@ async def ban_user(
     lk_service: LiveKitServiceProtocol | None = getattr(request.app.state, "livekit_service", None)
     room_state: RoomStateManager | None = getattr(request.app.state, "room_state", None)
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
+
+    if ws_hub is not None:
+        for req_id, bot_uid, created_iso in purge_requests:
+            await ws_hub.send_to_user(
+                bot_uid,
+                "ai_memory_purge",
+                {
+                    "request_id": str(req_id),
+                    "bot_user_id": str(bot_uid),
+                    "user_id": str(target_id),
+                    "action": "ban_purge",
+                    "created_at": created_iso,
+                },
+            )
 
     for ch_id, ch_private, ch_epoch in accessible_channels:
         if lk_service is not None:
@@ -1225,6 +1270,9 @@ async def update_admin_settings(
             )
         row.default_campfire_scene_id = candidate_scene
         changed_fields.append("default_campfire_scene_id")
+    if "ai_agents_enabled" in fields and payload.ai_agents_enabled is not None:
+        row.ai_agents_enabled = payload.ai_agents_enabled
+        changed_fields.append("ai_agents_enabled")
 
     if row.user_quota_bytes < row.max_upload_bytes:
         raise HTTPException(
@@ -1305,6 +1353,7 @@ async def update_admin_settings(
             "max_stream_bitrate_kbps",
             "max_concurrent_streams",
             "default_campfire_scene_id",
+            "ai_agents_enabled",
         )
     ):
         ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)

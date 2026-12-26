@@ -2,6 +2,7 @@
 
 from campfire_server.routers import (
     admin,
+    ai_agents,
     attachments,
     auth,
     avatars,
@@ -24,6 +25,7 @@ from campfire_server.routers import (
 
 __all__ = [
     "admin",
+    "ai_agents",
     "attachments",
     "auth",
     "avatars",

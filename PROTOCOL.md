@@ -1,10 +1,10 @@
-# Campfire Protocol Specification — v0.8 (Phase 6 Wave 1)
+# Campfire Protocol Specification — v0.9 (Phase 7 Wave 1)
 
-> **Status:** Draft v0.8 (Phase 6 Wave 1: Custom Rooms, Workshop References, E2EE Jukebox, Custom Avatars, Group DMs & Room Toys)  
+> **Status:** Draft v0.9 (Phase 7 Wave 1: Opt-In BYOK AI Agent Rails, Encrypted Secrets, SSRF Guard & Memory Privacy Controls)  
 > **Suite Version:** `mlkem768-mldsa65-aes256gcm-v1`  
 > **Transport Baseline:** TLS 1.3 with Post-Quantum Hybrid Key Exchange (`X25519MLKEM768`)
 
-This document defines the public wire contract between `campfire-server` and native clients (`campfire-client` or compatible third-party clients/bots) for Phase 0, Phase 1, Phase 2, Phase 3 Wave 1, Phase 5, Phase 5.1, Phase 5.5, and Phase 6 Wave 1. All byte layouts, domain-separation labels, and HTTP/WebSocket schemas in this spec are normative and verified by cross-language test vectors in `tests/vectors/pqc_v1_vectors.json`.
+This document defines the public wire contract between `campfire-server` and native clients (`campfire-client` or compatible third-party clients/bots) for Phase 0, Phase 1, Phase 2, Phase 3 Wave 1, Phase 5, Phase 5.1, Phase 5.5, Phase 6 Wave 1, and Phase 7 Wave 1. All byte layouts, domain-separation labels, and HTTP/WebSocket schemas in this spec are normative and verified by cross-language test vectors in `tests/vectors/pqc_v1_vectors.json`.
 
 ---
 
@@ -1059,6 +1059,47 @@ All events follow `{ "type": "<event>", "ts": "<ISO-8601 UTC>", "payload": { ...
 | `custom_room_updated` | `{ action: "created" \| "blob_uploaded" \| "deleted", scene_id, source, has_blob }` |
 | `jukebox_updated` | `{ action: "created" \| "blob_uploaded" \| "deleted", track_id, channel_id \| null, has_blob }` |
 | `bot_commands_updated` | `{ channel_id, bot_user_id, scope: "global" \| "channel" }` |
+| `ai_memory_request` | `{ request_id, bot_user_id, user_id, action: "view", created_at }` *(sent to owning AI agent bot)* |
+| `ai_memory_forget` | `{ request_id, bot_user_id, user_id, action: "forget", created_at }` *(sent to owning AI agent bot)* |
+| `ai_memory_purge` | `{ request_id, bot_user_id, user_id, action: "ban_purge", created_at }` *(sent to active AI agent bots on user ban)* |
+
+---
+
+## 8.3 Phase 7 Wave 1 — Opt-In BYOK AI Agent Rails (`ai_agents_opt_in`)
+
+AI agents are **strictly off by default** (`server_settings.ai_agents_enabled = false`). While disabled, `GET /api/v1/info` reports `ai_agents_enabled: false` (alongside capability `"ai_agents_opt_in"`), and agent creation, updates, handshake probes, and bot runtime routes fail closed with `403 Forbidden` (`"AI agents are disabled on this server"`).
+
+### Text-Channel-Only Invariant & Badges
+
+* Inviting a bot with an `ai_agent_configs` row via `POST /api/v1/admin/bots/{bot_id}/channels/{channel_id}` is **restricted strictly to `channel.type == "text"`**. Attempts against `campfire` or `video` channels return `400 Bad Request` (`"AI agents may only be invited to text channels"`); `dm` channels return `404 Not Found`.
+* AI agent badge metadata (`AiAgentBadgePublic`: `{ bot_user_id, username, display_name, provider_type: "cloud" | "local", provider_label }`) is exposed on:
+  * `ChannelPublic.ai_agents: list[AiAgentBadgePublic]`
+  * `BotListItem.ai_agent: AiAgentBadgePublic | null`
+  * `UserDirectoryEntry.ai_agent: AiAgentBadgePublic | null` (`GET /api/v1/users`, `GET /api/v1/users/me`)
+
+### At-Rest Secret Encryption & SSRF Policy
+
+* Provider `api_key` and `SOUL.md` instructions are encrypted at rest using `AES-256-GCM` with `HKDF-SHA384(CAMPFIRE_SECRET_KEY)` under purposes `"ai_agent_api_key"` and `"ai_agent_soul_md"`, and are rotated atomically by `rotate_server_secret_key()`.
+* Admin responses **never** return plaintext `api_key` or `soul_md` (only `has_api_key` / `has_soul_md`).
+* `endpoint_url` is strictly validated by the SSRF guard: `https://` is required by default; userinfo, fragments, control chars, non-HTTP(S) schemes, private/loopback/link-local/multicast/reserved/unspecified/CGNAT (`100.64.0.0/10`), and cloud metadata (`169.254.169.254`) are blocked on literal IPs and DNS answers. Plaintext `http://` and private/LAN hosts are allowed **only** when `provider_kind == "ollama"`, `allow_local_endpoint == true`, and the normalized hostname is explicitly listed in `CAMPFIRE_OLLAMA_ALLOWLIST` (cloud metadata and link-local remain blocked even on allowlist).
+
+### Endpoints
+
+| Method & Path | Auth | Purpose |
+| --- | --- | --- |
+| `GET /api/v1/admin/ai-agents` | `owner`, `admin` | List AI agents with usage/caps/actions/grants (never plaintext secrets). |
+| `POST /api/v1/admin/ai-agents` | `owner`, `admin` (`ai_agents_enabled`) | Provision bot user, one-time `cfb_` token, and encrypted `ai_agent_configs`. |
+| `PATCH /api/v1/admin/ai-agents/{bot_id}` | `owner`, `admin` (`ai_agents_enabled`) | Update provider/model/endpoint/caps/actions/write-only `api_key`/`soul_md`/`enabled`; emits `channel_updated`. |
+| `DELETE /api/v1/admin/ai-agents/{bot_id}` | `owner`, `admin` | Revoke tokens/keys, clear grants/commands/config, mark channels `cek_rotation_pending`, emit `cek_rotation_required` & disconnect WS. |
+| `POST /api/v1/admin/ai-agents/{bot_id}/test-handshake` | `owner`, `admin` (`ai_agents_enabled`) | SSRF-validated async HTTP handshake probe returning `{ ok, provider_kind, provider_type, model_name, latency_ms, error }` (API key scrubbed). |
+| `GET /api/v1/bots/me/ai-config` | Owning bot `cfb_` token (`ai_agents_enabled`) | Deliver runtime config + decrypted `api_key` and `soul_md` strictly to the owning companion bot over PQ TLS. |
+| `POST /api/v1/bots/me/ai-usage` | Owning bot `cfb_` token (`ai_agents_enabled`) | Increment `{ tokens_delta }` (`1..1000000`) with UTC day/month rollover and return `budget_exceeded`. |
+| `GET /api/v1/bots/me/memory-requests` | Owning bot `cfb_` token (`ai_agents_enabled`) | List pending `view`/`forget`/`ban_purge` requests for this bot. |
+| `POST /api/v1/bots/me/memory-requests/{req_id}/fulfill` | Owning bot `cfb_` token (`ai_agents_enabled`) | Mark request fulfilled with optional scrubbed `response_json` (`<= 16 KiB`). |
+| `GET /api/v1/ai-agents/{bot_id}/memories/me` | Non-bot user | Return latest `view` request (creating one if none exists or `?refresh=true`) and emit WS `ai_memory_request`. |
+| `DELETE /api/v1/ai-agents/{bot_id}/memories/me` | Non-bot user | Enqueue `forget` request and emit WS `ai_memory_forget`. |
+
+* Banning a user via `POST /api/v1/admin/users/{user_id}/ban` automatically enqueues `ai_memory_requests(action="ban_purge")` for all active AI agent bots and emits WS `ai_memory_purge`.
 
 ---
 

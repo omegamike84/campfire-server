@@ -14,6 +14,16 @@ FederationAccessType = Literal["local_only", "federated_public", "federated_allo
 MessageType = Literal["default", "poll", "system"]
 
 
+class AiAgentBadgePublic(BaseModel):
+    """Non-secret badge metadata identifying an opt-in AI agent in UI surfaces."""
+
+    bot_user_id: UUID
+    username: str
+    display_name: str
+    provider_type: Literal["cloud", "local"]
+    provider_label: str
+
+
 class UserPublic(BaseModel):
     """Non-secret user profile returned on auth endpoints."""
 

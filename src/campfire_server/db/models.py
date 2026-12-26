@@ -87,6 +87,10 @@ class ServerSettings(Base):
     telemetry_opt_in: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=text("false")
     )
+    # Phase 7 opt-in AI agents kill-switch (default-off)
+    ai_agents_enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
@@ -1030,3 +1034,106 @@ class BotCommand(Base):
         onupdate=_utcnow,
         server_default=func.now(),
     )
+
+
+class AiAgentConfig(Base):
+    """Opt-in AI companion configuration bound 1:1 to a ``users(is_bot=true)`` row."""
+
+    __tablename__ = "ai_agent_configs"
+    __table_args__ = (
+        CheckConstraint(
+            "provider_kind IN "
+            "('gemini','anthropic','xai','openai','ollama','openrouter','openai_compat')",
+            name="provider_kind_valid",
+        ),
+        CheckConstraint("provider_type IN ('cloud','local')", name="provider_type_valid"),
+        CheckConstraint("invocation_mode IN ('explicit','passive')", name="invocation_mode_valid"),
+        CheckConstraint(
+            "daily_token_cap BETWEEN 1000 AND 10000000",
+            name="daily_token_cap_bounds",
+        ),
+        CheckConstraint(
+            "monthly_token_cap BETWEEN 1000 AND 100000000",
+            name="monthly_token_cap_bounds",
+        ),
+        CheckConstraint(
+            "user_cooldown_seconds BETWEEN 0 AND 3600",
+            name="user_cooldown_bounds",
+        ),
+    )
+
+    bot_user_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    provider_kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    provider_type: Mapped[str] = mapped_column(String(16), nullable=False)
+    provider_label: Mapped[str] = mapped_column(String(48), nullable=False)
+    model_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    endpoint_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    allow_local_endpoint: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    api_key_enc: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    soul_md_enc: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    invocation_mode: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="explicit", server_default=text("'explicit'")
+    )
+    daily_token_cap: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=50000, server_default=text("50000")
+    )
+    monthly_token_cap: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1000000, server_default=text("1000000")
+    )
+    user_cooldown_seconds: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=10, server_default=text("10")
+    )
+    allowed_actions_json: Mapped[list[str]] = mapped_column(_JSONB, nullable=False, default=list)
+    memory_enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=text("true")
+    )
+    tokens_used_today: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    tokens_used_month: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    usage_day: Mapped[str | None] = mapped_column(String(10), nullable=True)
+    usage_month: Mapped[str | None] = mapped_column(String(7), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=_utcnow,
+        onupdate=_utcnow,
+        server_default=func.now(),
+    )
+
+
+class AiMemoryRequest(Base):
+    """Per-user AI memory view/forget requests and automated ban-purge queue."""
+
+    __tablename__ = "ai_memory_requests"
+    __table_args__ = (
+        CheckConstraint("action IN ('view','forget','ban_purge')", name="action_valid"),
+        CheckConstraint("status IN ('pending','fulfilled')", name="status_valid"),
+        Index("ix_ai_memory_requests_bot_user_id_status", "bot_user_id", "status"),
+    )
+
+    id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
+    bot_user_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    user_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    action: Mapped[str] = mapped_column(String(16), nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="pending", server_default=text("'pending'")
+    )
+    response_json: Mapped[dict[str, Any] | None] = mapped_column(_JSONB, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+    fulfilled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

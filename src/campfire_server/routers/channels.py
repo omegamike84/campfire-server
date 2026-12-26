@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from campfire_server.config import Settings
 from campfire_server.db.models import (
+    AiAgentConfig,
     Attachment,
     BotChannelGrant,
     Channel,
@@ -41,7 +42,12 @@ from campfire_server.rooms.livekit_service import LiveKitServiceProtocol, build_
 from campfire_server.rooms.manifests import RoomManifestRegistry
 from campfire_server.rooms.state import RoomStateManager
 from campfire_server.routers.friends import ensure_dm_not_blocked
-from campfire_server.routers.schemas import ChannelType, FederationAccessType, RoleType
+from campfire_server.routers.schemas import (
+    AiAgentBadgePublic,
+    ChannelType,
+    FederationAccessType,
+    RoleType,
+)
 from campfire_server.security.deps import (
     STAFF_ROLES,
     AuthContext,
@@ -88,6 +94,7 @@ class ChannelPublic(BaseModel):
     has_bots: bool = False
     bot_count: int = 0
     bot_names: list[str] = Field(default_factory=list)
+    ai_agents: list[AiAgentBadgePublic] = Field(default_factory=list)
     created_at: datetime
 
 
@@ -238,13 +245,57 @@ async def _load_channel_bots_map(
     return mapping
 
 
+async def _load_channel_ai_agents_map(
+    db: AsyncSession,
+    channel_ids: list[UUID],
+) -> dict[UUID, list[AiAgentBadgePublic]]:
+    """Return active, non-banned AI agent badge metadata granted to each channel."""
+    if not channel_ids:
+        return {}
+    rows = (
+        await db.execute(
+            select(
+                BotChannelGrant.channel_id,
+                User.id,
+                User.username,
+                User.display_name,
+                AiAgentConfig.provider_type,
+                AiAgentConfig.provider_label,
+            )
+            .join(User, User.id == BotChannelGrant.bot_user_id)
+            .join(AiAgentConfig, AiAgentConfig.bot_user_id == User.id)
+            .where(
+                BotChannelGrant.channel_id.in_(channel_ids),
+                User.is_bot.is_(True),
+                User.status == "active",
+                User.is_banned.is_(False),
+            )
+            .order_by(User.display_name.asc(), User.username.asc())
+        )
+    ).all()
+    mapping: dict[UUID, list[AiAgentBadgePublic]] = {}
+    for ch_id, bot_uid, username, display_name, provider_type, provider_label in rows:
+        mapping.setdefault(ch_id, []).append(
+            AiAgentBadgePublic(
+                bot_user_id=bot_uid,
+                username=username,
+                display_name=display_name,
+                provider_type=provider_type,  # type: ignore[arg-type]
+                provider_label=provider_label,
+            )
+        )
+    return mapping
+
+
 def _channel_to_public(
     row: Channel,
     *,
     occupant_count: int = 0,
     bot_names: list[str] | None = None,
+    ai_agents: list[AiAgentBadgePublic] | None = None,
 ) -> ChannelPublic:
     names = list(bot_names) if bot_names else []
+    badges = list(ai_agents) if ai_agents else []
     return ChannelPublic(
         id=row.id,
         name=row.name,
@@ -265,6 +316,7 @@ def _channel_to_public(
         has_bots=bool(names),
         bot_count=len(names),
         bot_names=names,
+        ai_agents=badges,
         created_at=row.created_at,
     )
 
@@ -361,13 +413,16 @@ async def list_channels(
             .order_by(Channel.position.asc(), Channel.created_at.asc())
         )
     rows = (await db.execute(stmt)).scalars().all()
-    bots_by_channel = await _load_channel_bots_map(db, [row.id for row in rows])
+    row_ids = [row.id for row in rows]
+    bots_by_channel = await _load_channel_bots_map(db, row_ids)
+    ai_agents_by_channel = await _load_channel_ai_agents_map(db, row_ids)
     room_state = getattr(request.app.state, "room_state", None)
     return [
         _channel_to_public(
             row,
             occupant_count=room_state.occupancy_count(row.id) if room_state is not None else 0,
             bot_names=bots_by_channel.get(row.id),
+            ai_agents=ai_agents_by_channel.get(row.id),
         )
         for row in rows
     ]
@@ -388,11 +443,13 @@ async def get_channel(
         )
     channel = await ensure_channel_access(db, channel_id, auth.user.id, is_bot=auth.user.is_bot)
     bots_by_channel = await _load_channel_bots_map(db, [channel.id])
+    ai_agents_by_channel = await _load_channel_ai_agents_map(db, [channel.id])
     room_state = getattr(request.app.state, "room_state", None)
     return _channel_to_public(
         channel,
         occupant_count=room_state.occupancy_count(channel.id) if room_state is not None else 0,
         bot_names=bots_by_channel.get(channel.id),
+        ai_agents=ai_agents_by_channel.get(channel.id),
     )
 
 
@@ -618,10 +675,12 @@ async def update_channel(
     lk_service: LiveKitServiceProtocol | None = getattr(request.app.state, "livekit_service", None)
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
     bots_by_channel = await _load_channel_bots_map(db, [ch_id])
+    ai_agents_by_channel = await _load_channel_ai_agents_map(db, [ch_id])
     ch_public = _channel_to_public(
         channel,
         occupant_count=room_state.occupancy_count(ch_id) if room_state is not None else 0,
         bot_names=bots_by_channel.get(ch_id),
+        ai_agents=ai_agents_by_channel.get(ch_id),
     )
     # Release DB connection before LiveKit RPCs and WS broadcasts.
     await db.close()

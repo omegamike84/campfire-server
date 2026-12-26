@@ -318,13 +318,16 @@ def test_alembic_0014_single_head_roundtrip_and_pg_ddl(tmp_path: Path) -> None:
     cfg.set_main_option("script_location", str(_SERVER_ROOT / "alembic"))
 
     script = ScriptDirectory.from_config(cfg)
-    assert script.get_heads() == ["0014_phase6_rooms_jukebox_group_dms"]
+    assert len(script.get_heads()) == 1
+    rev = script.get_revision("0014_phase6_rooms_jukebox_group_dms")
+    assert rev is not None
+    assert rev.down_revision == "0013_phase55_bots_and_commands"
 
     db_path = tmp_path / "mig0014.db"
     db_url = f"sqlite:///{db_path}"
     cfg.set_main_option("sqlalchemy.url", db_url)
 
-    command.upgrade(cfg, "head")
+    command.upgrade(cfg, "0014_phase6_rooms_jukebox_group_dms")
     sync_engine = create_engine(db_url)
     with sync_engine.connect() as conn:
         insp = inspect(conn)
@@ -358,7 +361,7 @@ def test_alembic_0014_single_head_roundtrip_and_pg_ddl(tmp_path: Path) -> None:
         assert dm_cols["pair_key"]["nullable"] is False
     sync_engine2.dispose()
 
-    command.upgrade(cfg, "head")
+    command.upgrade(cfg, "0014_phase6_rooms_jukebox_group_dms")
 
     # Offline PostgreSQL DDL sanity check
     pg_cfg = AlembicConfig(str(alembic_ini))

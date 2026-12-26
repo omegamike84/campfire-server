@@ -31,7 +31,13 @@ from typing import Final
 from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import Session as SyncSession
 
-from campfire_server.db.models import ModerationLog, ServerSettings, User, UserMfaBackupCode
+from campfire_server.db.models import (
+    AiAgentConfig,
+    ModerationLog,
+    ServerSettings,
+    User,
+    UserMfaBackupCode,
+)
 from campfire_server.pqc import (
     HYBRID_SIG_PRIV_LEN,
     PqcDecryptionError,
@@ -39,6 +45,8 @@ from campfire_server.pqc import (
     encrypt_server_secret,
 )
 from campfire_server.security.server_secrets import (
+    AI_AGENT_API_KEY_PURPOSE,
+    AI_AGENT_SOUL_MD_PURPOSE,
     SERVER_SECRETS_PURPOSE,
     decrypt_mod_log_note,
     encrypt_mod_log_note,
@@ -75,6 +83,7 @@ class RotationSummary:
     unused_backup_codes: int
     backup_codes_invalidated: bool
     jwt_access_tokens_invalidated: bool = True
+    ai_agent_secrets_rotated: int = 0
 
 
 def parse_secret_key_hex(raw_hex: str, *, label: str) -> bytes:
@@ -197,6 +206,7 @@ def rotate_server_secret_key(
     mod_logs_skipped_opaque = 0
     totp_secrets_rotated = 0
     emails_rotated = 0
+    ai_agent_secrets_rotated = 0
 
     try:
         with SyncSession(bind=engine) as session:
@@ -293,6 +303,55 @@ def rotate_server_secret_key(
                         "cannot re-key blind index"
                     )
 
+            # 5b. AiAgentConfig.api_key_enc & soul_md_enc
+            ai_rows = (
+                session.execute(
+                    select(AiAgentConfig).where(
+                        AiAgentConfig.api_key_enc.is_not(None)
+                        | AiAgentConfig.soul_md_enc.is_not(None)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for ai_row in ai_rows:
+                if ai_row.api_key_enc is not None:
+                    try:
+                        raw_api_key = decrypt_server_secret(
+                            old_key_bytes,
+                            AI_AGENT_API_KEY_PURPOSE,
+                            ai_row.api_key_enc,
+                        )
+                    except (PqcDecryptionError, ValueError) as exc:
+                        raise RotationError(
+                            f"Failed to decrypt ai_agent_configs.api_key_enc for bot "
+                            f"'{ai_row.bot_user_id}' with old key"
+                        ) from exc
+                    ai_row.api_key_enc = encrypt_server_secret(
+                        new_key_bytes,
+                        AI_AGENT_API_KEY_PURPOSE,
+                        raw_api_key,
+                    )
+                    ai_agent_secrets_rotated += 1
+                if ai_row.soul_md_enc is not None:
+                    try:
+                        raw_soul = decrypt_server_secret(
+                            old_key_bytes,
+                            AI_AGENT_SOUL_MD_PURPOSE,
+                            ai_row.soul_md_enc,
+                        )
+                    except (PqcDecryptionError, ValueError) as exc:
+                        raise RotationError(
+                            f"Failed to decrypt ai_agent_configs.soul_md_enc for bot "
+                            f"'{ai_row.bot_user_id}' with old key"
+                        ) from exc
+                    ai_row.soul_md_enc = encrypt_server_secret(
+                        new_key_bytes,
+                        AI_AGENT_SOUL_MD_PURPOSE,
+                        raw_soul,
+                    )
+                    ai_agent_secrets_rotated += 1
+
             # 6. Inspect UserMfaBackupCode counts (HMAC-SHA384 keyed by CAMPFIRE_SECRET_KEY)
             users_with_backup_codes = int(
                 session.execute(
@@ -360,4 +419,5 @@ def rotate_server_secret_key(
         unused_backup_codes=unused_backup_codes,
         backup_codes_invalidated=backup_code_rows > 0,
         jwt_access_tokens_invalidated=True,
+        ai_agent_secrets_rotated=ai_agent_secrets_rotated,
     )

@@ -821,13 +821,18 @@ def test_alembic_0011_remaps_retired_scenes_and_updates_default(tmp_path: Path) 
     eng = create_engine(sqlite_url)
     try:
         with SyncSession(eng) as s:
-            s.add(
-                ServerSettings(
-                    id=1,
-                    community_name="Legacy",
-                    default_campfire_scene_id="starship_bridge_2d_v1",
-                    server_sig_public_key=b"\x01" * 32,
-                )
+            s.execute(
+                text(
+                    "INSERT INTO server_settings "
+                    "(id, community_name, max_upload_bytes, user_quota_bytes, "
+                    "max_stream_bitrate_kbps, max_concurrent_streams, require_invite, "
+                    "require_mfa_for_staff, default_campfire_scene_id, "
+                    "server_sig_public_key, nexus_list_publicly, telemetry_opt_in, "
+                    "updated_at) "
+                    "VALUES (1, 'Legacy', 52428800, 2147483648, 6000, 4, true, false, "
+                    "'starship_bridge_2d_v1', :pub, false, false, CURRENT_TIMESTAMP)"
+                ),
+                {"pub": b"\x01" * 32},
             )
             for name, pos, scene_id, theme_tag in (
                 ("Old Deck", 0, "starship_bridge_2d_v1", "scifi"),

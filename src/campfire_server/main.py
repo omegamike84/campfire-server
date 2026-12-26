@@ -69,6 +69,7 @@ from campfire_server.rooms import (
 from campfire_server.rooms.manifests import manifest_from_custom_room
 from campfire_server.routers import (
     admin,
+    ai_agents,
     attachments,
     auth,
     avatars,
@@ -133,6 +134,7 @@ class ServerInfoResponse(BaseModel):
     scene_ids: list[str]
     scenes: list[SceneInfo] = Field(default_factory=list)
     default_campfire_scene_id: str = "retro_forest_camp_2d_v1"
+    ai_agents_enabled: bool = False
     has_server_icon: bool = False
     icon_sha256: str | None = None
 
@@ -520,6 +522,7 @@ def create_app(
             "custom_avatars",
             "group_dms_e2ee",
             "room_toys",
+            "ai_agents_opt_in",
         ):
             if cap not in caps:
                 caps.append(cap)
@@ -570,6 +573,9 @@ def create_app(
             scene_ids=scene_ids,
             scenes=scenes,
             default_campfire_scene_id=default_scene_id,
+            ai_agents_enabled=(
+                bool(server_cfg.ai_agents_enabled) if server_cfg is not None else False
+            ),
             has_server_icon=has_icon,
             icon_sha256=server_cfg.icon_sha256 if (server_cfg and has_icon) else None,
         )
@@ -719,6 +725,7 @@ def create_app(
     app.include_router(jukebox.router)
     app.include_router(invites.router)
     app.include_router(bots.router)
+    app.include_router(ai_agents.router)
     app.include_router(admin.router)
 
     if cfg.dev_mode:

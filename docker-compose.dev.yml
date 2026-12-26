@@ -61,6 +61,7 @@ services:
       CAMPFIRE_LIVEKIT_API_KEY: ${CAMPFIRE_LIVEKIT_API_KEY:-devkey}
       CAMPFIRE_LIVEKIT_API_SECRET: ${CAMPFIRE_LIVEKIT_API_SECRET:-devsecret-campfire-phase0-change-me-32chars}
       FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-172.28.0.10}
+      CAMPFIRE_OLLAMA_ALLOWLIST: ${CAMPFIRE_OLLAMA_ALLOWLIST:-}
       CAMPFIRE_LOG_LEVEL: ${CAMPFIRE_LOG_LEVEL:-INFO}
     volumes:
       - campfire_api_data:/data
@@ -96,6 +97,25 @@ services:
     networks:
       - campfire_net
 
+  companion:
+    # Opt-in Phase 7 BYOK AI agent sidecar (disabled by default; enable with --profile companion)
+    profiles: ["companion"]
+    image: ${CAMPFIRE_COMPANION_IMAGE:-ghcr.io/campfire/campfire-companion:dev}
+    restart: unless-stopped
+    environment:
+      CAMPFIRE_SERVER_URL: ${CAMPFIRE_COMPANION_SERVER_URL:-http://api:8000}
+      CAMPFIRE_BOT_TOKEN: ${CAMPFIRE_COMPANION_BOT_TOKEN:-}
+      CAMPFIRE_COMPANION_DATA_DIR: /data
+      CAMPFIRE_OLLAMA_ALLOWLIST: ${CAMPFIRE_OLLAMA_ALLOWLIST:-}
+      CAMPFIRE_LOG_LEVEL: ${CAMPFIRE_LOG_LEVEL:-INFO}
+    volumes:
+      - campfire_companion_data:/data
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      - campfire_net
+
 networks:
   campfire_net:
     driver: bridge
@@ -108,3 +128,4 @@ volumes:
   caddy_config:
   campfire_api_data:
   campfire_pg_data:
+  campfire_companion_data:

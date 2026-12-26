@@ -9,8 +9,8 @@ from pydantic import BaseModel, ConfigDict
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from campfire_server.db.models import Friendship, User
-from campfire_server.routers.schemas import RoleType
+from campfire_server.db.models import AiAgentConfig, Friendship, User
+from campfire_server.routers.schemas import AiAgentBadgePublic, RoleType
 from campfire_server.security.deps import (
     AuthContext,
     get_current_auth,
@@ -41,6 +41,7 @@ class UserDirectoryEntry(BaseModel):
     is_bot: bool = False
     has_avatar: bool = False
     avatar_sha256: str | None = None
+    ai_agent: AiAgentBadgePublic | None = None
 
 
 class UserDirectoryWithPresence(UserDirectoryEntry):
@@ -57,7 +58,11 @@ class UpdateAvatarRequest(BaseModel):
     image_b64: str
 
 
-def _user_to_profile(user: User) -> UserDirectoryEntry:
+def _user_to_profile(
+    user: User,
+    *,
+    ai_agent: AiAgentBadgePublic | None = None,
+) -> UserDirectoryEntry:
     has_avatar = bool(user.avatar_sha256)
     return UserDirectoryEntry(
         id=user.id,
@@ -69,6 +74,7 @@ def _user_to_profile(user: User) -> UserDirectoryEntry:
         is_bot=user.is_bot,
         has_avatar=has_avatar,
         avatar_sha256=user.avatar_sha256 if has_avatar else None,
+        ai_agent=ai_agent,
     )
 
 
@@ -96,9 +102,21 @@ async def _broadcast_avatar_updated(
 @router.get("/me", response_model=UserDirectoryEntry)
 async def get_my_profile(
     auth: AuthContext = Depends(get_current_auth_allow_unregistered_bot),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> UserDirectoryEntry:
     """Return the authenticated caller's profile summary."""
-    return _user_to_profile(auth.user)
+    ai_badge: AiAgentBadgePublic | None = None
+    if auth.user.is_bot:
+        ai_cfg = await db.get(AiAgentConfig, auth.user.id)
+        if ai_cfg is not None:
+            ai_badge = AiAgentBadgePublic(
+                bot_user_id=auth.user.id,
+                username=auth.user.username,
+                display_name=auth.user.display_name,
+                provider_type=ai_cfg.provider_type,  # type: ignore[arg-type]
+                provider_label=ai_cfg.provider_label,
+            )
+    return _user_to_profile(auth.user, ai_agent=ai_badge)
 
 
 @router.get("", response_model=list[UserDirectoryWithPresence])
@@ -132,6 +150,30 @@ async def list_users(
             blocked_peer_ids.add(pid)
         elif pid == auth.user.id:
             blocked_peer_ids.add(uid)
+    bot_ids = [u.id for u in rows if u.is_bot]
+    ai_badge_map: dict[UUID, AiAgentBadgePublic] = {}
+    if bot_ids:
+        ai_rows = (
+            await db.execute(
+                select(
+                    AiAgentConfig.bot_user_id,
+                    AiAgentConfig.provider_type,
+                    AiAgentConfig.provider_label,
+                    User.username,
+                    User.display_name,
+                )
+                .join(User, User.id == AiAgentConfig.bot_user_id)
+                .where(AiAgentConfig.bot_user_id.in_(bot_ids))
+            )
+        ).all()
+        for b_id, p_type, p_label, b_username, b_display in ai_rows:
+            ai_badge_map[b_id] = AiAgentBadgePublic(
+                bot_user_id=b_id,
+                username=b_username,
+                display_name=b_display,
+                provider_type=p_type,  # type: ignore[arg-type]
+                provider_label=p_label,
+            )
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
     result: list[UserDirectoryWithPresence] = []
     for user in rows:
@@ -152,6 +194,7 @@ async def list_users(
                 is_bot=user.is_bot,
                 has_avatar=has_avatar,
                 avatar_sha256=user.avatar_sha256 if has_avatar else None,
+                ai_agent=ai_badge_map.get(user.id),
                 presence=presence,
             )
         )

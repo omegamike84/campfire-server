@@ -106,6 +106,10 @@ class Settings(BaseSettings):
     smtp_starttls: bool = Field(default=True)
     smtp_tls: bool = Field(default=False)
 
+    # Optional comma-separated hostnames permitted for local Ollama HTTP endpoints.
+    # Empty by default so all non-allowlisted HTTP / private-IP endpoints stay blocked.
+    ollama_allowlist: str = Field(default="")
+
     log_level: str = Field(default="INFO")
 
     @field_validator("default_campfire_scene_id")
@@ -178,3 +182,9 @@ class Settings(BaseSettings):
     @property
     def secret_key_bytes(self) -> bytes:
         return bytes.fromhex(self.secret_key.get_secret_value().strip())
+
+    @property
+    def ollama_allowlist_hosts(self) -> tuple[str, ...]:
+        from campfire_server.security.ssrf import parse_ollama_allowlist
+
+        return parse_ollama_allowlist(self.ollama_allowlist)
