@@ -31,6 +31,7 @@ from campfire_server.db.models import (
 )
 from campfire_server.pqc import ARGON2_SALT_LEN
 from campfire_server.rooms.livekit_service import LiveKitServiceProtocol, build_room_name
+from campfire_server.rooms.manifests import RoomManifestRegistry
 from campfire_server.rooms.state import RoomStateManager
 from campfire_server.routers.schemas import RoleType
 from campfire_server.security.deps import (
@@ -203,6 +204,7 @@ class AdminSettingsResponse(BaseModel):
     max_concurrent_streams: int
     require_invite: bool
     require_mfa_for_staff: bool
+    default_campfire_scene_id: str = "forest_camp_v1"
     smtp_configured: bool
     smtp_host: str | None = None
     smtp_port: int | None = None
@@ -231,6 +233,7 @@ class UpdateAdminSettingsRequest(BaseModel):
     max_concurrent_streams: int | None = Field(default=None, ge=1, le=16)
     require_invite: bool | None = None
     require_mfa_for_staff: bool | None = None
+    default_campfire_scene_id: str | None = Field(default=None, min_length=1, max_length=64)
     smtp: SmtpSettingsUpdate | None = None
     clear_smtp: bool = False
 
@@ -388,6 +391,7 @@ async def _broadcast_server_settings(ws_hub: AppWsHub | None, row: ServerSetting
             "max_upload_bytes": row.max_upload_bytes,
             "max_stream_bitrate_kbps": row.max_stream_bitrate_kbps,
             "max_concurrent_streams": row.max_concurrent_streams,
+            "default_campfire_scene_id": row.default_campfire_scene_id,
             "has_server_icon": has_icon,
             "icon_sha256": row.icon_sha256 if has_icon else None,
         },
@@ -416,6 +420,7 @@ def _build_settings_response(
         max_concurrent_streams=row.max_concurrent_streams,
         require_invite=row.require_invite,
         require_mfa_for_staff=row.require_mfa_for_staff,
+        default_campfire_scene_id=row.default_campfire_scene_id,
         smtp_configured=smtp_configured,
         smtp_host=str(smtp_host) if smtp_host else None,
         smtp_port=int(smtp_cfg["port"]) if smtp_cfg.get("port") is not None else None,
@@ -1224,6 +1229,16 @@ async def update_admin_settings(
     if "require_mfa_for_staff" in fields and payload.require_mfa_for_staff is not None:
         row.require_mfa_for_staff = payload.require_mfa_for_staff
         changed_fields.append("require_mfa_for_staff")
+    if "default_campfire_scene_id" in fields and payload.default_campfire_scene_id is not None:
+        candidate_scene = payload.default_campfire_scene_id.strip()
+        manifests: RoomManifestRegistry = request.app.state.room_manifests
+        if not candidate_scene or manifests.get(candidate_scene) is None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Unknown campfire scene_id '{payload.default_campfire_scene_id}'",
+            )
+        row.default_campfire_scene_id = candidate_scene
+        changed_fields.append("default_campfire_scene_id")
 
     if row.user_quota_bytes < row.max_upload_bytes:
         raise HTTPException(
@@ -1303,6 +1318,7 @@ async def update_admin_settings(
             "max_upload_bytes",
             "max_stream_bitrate_kbps",
             "max_concurrent_streams",
+            "default_campfire_scene_id",
         )
     ):
         ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)

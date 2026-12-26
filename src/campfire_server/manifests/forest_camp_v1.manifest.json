@@ -1,6 +1,8 @@
 {
 	"schema_version": 1,
 	"scene_id": "forest_camp_v1",
+	"display_name": "Forest Camp",
+	"renderer": "3d",
 	"theme_tag": "fantasy",
 	"max_occupants": 16,
 	"triangle_count": 68976,

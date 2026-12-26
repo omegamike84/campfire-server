@@ -38,6 +38,10 @@ class RoomManifest:
     screen_ids: frozenset[str]
     keeper_ids: frozenset[str]
     raw: dict[str, Any]
+    renderer: str = "3d"
+    display_name: str = ""
+    tile_size: int | None = None
+    mood_preset: str | None = None
 
 
 class RoomManifestRegistry:
@@ -86,6 +90,40 @@ class RoomManifestRegistry:
             if not isinstance(theme_tag, str):
                 theme_tag = ""
 
+            raw_renderer = data.get("renderer", "3d")
+            if not isinstance(raw_renderer, str) or raw_renderer not in {"3d", "2d"}:
+                raise ValueError(
+                    f"Manifest {manifest_path.name} renderer must be '3d' or '2d'"
+                )
+
+            raw_display_name = data.get("display_name")
+            if isinstance(raw_display_name, str) and raw_display_name.strip():
+                display_name = raw_display_name.strip()
+            else:
+                display_name = scene_id.replace("_", " ").title()
+
+            raw_tile_size = data.get("tile_size")
+            tile_size: int | None = None
+            if raw_tile_size is not None:
+                if (
+                    isinstance(raw_tile_size, bool)
+                    or not isinstance(raw_tile_size, int)
+                    or raw_tile_size <= 0
+                ):
+                    raise ValueError(
+                        f"Manifest {manifest_path.name} tile_size must be a positive integer"
+                    )
+                tile_size = raw_tile_size
+
+            raw_mood_preset = data.get("mood_preset")
+            mood_preset: str | None = None
+            if raw_mood_preset is not None:
+                if not isinstance(raw_mood_preset, str):
+                    raise ValueError(
+                        f"Manifest {manifest_path.name} mood_preset must be a string"
+                    )
+                mood_preset = raw_mood_preset.strip() or None
+
             loaded[scene_id] = RoomManifest(
                 scene_id=scene_id,
                 schema_version=schema_version,
@@ -96,6 +134,10 @@ class RoomManifestRegistry:
                 screen_ids=_extract_ids(data.get("screens")),
                 keeper_ids=_extract_ids(data.get("keepers")),
                 raw=data,
+                renderer=raw_renderer,
+                display_name=display_name,
+                tile_size=tile_size,
+                mood_preset=mood_preset,
             )
 
         self._manifests = loaded
@@ -128,3 +170,14 @@ class RoomManifestRegistry:
     def list_scene_ids(self) -> list[str]:
         """Return sorted scene IDs loaded in this registry."""
         return sorted(self._manifests.keys())
+
+    def list_manifests(self) -> list[RoomManifest]:
+        """Return manifests sorted stably (3D first, ``forest_camp_v1`` pinned, then id)."""
+        return sorted(
+            self._manifests.values(),
+            key=lambda m: (
+                0 if m.renderer == "3d" else 1,
+                0 if m.scene_id == "forest_camp_v1" else 1,
+                m.scene_id,
+            ),
+        )

@@ -65,6 +65,12 @@ class ServerSettings(Base):
     require_mfa_for_staff: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=text("false")
     )
+    default_campfire_scene_id: Mapped[str] = mapped_column(
+        String(64),
+        nullable=False,
+        default="forest_camp_v1",
+        server_default=text("'forest_camp_v1'"),
+    )
     server_password_hash: Mapped[str | None] = mapped_column(String(255), nullable=True)
     server_sig_public_key: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
     encrypted_server_secrets: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
@@ -490,6 +496,29 @@ class AvatarPreset(Base):
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=_utcnow,
+        onupdate=_utcnow,
+        server_default=func.now(),
+    )
+
+
+class UserCampfireAvatar(Base):
+    """Per-user, per-channel avatar preset override."""
+
+    __tablename__ = "user_campfire_avatars"
+
+    user_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    channel_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("channels.id", ondelete="CASCADE"), primary_key=True, index=True
+    )
+    preset_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("avatar_presets.id", ondelete="CASCADE"), nullable=False
     )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),

@@ -744,7 +744,8 @@ def test_alembic_single_head_and_full_0001_to_0007_roundtrip(tmp_path: Path) -> 
     cfg = AlembicConfig(str(_SERVER_ROOT / "alembic.ini"))
     cfg.set_main_option("script_location", str(_SERVER_ROOT / "alembic"))
     script = ScriptDirectory.from_config(cfg)
-    assert script.get_heads() == ["0007_scalability_indexes"]
+    assert len(script.get_heads()) == 1
+    assert script.get_revision("0007_scalability_indexes") is not None
 
     # Check PostgreSQL offline SQL for 0007
     pg_buf = io.StringIO()

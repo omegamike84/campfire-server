@@ -21,6 +21,7 @@ from campfire_server.db.models import (
     ChannelKeyEnvelope,
     ChannelKeyEpoch,
     ChannelMember,
+    ServerSettings,
     User,
     UserIdentityKey,
 )
@@ -34,6 +35,7 @@ from campfire_server.pqc import (
     sig_verify_async,
 )
 from campfire_server.rooms.livekit_service import LiveKitServiceProtocol, build_room_name
+from campfire_server.rooms.manifests import RoomManifestRegistry
 from campfire_server.rooms.state import RoomStateManager
 from campfire_server.routers.schemas import ChannelType, FederationAccessType, RoleType
 from campfire_server.security.deps import (
@@ -300,15 +302,25 @@ async def create_channel(
                 detail="One or more member_ids are unknown, inactive, or banned",
             )
 
+    manifests: RoomManifestRegistry = request.app.state.room_manifests
     scene_id = payload.scene_id
+    theme_tag = payload.theme_tag
     if payload.type == "campfire":
         if scene_id is None:
-            scene_id = cfg.scene_ids[0] if cfg.scene_ids else "forest_camp_v1"
-        if scene_id not in cfg.scene_ids:
+            server_cfg = await db.get(ServerSettings, 1)
+            scene_id = (
+                server_cfg.default_campfire_scene_id
+                if server_cfg is not None and server_cfg.default_campfire_scene_id
+                else (cfg.default_campfire_scene_id or "forest_camp_v1")
+            )
+        manifest = manifests.get(scene_id)
+        if manifest is None:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail=f"Unknown campfire scene_id '{scene_id}'",
             )
+        if "theme_tag" not in payload.model_fields_set and manifest.theme_tag:
+            theme_tag = manifest.theme_tag
 
     channel = Channel(
         name=payload.name.strip(),
@@ -318,7 +330,7 @@ async def create_channel(
         is_private=payload.is_private,
         federation_access=payload.federation_access,
         current_key_epoch=1,
-        theme_tag=payload.theme_tag,
+        theme_tag=theme_tag,
         scene_id=scene_id,
         max_occupants=payload.max_occupants,
     )
@@ -371,7 +383,7 @@ async def update_channel(
             detail="Channel not found",
         )
 
-    cfg: Settings = request.app.state.settings
+    manifests: RoomManifestRegistry = request.app.state.room_manifests
     fields = payload.model_fields_set
 
     if "name" in fields and payload.name is not None:
@@ -401,15 +413,15 @@ async def update_channel(
     if "max_occupants" in fields and payload.max_occupants is not None:
         channel.max_occupants = payload.max_occupants
     if "scene_id" in fields:
-        if (
-            channel.type == "campfire"
-            and payload.scene_id is not None
-            and payload.scene_id not in cfg.scene_ids
-        ):
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail=f"Unknown campfire scene_id '{payload.scene_id}'",
-            )
+        if channel.type == "campfire" and payload.scene_id is not None:
+            manifest = manifests.get(payload.scene_id)
+            if manifest is None:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail=f"Unknown campfire scene_id '{payload.scene_id}'",
+                )
+            if payload.scene_id != channel.scene_id and "theme_tag" not in fields:
+                channel.theme_tag = manifest.theme_tag or None
         channel.scene_id = payload.scene_id
 
     was_private = channel.is_private

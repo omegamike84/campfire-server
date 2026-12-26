@@ -96,6 +96,16 @@ _HEX_SHA384_RE = re.compile(r"^[0-9a-fA-F]{96}$")
 _ROLE_TYPE = Literal["owner", "admin", "moderator", "member"]
 
 
+class SceneInfo(BaseModel):
+    scene_id: str
+    display_name: str
+    renderer: Literal["3d", "2d"]
+    theme_tag: str
+    max_occupants: int
+    tile_size: int | None = None
+    mood_preset: str | None = None
+
+
 class ServerInfoResponse(BaseModel):
     server_version: str
     api_version: str
@@ -109,6 +119,8 @@ class ServerInfoResponse(BaseModel):
     max_concurrent_streams: int = 4
     capabilities: list[str]
     scene_ids: list[str]
+    scenes: list[SceneInfo] = Field(default_factory=list)
+    default_campfire_scene_id: str = "forest_camp_v1"
     has_server_icon: bool = False
     icon_sha256: str | None = None
 
@@ -357,7 +369,10 @@ def create_app(
             try:
                 async with active_session_factory() as db_session:
                     await ensure_server_initialized(
-                        db_session, cfg, server_identity.public_key
+                        db_session,
+                        cfg,
+                        server_identity.public_key,
+                        room_manifests=app.state.room_manifests,
                     )
             except (SQLAlchemyError, OSError) as exc:
                 logger.warning(
@@ -457,6 +472,31 @@ def create_app(
         if is_smtp_configured(cfg, server_cfg) and "smtp_reset" not in caps:
             caps.append("smtp_reset")
 
+        manifests = app.state.room_manifests.list_manifests()
+        scene_ids = [m.scene_id for m in manifests]
+        seen_scene_ids = set(scene_ids)
+        for sid in cfg.scene_ids:
+            if sid not in seen_scene_ids:
+                seen_scene_ids.add(sid)
+                scene_ids.append(sid)
+        scenes = [
+            SceneInfo(
+                scene_id=m.scene_id,
+                display_name=m.display_name,
+                renderer=m.renderer,  # type: ignore[arg-type]
+                theme_tag=m.theme_tag,
+                max_occupants=m.max_occupants,
+                tile_size=m.tile_size,
+                mood_preset=m.mood_preset,
+            )
+            for m in manifests
+        ]
+        default_scene_id = (
+            server_cfg.default_campfire_scene_id
+            if server_cfg is not None
+            else cfg.default_campfire_scene_id
+        )
+
         has_icon = bool(server_cfg and server_cfg.icon_sha256)
         return ServerInfoResponse(
             server_version=cfg.server_version,
@@ -470,7 +510,9 @@ def create_app(
             max_stream_bitrate_kbps=server_cfg.max_stream_bitrate_kbps if server_cfg else 6000,
             max_concurrent_streams=server_cfg.max_concurrent_streams if server_cfg else 4,
             capabilities=caps,
-            scene_ids=list(cfg.scene_ids),
+            scene_ids=scene_ids,
+            scenes=scenes,
+            default_campfire_scene_id=default_scene_id,
             has_server_icon=has_icon,
             icon_sha256=server_cfg.icon_sha256 if (server_cfg and has_icon) else None,
         )

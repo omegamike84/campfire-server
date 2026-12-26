@@ -8,16 +8,17 @@ from datetime import datetime
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Response, status
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from campfire_server.db.models import AvatarPreset
+from campfire_server.db.models import AvatarPreset, UserCampfireAvatar
+from campfire_server.routers.channels import ensure_channel_access
 from campfire_server.security.deps import AuthContext, get_current_auth, get_db
 
-router = APIRouter(prefix="/api/v1/avatars/presets", tags=["avatars"])
+router = APIRouter(prefix="/api/v1/avatars", tags=["avatars"])
 
 _IDENT_RE = re.compile(r"^[a-zA-Z0-9_.-]{1,64}$")
 _ASSET_ID_RE = re.compile(r"^(?!/)[a-zA-Z0-9_./-]{0,128}$")
@@ -88,6 +89,18 @@ class AvatarPresetPublic(BaseModel):
     updated_at: datetime
 
 
+class ChannelAvatarOverrideInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    preset_id: UUID
+
+
+class ChannelAvatarOverridePublic(BaseModel):
+    channel_id: UUID
+    preset_id: UUID
+    updated_at: datetime
+
+
 def _preset_to_public(row: AvatarPreset) -> AvatarPresetPublic:
     return AvatarPresetPublic(
         id=row.id,
@@ -110,7 +123,7 @@ def _dump_checked_recipe(recipe: AvatarRecipe) -> dict[str, object]:
     return dumped
 
 
-@router.get("", response_model=list[AvatarPresetPublic])
+@router.get("/presets", response_model=list[AvatarPresetPublic])
 async def list_avatar_presets(
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
@@ -125,7 +138,7 @@ async def list_avatar_presets(
     return [_preset_to_public(row) for row in rows]
 
 
-@router.post("", response_model=AvatarPresetPublic, status_code=status.HTTP_201_CREATED)
+@router.post("/presets", response_model=AvatarPresetPublic, status_code=status.HTTP_201_CREATED)
 async def create_avatar_preset(
     payload: AvatarPresetInput,
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
@@ -173,7 +186,7 @@ async def create_avatar_preset(
     return _preset_to_public(preset)
 
 
-@router.put("/{preset_id}", response_model=AvatarPresetPublic)
+@router.put("/presets/{preset_id}", response_model=AvatarPresetPublic)
 async def upsert_avatar_preset(
     preset_id: UUID,
     payload: AvatarPresetInput,
@@ -236,3 +249,93 @@ async def upsert_avatar_preset(
         ) from exc
     await db.refresh(preset)
     return _preset_to_public(preset)
+
+
+def _override_to_public(row: UserCampfireAvatar) -> ChannelAvatarOverridePublic:
+    return ChannelAvatarOverridePublic(
+        channel_id=row.channel_id,
+        preset_id=row.preset_id,
+        updated_at=row.updated_at,
+    )
+
+
+@router.get("/channel-overrides", response_model=list[ChannelAvatarOverridePublic])
+async def list_channel_avatar_overrides(
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> list[ChannelAvatarOverridePublic]:
+    rows = (
+        await db.execute(
+            select(UserCampfireAvatar)
+            .where(UserCampfireAvatar.user_id == auth.user.id)
+            .order_by(UserCampfireAvatar.updated_at.asc())
+        )
+    ).scalars().all()
+    return [_override_to_public(row) for row in rows]
+
+
+@router.put(
+    "/channel-overrides/{channel_id}",
+    response_model=ChannelAvatarOverridePublic,
+)
+async def set_channel_avatar_override(
+    channel_id: UUID,
+    payload: ChannelAvatarOverrideInput,
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> ChannelAvatarOverridePublic:
+    await ensure_channel_access(db, channel_id, auth.user.id)
+
+    preset = await db.get(AvatarPreset, payload.preset_id)
+    if preset is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Avatar preset not found",
+        )
+    if preset.user_id != auth.user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Cannot use another user's avatar preset",
+        )
+
+    override = await db.get(UserCampfireAvatar, (auth.user.id, channel_id))
+    if override is None:
+        override = UserCampfireAvatar(
+            user_id=auth.user.id,
+            channel_id=channel_id,
+            preset_id=preset.id,
+        )
+        db.add(override)
+    else:
+        override.preset_id = preset.id
+
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Channel avatar override conflict; please retry",
+        ) from exc
+    await db.refresh(override)
+    return _override_to_public(override)
+
+
+@router.delete(
+    "/channel-overrides/{channel_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+async def delete_channel_avatar_override(
+    channel_id: UUID,
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> Response:
+    override = await db.get(UserCampfireAvatar, (auth.user.id, channel_id))
+    if override is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Channel avatar override not found",
+        )
+    await db.delete(override)
+    await db.commit()
+    return Response(status_code=status.HTTP_204_NO_CONTENT)

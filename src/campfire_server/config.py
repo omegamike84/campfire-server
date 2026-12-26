@@ -18,6 +18,7 @@ DEFAULT_CAPABILITIES: Final[list[str]] = [
     "e2ee_pqc_v1",
     "livekit_sframe_e2ee",
     "campfire_3d",
+    "campfire_2d",
     "polls",
     "reactions",
     "custom_emojis",
@@ -53,6 +54,9 @@ class Settings(BaseSettings):
     community_name: str = Field(default="Campfire Community", min_length=1, max_length=120)
     home_domain: str = Field(default="campfire.local", min_length=1, max_length=255)
     require_invite: bool = Field(default=True)
+    default_campfire_scene_id: str = Field(
+        default="forest_camp_v1", min_length=1, max_length=64
+    )
     scene_ids: list[str] = Field(default_factory=lambda: list(DEFAULT_SCENE_IDS))
     capabilities: list[str] = Field(default_factory=lambda: list(DEFAULT_CAPABILITIES))
 
