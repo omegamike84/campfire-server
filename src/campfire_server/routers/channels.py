@@ -173,6 +173,14 @@ class ChannelMemberPublic(BaseModel):
     added_at: datetime
 
 
+class ChannelMemberPageResponse(BaseModel):
+    """Cursor-paginated channel member envelope returned when ``?paginated=true``."""
+
+    items: list[ChannelMemberPublic]
+    has_more: bool
+    next_cursor: str | None = None
+
+
 class AddChannelMemberRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -434,6 +442,8 @@ async def list_channels(
         rows = (await db.execute(stmt)).scalars().all()
     elif auth.role == "guest" or auth.user.is_remote:
         rows = await list_guest_accessible_channels(db, auth.user)
+        if auth.scoped_channel_id is not None:
+            rows = [ch for ch in rows if ch.id == auth.scoped_channel_id]
     else:
         member_channel_ids = select(ChannelMember.channel_id).where(
             ChannelMember.user_id == auth.user.id
@@ -475,6 +485,15 @@ async def get_channel(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Channel not found",
         )
+    if (
+        (auth.role == "guest" or auth.user.is_remote)
+        and auth.scoped_channel_id is not None
+        and channel_id != auth.scoped_channel_id
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="passport_channel_scope_mismatch",
+        )
     channel = await ensure_channel_access(db, channel_id, auth.user.id, is_bot=auth.user.is_bot)
     bots_by_channel = await _load_channel_bots_map(db, [channel.id])
     ai_agents_by_channel = await _load_channel_ai_agents_map(db, [channel.id])
@@ -514,6 +533,7 @@ async def create_channel(
                 select(User.id).where(
                     User.id.in_(member_set),
                     User.is_banned.is_(False),
+                    User.is_remote.is_(False),
                     User.status == "active",
                 )
             )
@@ -1034,12 +1054,18 @@ async def delete_channel(
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
-@router.get("/{channel_id}/members", response_model=list[ChannelMemberPublic])
+@router.get(
+    "/{channel_id}/members",
+    response_model=list[ChannelMemberPublic] | ChannelMemberPageResponse,
+)
 async def list_channel_members(
     channel_id: UUID,
+    paginated: bool = Query(default=False),
+    limit: int = Query(default=200, ge=1, le=200),
+    after_id: UUID | None = Query(default=None),  # noqa: B008
     auth: AuthContext = Depends(require_role("owner", "admin", "moderator")),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
-) -> list[ChannelMemberPublic]:
+) -> list[ChannelMemberPublic] | ChannelMemberPageResponse:
     channel = await db.get(Channel, channel_id)
     if channel is None or channel.type == "dm":
         raise HTTPException(
@@ -1047,19 +1073,33 @@ async def list_channel_members(
             detail="Channel not found",
         )
     channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    has_more = False
+    next_cursor: str | None = None
     if channel.is_private:
-        rows = (
-            await db.execute(
-                select(User, ChannelMember.added_at)
-                .join(ChannelMember, ChannelMember.user_id == User.id)
-                .where(ChannelMember.channel_id == channel.id)
-                .order_by(ChannelMember.added_at.asc())
+        stmt = (
+            select(User, ChannelMember.added_at)
+            .join(ChannelMember, ChannelMember.user_id == User.id)
+            .where(
+                ChannelMember.channel_id == channel.id,
+                User.is_remote.is_(False),
             )
-        ).all()
-        return [
+        )
+        if paginated:
+            if after_id is not None:
+                stmt = stmt.where(User.id > after_id)
+            stmt = stmt.order_by(User.id.asc()).limit(limit + 1)
+        else:
+            stmt = stmt.order_by(ChannelMember.added_at.asc())
+        rows = list((await db.execute(stmt)).all())
+        if paginated and len(rows) > limit:
+            has_more = True
+            rows = rows[:limit]
+        if paginated and has_more and rows:
+            next_cursor = str(rows[-1][0].id)
+        items = [
             ChannelMemberPublic(
                 user_id=user.id,
-                username=user.username,
+                username=effective_username(user),
                 display_name=user.display_name,
                 role=user.role,  # type: ignore[arg-type]
                 is_bot=user.is_bot,
@@ -1067,18 +1107,35 @@ async def list_channel_members(
             )
             for user, added_at in rows
         ]
+        if paginated:
+            return ChannelMemberPageResponse(
+                items=items,
+                has_more=has_more,
+                next_cursor=next_cursor,
+            )
+        return items
 
-    users = (
-        await db.execute(
-            select(User)
-            .where(User.is_banned.is_(False), User.status == "active")
-            .order_by(User.created_at.asc())
-        )
-    ).scalars().all()
-    return [
+    stmt_pub = select(User).where(
+        User.is_banned.is_(False),
+        User.is_remote.is_(False),
+        User.status == "active",
+    )
+    if paginated:
+        if after_id is not None:
+            stmt_pub = stmt_pub.where(User.id > after_id)
+        stmt_pub = stmt_pub.order_by(User.id.asc()).limit(limit + 1)
+    else:
+        stmt_pub = stmt_pub.order_by(User.created_at.asc())
+    users = list((await db.execute(stmt_pub)).scalars().all())
+    if paginated and len(users) > limit:
+        has_more = True
+        users = users[:limit]
+    if paginated and has_more and users:
+        next_cursor = str(users[-1].id)
+    items = [
         ChannelMemberPublic(
             user_id=user.id,
-            username=user.username,
+            username=effective_username(user),
             display_name=user.display_name,
             role=user.role,  # type: ignore[arg-type]
             is_bot=user.is_bot,
@@ -1086,6 +1143,13 @@ async def list_channel_members(
         )
         for user in users
     ]
+    if paginated:
+        return ChannelMemberPageResponse(
+            items=items,
+            has_more=has_more,
+            next_cursor=next_cursor,
+        )
+    return items
 
 
 @router.post(
@@ -1117,6 +1181,11 @@ async def add_channel_member(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Active user not found",
+        )
+    if target.is_remote:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Remote federated shadow users cannot be added as channel members",
         )
     existing = await db.get(ChannelMember, (channel.id, target.id))
     if existing is not None:
@@ -1500,7 +1569,7 @@ async def upload_cek_envelopes(
     check_rate_limit(
         request,
         "cek_envelopes_upload",
-        limit=30,
+        limit=120,
         window_seconds=60,
         extra_key=f"{auth.user.id}:{channel_id}",
     )
@@ -1893,12 +1962,11 @@ async def upload_cek_envelopes(
         if ws_hub is not None:
             for g_uid, g_dom in guests_to_grant_ws:
                 ws_hub.grant_guest_channel(g_uid, ch_id, home_domain=g_dom)
-            for rec_uid, _ in recipient_user_info:
-                await ws_hub.send_to_user(
-                    rec_uid,
-                    "cek_envelope_available",
-                    {"channel_id": str(ch_id), "epoch": env_epoch},
-                )
+            await ws_hub.send_to_users(
+                [rec_uid for rec_uid, _ in recipient_user_info],
+                "cek_envelope_available",
+                {"channel_id": str(ch_id), "epoch": env_epoch},
+            )
     return UploadEnvelopesResponse(
         channel_id=ch_id,
         epoch=env_epoch,
@@ -1912,6 +1980,7 @@ async def get_my_envelopes(
     device_id: UUID | None = None,
     epoch: int | None = Query(default=None, ge=1),
     since_epoch: int | None = Query(default=None, ge=1),
+    limit: int = Query(default=500, ge=1, le=1000),
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> list[EnvelopePublic]:
@@ -1968,7 +2037,7 @@ async def get_my_envelopes(
         stmt = stmt.where(ChannelKeyEnvelope.epoch == epoch)
     elif since_epoch is not None:
         stmt = stmt.where(ChannelKeyEnvelope.epoch >= since_epoch)
-    stmt = stmt.order_by(ChannelKeyEnvelope.epoch.asc())
+    stmt = stmt.order_by(ChannelKeyEnvelope.epoch.asc()).limit(limit)
 
     rows = (await db.execute(stmt)).all()
     return [

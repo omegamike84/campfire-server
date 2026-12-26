@@ -22,6 +22,7 @@ from campfire_server.config import Settings
 from campfire_server.db.models import (
     BotChannelGrant,
     BotToken,
+    Channel,
     FederatedGuestGrant,
     Friendship,
     Session,
@@ -150,6 +151,10 @@ async def _authenticate_token(
         session_id = UUID(str(claims["sid"]))
         jti = str(claims["jti"])
         exp_ts = float(claims["exp"])
+        raw_gch = claims.get("gch")
+        scoped_channel_id: UUID | None = None
+        if raw_gch is not None and str(raw_gch).strip():
+            scoped_channel_id = UUID(str(raw_gch))
     except (jwt.PyJWTError, ValueError, KeyError, TypeError):
         return None
 
@@ -213,14 +218,18 @@ async def _authenticate_token(
         is_guest = bool(is_remote or user_role == "guest")
         guest_grants: set[UUID] = set()
         if is_guest:
-            g_rows = (
-                await db.execute(
-                    select(FederatedGuestGrant.channel_id).where(
-                        FederatedGuestGrant.user_id == user_id,
-                        FederatedGuestGrant.expires_at > now,
-                    )
+            g_stmt = (
+                select(FederatedGuestGrant.channel_id)
+                .join(Channel, Channel.id == FederatedGuestGrant.channel_id)
+                .where(
+                    FederatedGuestGrant.user_id == user_id,
+                    FederatedGuestGrant.expires_at > now,
+                    Channel.current_key_epoch >= FederatedGuestGrant.min_epoch,
                 )
-            ).scalars().all()
+            )
+            if scoped_channel_id is not None:
+                g_stmt = g_stmt.where(FederatedGuestGrant.channel_id == scoped_channel_id)
+            g_rows = (await db.execute(g_stmt)).scalars().all()
             guest_grants = set(g_rows)
 
     return user_id, device_id, jti, exp_ts, False, is_guest, user_home_domain, guest_grants
@@ -285,6 +294,8 @@ async def _broadcast_presence_update(
     user_id: UUID,
     status_val: str,
 ) -> None:
+    if not hub.should_broadcast_presence(user_id, status_val):
+        return
     blocked = await _load_blocked_user_ids(app, user_id)
     if blocked:
         await hub.broadcast_all(
@@ -463,6 +474,8 @@ async def app_websocket(websocket: WebSocket) -> None:
                     {"type": "reauth_ok", "expires_at": new_exp_ts},
                 )
             elif frame_type == "presence":
+                if is_guest:
+                    continue
                 status_val = frame.get("status")
                 if (
                     isinstance(status_val, str)

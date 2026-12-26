@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -19,6 +19,7 @@ from campfire_server.db.models import (
 from campfire_server.routers.schemas import AiAgentBadgePublic, RoleType
 from campfire_server.security.deps import (
     AuthContext,
+    ensure_not_bot,
     ensure_not_guest,
     get_current_auth,
     get_current_auth_allow_unregistered_bot,
@@ -56,6 +57,14 @@ class UserDirectoryWithPresence(UserDirectoryEntry):
     """Active user directory entry enriched with live WebSocket presence."""
 
     presence: str | None = "offline"
+
+
+class UserDirectoryPageResponse(BaseModel):
+    """Cursor-paginated user directory envelope returned when ``?paginated=true``."""
+
+    items: list[UserDirectoryWithPresence]
+    has_more: bool
+    next_cursor: str | None = None
 
 
 class UpdateAvatarRequest(BaseModel):
@@ -128,21 +137,37 @@ async def get_my_profile(
     return _user_to_profile(auth.user, ai_agent=ai_badge)
 
 
-@router.get("", response_model=list[UserDirectoryWithPresence])
+@router.get("", response_model=list[UserDirectoryWithPresence] | UserDirectoryPageResponse)
 async def list_users(
     request: Request,
+    paginated: bool = Query(default=False),
+    limit: int = Query(default=200, ge=1, le=200),
+    after_id: UUID | None = Query(default=None),  # noqa: B008
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
-) -> list[UserDirectoryWithPresence]:
-    """List active, non-deleted, non-banned users on this server with live presence."""
+) -> list[UserDirectoryWithPresence] | UserDirectoryPageResponse:
+    """List active, non-deleted, non-banned local users on this server with live presence."""
     ensure_not_guest(auth, "Guests cannot list the server user directory")
-    rows = (
-        await db.execute(
-            select(User)
-            .where(User.status == "active", User.is_banned.is_(False))
-            .order_by(User.username.asc())
-        )
-    ).scalars().all()
+    ensure_not_bot(auth, "Bots cannot list the server user directory")
+    stmt = select(User).where(
+        User.status == "active",
+        User.is_banned.is_(False),
+        User.is_remote.is_(False),
+    )
+    has_more = False
+    next_cursor: str | None = None
+    if paginated:
+        if after_id is not None:
+            stmt = stmt.where(User.id > after_id)
+        stmt = stmt.order_by(User.id.asc()).limit(limit + 1)
+    else:
+        stmt = stmt.order_by(User.username.asc())
+    rows = list((await db.execute(stmt)).scalars().all())
+    if paginated and len(rows) > limit:
+        has_more = True
+        rows = rows[:limit]
+    if paginated and has_more and rows:
+        next_cursor = str(rows[-1].id)
     blocked_rows = (
         await db.execute(
             select(Friendship.user_id, Friendship.peer_user_id).where(
@@ -208,6 +233,12 @@ async def list_users(
                 ai_agent=ai_badge_map.get(user.id),
                 presence=presence,
             )
+        )
+    if paginated:
+        return UserDirectoryPageResponse(
+            items=result,
+            has_more=has_more,
+            next_cursor=next_cursor,
         )
     return result
 

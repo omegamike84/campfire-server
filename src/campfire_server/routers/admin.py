@@ -35,6 +35,7 @@ from campfire_server.db.models import (
     User,
     UserIdentityKey,
     UserMfaBackupCode,
+    format_user_handle,
 )
 from campfire_server.federation.service import revoke_guest_grants_matching
 from campfire_server.pqc import ARGON2_SALT_LEN, PQC_SUITE_VERSION
@@ -271,7 +272,7 @@ def _user_to_admin_public(user: User) -> AdminUserPublic:
         username=user.username,
         display_name=user.display_name,
         home_domain=user.home_domain,
-        handle=f"{user.username}@{user.home_domain}",
+        handle=format_user_handle(user),
         role=user.role,  # type: ignore[arg-type]
         status=user.status,  # type: ignore[arg-type]
         is_bot=user.is_bot,
@@ -1628,6 +1629,7 @@ async def get_admin_health(
                     select(func.count(User.id)).where(
                         User.status == "active",
                         User.is_banned.is_(False),
+                        User.is_remote.is_(False),
                     )
                 )
             ).scalar_one()

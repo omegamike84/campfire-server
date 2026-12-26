@@ -41,6 +41,7 @@ from campfire_server.pqc import encrypt_server_secret
 from campfire_server.security.deps import (
     AuthContext,
     _resolve_auth,
+    ensure_not_bot,
     ensure_not_guest,
     get_db,
     require_role,
@@ -242,6 +243,7 @@ async def get_federation_directory(
         creds = _extract_bearer_credentials(request)
         auth = await _resolve_auth(request, creds, db, allow_unregistered_bot=False)
         ensure_not_guest(auth)
+        ensure_not_bot(auth)
 
     server_cfg = await db.get(ServerSettings, 1)
     if server_cfg is None or not server_cfg.federation_enabled:

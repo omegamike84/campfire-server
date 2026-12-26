@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -19,6 +20,7 @@ VALID_PRESENCE_STATES = frozenset({"online", "idle", "dnd"})
 MAX_CONNECTIONS_PER_USER = 8
 WS_SEND_TIMEOUT_SECONDS = 5.0
 WS_QUEUE_MAXSIZE = 256
+_PRESENCE_COALESCE_WINDOW_SECONDS = 2.0
 _DRAIN_SENTINEL: object = object()
 
 
@@ -73,6 +75,7 @@ class AppWsHub:
     ) -> None:
         self._connections: dict[str, set[WsConnection]] = {}
         self._presence: dict[str, str] = {}
+        self._last_presence_broadcast: dict[str, tuple[str, float]] = {}
         self._bot_channel_grants: dict[str, set[str]] = {}
         self._bot_users: set[str] = set()
         self._guest_channel_grants: dict[str, set[str]] = {}
@@ -252,6 +255,7 @@ class AppWsHub:
         if not bucket:
             del self._connections[conn.user_id]
             self._presence.pop(conn.user_id, None)
+            self._guest_users.pop(conn.user_id, None)
             return True
         return False
 
@@ -349,6 +353,25 @@ class AppWsHub:
                 sent += 1
         return sent
 
+    def should_broadcast_presence(self, user_id: str | UUID, status: str) -> bool:
+        """Coalesce duplicate identical presence bursts within a short reconnect window."""
+        ukey = _norm_id(user_id)
+        now = time.monotonic()
+        prev = self._last_presence_broadcast.get(ukey)
+        if (
+            prev is not None
+            and prev[0] == status
+            and (now - prev[1]) < _PRESENCE_COALESCE_WINDOW_SECONDS
+        ):
+            return False
+        self._last_presence_broadcast[ukey] = (status, now)
+        if len(self._last_presence_broadcast) > 4096:
+            cutoff = now - (_PRESENCE_COALESCE_WINDOW_SECONDS * 2)
+            stale = [k for k, (_, ts) in self._last_presence_broadcast.items() if ts < cutoff]
+            for k in stale:
+                self._last_presence_broadcast.pop(k, None)
+        return True
+
     async def send_to_user(
         self,
         user_id: str | UUID,
@@ -362,6 +385,38 @@ class AppWsHub:
             return 0
         raw_frame = self._serialize_envelope(event_type, payload)
         return await self._fanout(list(bucket), raw_frame)
+
+    async def send_to_users(
+        self,
+        user_ids: list[str | UUID] | set[str] | set[UUID],
+        event_type: str,
+        payload: dict[str, Any],
+    ) -> int:
+        """Pre-serialize an event envelope ONCE and enqueue to all active target connections."""
+        if not user_ids:
+            return 0
+        seen_users: set[str] = set()
+        dedup_ids: list[str | UUID] = []
+        for uid in user_ids:
+            ukey = _norm_id(uid)
+            if ukey in seen_users:
+                continue
+            seen_users.add(ukey)
+            dedup_ids.append(uid)
+        if type(self).send_to_user is not AppWsHub.send_to_user:
+            sent = 0
+            for uid in dedup_ids:
+                sent += await self.send_to_user(uid, event_type, payload)
+            return sent
+        targets: list[WsConnection] = []
+        for ukey in seen_users:
+            bucket = self._connections.get(ukey)
+            if bucket:
+                targets.extend(bucket)
+        if not targets:
+            return 0
+        raw_frame = self._serialize_envelope(event_type, payload)
+        return await self._fanout(targets, raw_frame)
 
     async def broadcast_all(
         self,

@@ -204,6 +204,7 @@ async def _increment_unread_counts(
                 ChannelMember.channel_id == channel.id,
                 ChannelMember.user_id.not_in(skip_ids),
                 User.is_banned.is_(False),
+                User.is_remote.is_(False),
                 User.status == "active",
             )
             .order_by(ChannelMember.user_id.asc())
@@ -221,6 +222,7 @@ async def _increment_unread_counts(
             .where(
                 User.id.not_in(skip_ids),
                 User.is_banned.is_(False),
+                User.is_remote.is_(False),
                 User.status == "active",
             )
             .order_by(User.id.asc())

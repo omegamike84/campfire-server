@@ -152,6 +152,11 @@ def _validate_manifest_structure(manifest: dict[str, Any], *, scene_id: str) -> 
         max_depth=6,
     )
     cleaned = dict(validated)
+    if "scene_id" in cleaned and cleaned["scene_id"] != scene_id:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="manifest.scene_id must match payload.scene_id",
+        )
     cleaned["scene_id"] = scene_id
     for field_name in _STRUCTURAL_FIELDS:
         if field_name not in cleaned or cleaned[field_name] is None:

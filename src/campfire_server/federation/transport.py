@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import ssl
+from collections import OrderedDict
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import Any, Final, Protocol
@@ -18,6 +20,7 @@ from campfire_server.security.ssrf import (
 
 FEDERATION_TIMEOUT_SECONDS: Final[float] = 10.0
 FEDERATION_MAX_RESPONSE_BYTES: Final[int] = 2 * 1024 * 1024  # 2 MiB hard cap
+FEDERATION_MAX_POOLED_ORIGINS: Final[int] = 64
 
 
 class FederationTransportError(RuntimeError):
@@ -114,10 +117,19 @@ class _PinnedAsyncNetworkBackend(httpcore.AsyncNetworkBackend):
 class _PinnedAsyncTransport(httpx.AsyncBaseTransport):
     """httpx transport pinning connections to resolved IPs while preserving Host/SNI."""
 
-    def __init__(self, expected_host: str, pinned_ips: tuple[str, ...]) -> None:
+    def __init__(
+        self,
+        expected_host: str,
+        pinned_ips: tuple[str, ...],
+        *,
+        ssl_context: ssl.SSLContext | None = None,
+    ) -> None:
         self._pool = httpcore.AsyncConnectionPool(
-            ssl_context=httpx.create_ssl_context(verify=True),
+            ssl_context=ssl_context or httpx.create_ssl_context(verify=True),
             network_backend=_PinnedAsyncNetworkBackend(expected_host, pinned_ips),
+            max_connections=8,
+            max_keepalive_connections=4,
+            keepalive_expiry=30.0,
             retries=0,
         )
 
@@ -165,7 +177,50 @@ async def _read_bounded_body(resp: httpx.Response, max_bytes: int) -> bytes:
 
 
 class HttpFederationClient:
-    """Production S2S HTTP client using DNS-pinned transport with zero redirects."""
+    """Production S2S HTTP client with shared SSLContext and bounded per-origin pool cache."""
+
+    def __init__(self, *, max_origins: int = FEDERATION_MAX_POOLED_ORIGINS) -> None:
+        self._max_origins = max(1, max_origins)
+        self._ssl_context: ssl.SSLContext | None = None
+        self._transports: OrderedDict[
+            tuple[str, int, tuple[str, ...]], _PinnedAsyncTransport
+        ] = OrderedDict()
+
+    def _get_ssl_context(self) -> ssl.SSLContext:
+        if self._ssl_context is None:
+            self._ssl_context = httpx.create_ssl_context(verify=True)
+        return self._ssl_context
+
+    async def _get_transport(
+        self,
+        hostname: str,
+        port: int,
+        resolved_ips: tuple[str, ...],
+    ) -> _PinnedAsyncTransport:
+        key = (hostname.strip().lower(), port, resolved_ips)
+        existing = self._transports.get(key)
+        if existing is not None:
+            self._transports.move_to_end(key)
+            return existing
+        evicted: list[_PinnedAsyncTransport] = []
+        while len(self._transports) >= self._max_origins:
+            _, old_transport = self._transports.popitem(last=False)
+            evicted.append(old_transport)
+        for old in evicted:
+            await old.aclose()
+        transport = _PinnedAsyncTransport(
+            hostname,
+            resolved_ips,
+            ssl_context=self._get_ssl_context(),
+        )
+        self._transports[key] = transport
+        return transport
+
+    async def aclose(self) -> None:
+        transports = list(self._transports.values())
+        self._transports.clear()
+        for transport in transports:
+            await transport.aclose()
 
     async def request(
         self,
@@ -190,24 +245,23 @@ class HttpFederationClient:
 
         parsed = urlsplit(normalized_url)
         hostname = parsed.hostname or ""
-        transport = _PinnedAsyncTransport(hostname, resolved_ips)
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        transport = await self._get_transport(hostname, port, tuple(resolved_ips))
         bounded_timeout = min(max(float(timeout), 0.5), FEDERATION_TIMEOUT_SECONDS)
         bounded_max = min(max(int(max_bytes), 1024), FEDERATION_MAX_RESPONSE_BYTES)
 
         try:
-            async with (
-                httpx.AsyncClient(
-                    transport=transport,
-                    follow_redirects=False,
-                    timeout=bounded_timeout,
-                ) as client,
-                client.stream(
-                    method.upper(),
-                    normalized_url,
-                    headers=headers,
-                    content=content,
-                ) as resp,
-            ):
+            client = httpx.AsyncClient(
+                transport=transport,
+                follow_redirects=False,
+                timeout=bounded_timeout,
+            )
+            async with client.stream(
+                method.upper(),
+                normalized_url,
+                headers=headers,
+                content=content,
+            ) as resp:
                 body = await _read_bounded_body(resp, bounded_max)
                 return FederationHttpResponse(
                     status_code=resp.status_code,
@@ -218,5 +272,3 @@ class HttpFederationClient:
             raise FederationTransportError(
                 f"Federation HTTP request failed: {type(exc).__name__}"
             ) from exc
-        finally:
-            await transport.aclose()

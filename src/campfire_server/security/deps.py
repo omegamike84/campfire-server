@@ -110,6 +110,7 @@ class AuthContext:
     jti: str
     is_bot_token: bool = False
     bot_token_id: UUID | None = None
+    scoped_channel_id: UUID | None = None
 
 
 def ensure_not_bot(auth: AuthContext, detail: str = "Bots cannot access this endpoint") -> None:
@@ -262,6 +263,10 @@ async def _resolve_auth(
         device_id = UUID(str(claims["did"]))
         session_id = UUID(str(claims["sid"]))
         jti = str(claims["jti"])
+        raw_gch = claims.get("gch")
+        scoped_channel_id: UUID | None = None
+        if raw_gch is not None and str(raw_gch).strip():
+            scoped_channel_id = UUID(str(raw_gch))
     except (jwt.PyJWTError, ValueError, KeyError) as exc:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -335,6 +340,7 @@ async def _resolve_auth(
         session_id=session_id,
         role=user.role,
         jti=jti,
+        scoped_channel_id=scoped_channel_id,
     )
 
 

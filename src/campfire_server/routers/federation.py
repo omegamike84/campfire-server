@@ -1447,6 +1447,7 @@ async def exchange_guest_passport(
         session_id=session.id,
         role="guest",
         ttl_seconds=access_ttl,
+        scoped_channel_id=passport_channel_id,
     )
 
     accessible = await list_guest_accessible_channels(db, guest_user)
@@ -1503,10 +1504,11 @@ async def guest_enter_channel(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Only federated guests may call guest/enter",
         )
-    # Enforce optional passport channel_id scoping.
+    # Enforce optional passport channel_id scoping (persisted in JWT `gch` claim).
     scopes = _get_guest_channel_scopes(request.app.state)
     scope_entry = scopes.get(str(auth.session_id).lower()) if auth.session_id else None
-    if scope_entry is not None and scope_entry[0] != channel_id:
+    scoped_ch_id = auth.scoped_channel_id or (scope_entry[0] if scope_entry is not None else None)
+    if scoped_ch_id is not None and scoped_ch_id != channel_id:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="passport_channel_scope_mismatch",

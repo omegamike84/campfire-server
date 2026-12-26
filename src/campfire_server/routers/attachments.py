@@ -534,6 +534,7 @@ async def upload_attachment_preview(
         if old_preview is not None and old_preview.is_file():
             existing_preview_bytes = (await asyncio.to_thread(old_preview.stat)).st_size
 
+    await db.execute(select(User.id).where(User.id == uploader_id).with_for_update())
     used_bytes = await _get_user_used_bytes(db, uploader_id)
     quota_remaining = max(0, user_quota_bytes - max(0, used_bytes - existing_preview_bytes))
     # Release DB connection back to pool before streaming preview bytes.
@@ -556,6 +557,7 @@ async def upload_attachment_preview(
             detail="Invalid attachment preview storage path",
         )
 
+    await db.execute(select(User.id).where(User.id == uploader_id).with_for_update())
     row = await db.get(Attachment, row_id)
     if row is None:
         await asyncio.to_thread(_safe_unlink_path, tmp_path)

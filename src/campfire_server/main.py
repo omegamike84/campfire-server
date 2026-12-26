@@ -30,6 +30,7 @@ from uuid import UUID
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request, Response, status
+from fastapi.responses import JSONResponse
 from livekit import api as livekit_api
 from pydantic import BaseModel, Field
 from sqlalchemy import delete, or_, select, text
@@ -41,7 +42,10 @@ from campfire_server.db.bootstrap import ensure_server_initialized
 from campfire_server.db.models import (
     AccountClaimToken,
     Attachment,
+    Channel,
+    ChannelKeyEnvelope,
     CustomRoom,
+    FederatedGuestGrant,
     FederationDirectoryCard,
     FederationDmOutbox,
     FederationReplayNonce,
@@ -49,18 +53,24 @@ from campfire_server.db.models import (
     RecoveryResetChallenge,
     ServerSettings,
     Session,
+    UserIdentityKey,
 )
 from campfire_server.db.session import create_engine_and_sessionmaker
 from campfire_server.federation.discovery import (
     checkin_to_nexus,
     sync_peer_directory_gossip,
 )
-from campfire_server.federation.service import flush_federation_outbox
+from campfire_server.federation.service import (
+    GuestEvictionPlan,
+    execute_guest_eviction_post_commit,
+    flush_federation_outbox,
+)
 from campfire_server.federation.transport import FederationClientProtocol, HttpFederationClient
 from campfire_server.logging_config import configure_logging
 from campfire_server.pqc import (
     HYBRID_SIG_PRIV_LEN,
     PQC_SUITE_VERSION,
+    CryptoOverloadedError,
     HybridSigKeypair,
     decrypt_server_secret,
     encrypt_server_secret,
@@ -112,6 +122,8 @@ logger = logging.getLogger("campfire_server")
 _SERVER_IDENTITY_PURPOSE = "server_sig_private_key"
 _LIVEKIT_TOKEN_TTL_SECONDS = 600
 _MAINTENANCE_INTERVAL_SECONDS = 900.0
+_GUEST_REAPER_INTERVAL_SECONDS = 60.0
+_OUTBOX_TICK_INTERVAL_SECONDS = 15.0
 _DISCOVERY_SYNC_INTERVAL_SECONDS = 1800.0
 _HEALTHZ_CACHE_TTL_SECONDS = 3.0
 _HEX_SHA384_RE = re.compile(r"^[0-9a-fA-F]{96}$")
@@ -398,6 +410,102 @@ async def run_maintenance_sweep(
     }
 
 
+async def reap_expired_guest_grants(
+    app_state: Any,
+    session_factory: Any,
+) -> dict[str, int]:
+    """Expire stale ``FederatedGuestGrant`` rows, purge envelopes, evict LiveKit & rotate CEK."""
+    if session_factory is None:
+        return {"grants_expired": 0, "channels_affected": 0}
+    now = datetime.now(UTC)
+    plan = GuestEvictionPlan()
+    per_ch_users: dict[UUID, set[UUID]] = {}
+    users_with_remaining_grants: set[UUID] = set()
+    expired_count = 0
+
+    async with session_factory() as db:
+        expired_grants = list(
+            (
+                await db.execute(
+                    select(FederatedGuestGrant).where(FederatedGuestGrant.expires_at <= now)
+                )
+            ).scalars().all()
+        )
+        if not expired_grants:
+            return {"grants_expired": 0, "channels_affected": 0}
+
+        expired_count = len(expired_grants)
+        affected_ch_ids: set[UUID] = set()
+        expired_user_ids: set[UUID] = set()
+        for grant in expired_grants:
+            affected_ch_ids.add(grant.channel_id)
+            expired_user_ids.add(grant.user_id)
+            per_ch_users.setdefault(grant.channel_id, set()).add(grant.user_id)
+            await db.delete(grant)
+
+        if expired_user_ids:
+            rem_rows = (
+                await db.execute(
+                    select(FederatedGuestGrant.user_id).where(
+                        FederatedGuestGrant.user_id.in_(expired_user_ids),
+                        FederatedGuestGrant.expires_at > now,
+                    )
+                )
+            ).scalars().all()
+            users_with_remaining_grants = set(rem_rows)
+
+        for ch_id, uids in per_ch_users.items():
+            guest_dev_ids = list(
+                (
+                    await db.execute(
+                        select(UserIdentityKey.device_id).where(
+                            UserIdentityKey.user_id.in_(uids)
+                        )
+                    )
+                ).scalars().all()
+            )
+            if guest_dev_ids:
+                await db.execute(
+                    delete(ChannelKeyEnvelope).where(
+                        ChannelKeyEnvelope.channel_id == ch_id,
+                        ChannelKeyEnvelope.recipient_device_id.in_(guest_dev_ids),
+                    )
+                )
+
+        if affected_ch_ids:
+            ch_rows = list(
+                (await db.execute(select(Channel).where(Channel.id.in_(affected_ch_ids))))
+                .scalars()
+                .all()
+            )
+            for ch in ch_rows:
+                ch.cek_rotation_pending = True
+                plan.affected_channels.append((ch.id, int(ch.current_key_epoch)))
+
+        await db.commit()
+
+    plan.per_channel_users = per_ch_users
+    plan.revoked_user_ids = sorted(
+        {uid for uids in per_ch_users.values() for uid in uids},
+        key=str,
+    )
+    await execute_guest_eviction_post_commit(
+        app_state,
+        plan,
+        reason="guest_grant_expired",
+        disconnect_users=False,
+    )
+    ws_hub = getattr(app_state, "ws_hub", None)
+    if ws_hub is not None:
+        for uid in plan.revoked_user_ids:
+            if uid not in users_with_remaining_grants:
+                ws_hub.clear_guest_channels(uid)
+    return {
+        "grants_expired": expired_count,
+        "channels_affected": len(plan.affected_channels),
+    }
+
+
 def create_app(
     settings: Settings | None = None,
     *,
@@ -471,6 +579,8 @@ def create_app(
                 )
 
         maintenance_task: asyncio.Task[None] | None = None
+        guest_reaper_task: asyncio.Task[None] | None = None
+        outbox_task: asyncio.Task[None] | None = None
         discovery_task: asyncio.Task[None] | None = None
 
         async def _maintenance_loop() -> None:
@@ -493,6 +603,53 @@ def create_app(
                 except Exception as exc:
                     logger.warning(
                         "maintenance sweep failed",
+                        extra={"error": type(exc).__name__},
+                    )
+
+        async def _guest_reaper_loop() -> None:
+            while True:
+                await asyncio.sleep(_GUEST_REAPER_INTERVAL_SECONDS)
+                try:
+                    reap_summary = await reap_expired_guest_grants(
+                        app.state,
+                        app.state.db_session_factory,
+                    )
+                    if reap_summary["grants_expired"] > 0:
+                        logger.info("expired guest grants reaped", extra=reap_summary)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning(
+                        "guest expiry reaper failed",
+                        extra={"error": type(exc).__name__},
+                    )
+
+        async def _outbox_tick_loop() -> None:
+            while True:
+                await asyncio.sleep(_OUTBOX_TICK_INTERVAL_SECONDS)
+                try:
+                    db_factory = app.state.db_session_factory
+                    if db_factory is None:
+                        continue
+                    now = datetime.now(UTC)
+                    async with db_factory() as db_session:
+                        due_id = (
+                            await db_session.execute(
+                                select(FederationDmOutbox.id)
+                                .where(
+                                    FederationDmOutbox.status == "pending",
+                                    FederationDmOutbox.next_attempt_at <= now,
+                                )
+                                .limit(1)
+                            )
+                        ).scalar_one_or_none()
+                    if due_id is not None:
+                        await flush_federation_outbox(app.state, db_factory)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning(
+                        "federation outbox tick failed",
                         extra={"error": type(exc).__name__},
                     )
 
@@ -529,6 +686,14 @@ def create_app(
                     _maintenance_loop(),
                     name="campfire-maintenance-reaper",
                 )
+                guest_reaper_task = asyncio.create_task(
+                    _guest_reaper_loop(),
+                    name="campfire-guest-expiry-reaper",
+                )
+                outbox_task = asyncio.create_task(
+                    _outbox_tick_loop(),
+                    name="campfire-federation-outbox",
+                )
                 discovery_task = asyncio.create_task(
                     _discovery_loop(),
                     name="campfire-discovery-sync",
@@ -547,14 +712,15 @@ def create_app(
             try:
                 yield
             finally:
-                if maintenance_task is not None:
-                    maintenance_task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await maintenance_task
-                if discovery_task is not None:
-                    discovery_task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await discovery_task
+                for bg_task in (maintenance_task, guest_reaper_task, outbox_task, discovery_task):
+                    if bg_task is not None:
+                        bg_task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await bg_task
+
+        fed_aclose = getattr(app.state.federation_client, "aclose", None)
+        if callable(fed_aclose):
+            await fed_aclose()
 
         lk_aclose = getattr(app.state.livekit_service, "aclose", None)
         if callable(lk_aclose):
@@ -586,6 +752,17 @@ def create_app(
     app.state.ws_hub = ws_hub or AppWsHub()
     app.state.livekit_service = livekit_service or LiveKitService(cfg)
     app.state.federation_client = federation_client or HttpFederationClient()
+
+    @app.exception_handler(CryptoOverloadedError)
+    async def _crypto_overloaded_handler(
+        _request: Request,
+        _exc: CryptoOverloadedError,
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={"detail": "Server cryptographic workers busy; please retry shortly"},
+            headers={"Retry-After": "2"},
+        )
 
     @app.get("/api/v1/info", response_model=ServerInfoResponse, tags=["discovery"])
     async def get_server_info() -> ServerInfoResponse:

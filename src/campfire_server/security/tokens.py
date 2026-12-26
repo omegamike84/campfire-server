@@ -72,15 +72,17 @@ def create_access_token(
     session_id: UUID,
     role: str,
     ttl_seconds: int,
+    scoped_channel_id: UUID | None = None,
 ) -> tuple[str, str]:
     """Mint an HS384 JWT access token bound to ``sub``, ``did``, ``sid``, ``role``, and ``jti``.
 
-    Returns ``(encoded_jwt, jti)``.
+    Optional ``scoped_channel_id`` is encoded under ``gch`` so guest passport channel
+    restrictions survive server restarts. Returns ``(encoded_jwt, jti)``.
     """
     now = datetime.now(UTC)
     jti = str(uuid4())
     signing_key = derive_jwt_signing_key(secret_key_bytes)
-    payload = {
+    payload: dict[str, Any] = {
         "sub": str(user_id),
         "did": str(device_id),
         "sid": str(session_id),
@@ -89,6 +91,8 @@ def create_access_token(
         "iat": int(now.timestamp()),
         "exp": int((now + timedelta(seconds=ttl_seconds)).timestamp()),
     }
+    if scoped_channel_id is not None:
+        payload["gch"] = str(scoped_channel_id)
     encoded = jwt.encode(payload, signing_key, algorithm=JWT_ALGORITHM)
     return encoded, jti
 

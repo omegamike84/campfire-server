@@ -150,6 +150,10 @@ class PqcDecryptionError(PqcError):
     """Raised when authenticated decryption fails (tampered ciphertext, tag, or AAD)."""
 
 
+class CryptoOverloadedError(PqcError):
+    """Raised when bounded Argon2id workers/queue are saturated (maps to HTTP 503)."""
+
+
 @dataclass(frozen=True, slots=True)
 class HybridKemKeypair:
     """Raw Hybrid X25519 + ML-KEM-768 keypair."""
@@ -1557,13 +1561,21 @@ _SERVER_AUTH_HASHER = argon2.PasswordHasher(
 
 
 _MAX_PLAIN_PASSWORD_BYTES: Final[int] = 1024
-_CRYPTO_MAX_WORKERS: Final[int] = max(2, os.cpu_count() or 2)
-_CRYPTO_EXECUTOR: Final[ThreadPoolExecutor] = ThreadPoolExecutor(
-    max_workers=_CRYPTO_MAX_WORKERS,
-    thread_name_prefix="cf-crypto",
+_ARGON2_MAX_CONCURRENT: Final[int] = 2
+_ARGON2_MAX_INFLIGHT: Final[int] = 8
+_ARGON2_EXECUTOR: Final[ThreadPoolExecutor] = ThreadPoolExecutor(
+    max_workers=_ARGON2_MAX_CONCURRENT,
+    thread_name_prefix="cf-argon2",
 )
-_ARGON2_MAX_CONCURRENT: Final[int] = 4
+_PQC_SIG_MAX_WORKERS: Final[int] = max(2, os.cpu_count() or 2)
+_PQC_SIG_EXECUTOR: Final[ThreadPoolExecutor] = ThreadPoolExecutor(
+    max_workers=_PQC_SIG_MAX_WORKERS,
+    thread_name_prefix="cf-pqc-sig",
+)
 _ARGON2_SEMAPHORES: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = (
+    weakref.WeakKeyDictionary()
+)
+_ARGON2_INFLIGHT: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, list[int]] = (
     weakref.WeakKeyDictionary()
 )
 _SIG_VERIFY_MAX_CONCURRENT: Final[int] = max(4, (os.cpu_count() or 2) * 2)
@@ -1572,13 +1584,35 @@ _SIG_VERIFY_SEMAPHORES: weakref.WeakKeyDictionary[
 ] = weakref.WeakKeyDictionary()
 
 
-def _get_argon2_semaphore() -> asyncio.Semaphore:
+def _get_argon2_gate() -> tuple[asyncio.Semaphore, list[int]]:
     loop = asyncio.get_running_loop()
     sem = _ARGON2_SEMAPHORES.get(loop)
     if sem is None:
         sem = asyncio.Semaphore(_ARGON2_MAX_CONCURRENT)
         _ARGON2_SEMAPHORES[loop] = sem
+    counter = _ARGON2_INFLIGHT.get(loop)
+    if counter is None:
+        counter = [0]
+        _ARGON2_INFLIGHT[loop] = counter
+    return sem, counter
+
+
+def _get_argon2_semaphore() -> asyncio.Semaphore:
+    sem, _ = _get_argon2_gate()
     return sem
+
+
+async def _run_argon2_bounded(fn: Any, *args: Any) -> Any:
+    sem, counter = _get_argon2_gate()
+    if counter[0] >= _ARGON2_MAX_INFLIGHT:
+        raise CryptoOverloadedError("Argon2id worker queue saturated; retry shortly")
+    counter[0] += 1
+    try:
+        async with sem:
+            loop = asyncio.get_running_loop()
+            return await loop.run_in_executor(_ARGON2_EXECUTOR, fn, *args)
+    finally:
+        counter[0] -= 1
 
 
 def _get_sig_verify_semaphore() -> asyncio.Semaphore:
@@ -1637,35 +1671,23 @@ def verify_plain_password(stored_hash: str, password: str) -> bool:
 
 
 async def hash_auth_secret_async(auth_secret: bytes) -> str:
-    """Offload ``hash_auth_secret`` to the dedicated crypto executor under a bounded semaphore."""
-    loop = asyncio.get_running_loop()
-    async with _get_argon2_semaphore():
-        return await loop.run_in_executor(_CRYPTO_EXECUTOR, hash_auth_secret, auth_secret)
+    """Offload ``hash_auth_secret`` to the isolated Argon2id executor under a bounded queue."""
+    return str(await _run_argon2_bounded(hash_auth_secret, auth_secret))
 
 
 async def verify_auth_secret_async(stored_hash: str, auth_secret: bytes) -> bool:
-    """Offload ``verify_auth_secret`` to the dedicated crypto executor under a bounded semaphore."""
-    loop = asyncio.get_running_loop()
-    async with _get_argon2_semaphore():
-        return await loop.run_in_executor(
-            _CRYPTO_EXECUTOR, verify_auth_secret, stored_hash, auth_secret
-        )
+    """Offload ``verify_auth_secret`` to the isolated Argon2id executor under a bounded queue."""
+    return bool(await _run_argon2_bounded(verify_auth_secret, stored_hash, auth_secret))
 
 
 async def hash_plain_password_async(password: str) -> str:
-    """Offload ``hash_plain_password`` to the crypto executor under a bounded semaphore."""
-    loop = asyncio.get_running_loop()
-    async with _get_argon2_semaphore():
-        return await loop.run_in_executor(_CRYPTO_EXECUTOR, hash_plain_password, password)
+    """Offload ``hash_plain_password`` to the isolated Argon2id executor under a bounded queue."""
+    return str(await _run_argon2_bounded(hash_plain_password, password))
 
 
 async def verify_plain_password_async(stored_hash: str, password: str) -> bool:
-    """Offload ``verify_plain_password`` to the crypto executor under a bounded semaphore."""
-    loop = asyncio.get_running_loop()
-    async with _get_argon2_semaphore():
-        return await loop.run_in_executor(
-            _CRYPTO_EXECUTOR, verify_plain_password, stored_hash, password
-        )
+    """Offload ``verify_plain_password`` to the isolated Argon2id executor under a bounded queue."""
+    return bool(await _run_argon2_bounded(verify_plain_password, stored_hash, password))
 
 
 async def sig_sign_async(
@@ -1673,11 +1695,11 @@ async def sig_sign_async(
     message: bytes,
     domain_prefix: bytes = MSG_SIG_DOMAIN,
 ) -> bytes:
-    """Offload Hybrid ``Ed25519 + ML-DSA-65`` signing to the crypto executor."""
+    """Offload Hybrid ``Ed25519 + ML-DSA-65`` signing to the isolated PQC signature executor."""
     loop = asyncio.get_running_loop()
     async with _get_sig_verify_semaphore():
         return await loop.run_in_executor(
-            _CRYPTO_EXECUTOR,
+            _PQC_SIG_EXECUTOR,
             functools.partial(sig_sign, ik_sig_priv, message, domain_prefix=domain_prefix),
         )
 
@@ -1688,11 +1710,11 @@ async def sig_verify_async(
     signature: bytes,
     domain_prefix: bytes = MSG_SIG_DOMAIN,
 ) -> bool:
-    """Offload Hybrid ``Ed25519 + ML-DSA-65`` signature verification to the crypto executor."""
+    """Offload Hybrid ``Ed25519 + ML-DSA-65`` verify to the isolated PQC signature executor."""
     loop = asyncio.get_running_loop()
     async with _get_sig_verify_semaphore():
         return await loop.run_in_executor(
-            _CRYPTO_EXECUTOR, sig_verify, ik_sig_pub, message, signature, domain_prefix
+            _PQC_SIG_EXECUTOR, sig_verify, ik_sig_pub, message, signature, domain_prefix
         )
 
 

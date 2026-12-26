@@ -363,7 +363,9 @@ async def send_friend_request(
         )
 
     target = (
-        await db.execute(select(User).where(User.username == username))
+        await db.execute(
+            select(User).where(User.username == username, User.is_remote.is_(False))
+        )
     ).scalar_one_or_none()
     if target is None or target.status != "active" or target.is_banned:
         raise HTTPException(

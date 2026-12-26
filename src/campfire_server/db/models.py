@@ -166,6 +166,19 @@ class User(Base):
             postgresql_where=text("is_remote IS TRUE"),
             sqlite_where=text("is_remote = 1"),
         ),
+        Index(
+            "ix_users_email_lookup_hmac",
+            "email_lookup_hmac",
+            unique=True,
+            postgresql_where=text("email_lookup_hmac IS NOT NULL"),
+            sqlite_where=text("email_lookup_hmac IS NOT NULL"),
+        ),
+        Index("ix_users_active_status", "status", "is_banned"),
+        Index(
+            "ix_users_remote_home_domain",
+            "home_domain",
+            postgresql_where=text("is_remote IS TRUE"),
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
@@ -305,6 +318,7 @@ class AccountClaimToken(Base):
     """One-time onboarding claim tokens for admin-provisioned ``pending_claim`` accounts."""
 
     __tablename__ = "account_claim_tokens"
+    __table_args__ = (Index("ix_account_claim_tokens_expires_at", "expires_at"),)
 
     id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
     user_id: Mapped[UUID] = mapped_column(
@@ -325,7 +339,10 @@ class PasswordResetToken(Base):
     """Single-use password reset tokens issued via CLI/admin or optional SMTP."""
 
     __tablename__ = "password_reset_tokens"
-    __table_args__ = (CheckConstraint("source IN ('admin','smtp')", name="source_valid"),)
+    __table_args__ = (
+        CheckConstraint("source IN ('admin','smtp')", name="source_valid"),
+        Index("ix_password_reset_tokens_expires_at", "expires_at"),
+    )
 
     id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
     user_id: Mapped[UUID] = mapped_column(
@@ -347,6 +364,7 @@ class RecoveryResetChallenge(Base):
     """Short-lived single-use challenges for zero-SMTP Recovery-Key self-resets."""
 
     __tablename__ = "recovery_reset_challenges"
+    __table_args__ = (Index("ix_recovery_reset_challenges_expires_at", "expires_at"),)
 
     id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
     user_id: Mapped[UUID] = mapped_column(
@@ -624,6 +642,7 @@ class ModerationLog(Base):
     """Append-only moderation and security audit log (notes encrypted at rest)."""
 
     __tablename__ = "moderation_logs"
+    __table_args__ = (Index("ix_moderation_logs_created_at_desc", "created_at"),)
 
     id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
     action: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
@@ -646,7 +665,10 @@ class ChannelReadState(Base):
     """Per-user, per-channel read marker, unread counter, and mute preference."""
 
     __tablename__ = "channel_read_states"
-    __table_args__ = (CheckConstraint("unread_count >= 0", name="unread_count_non_negative"),)
+    __table_args__ = (
+        CheckConstraint("unread_count >= 0", name="unread_count_non_negative"),
+        Index("ix_channel_read_states_channel_id", "channel_id"),
+    )
 
     user_id: Mapped[UUID] = mapped_column(
         _UUID, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
@@ -676,6 +698,7 @@ class Attachment(Base):
     __tablename__ = "attachments"
     __table_args__ = (
         CheckConstraint("ciphertext_byte_size >= 0", name="ciphertext_byte_size_non_negative"),
+        Index("ix_attachments_channel_id", "channel_id"),
     )
 
     id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
@@ -728,6 +751,7 @@ class MessageReaction(Base):
     __table_args__ = (
         CheckConstraint("epoch >= 1", name="epoch_positive"),
         Index("ix_message_reactions_message_id", "message_id"),
+        Index("ix_message_reactions_user_id", "user_id"),
     )
 
     message_id: Mapped[UUID] = mapped_column(
@@ -749,7 +773,10 @@ class Poll(Base):
     """Zero-plaintext encrypted poll header (NO plaintext question column)."""
 
     __tablename__ = "polls"
-    __table_args__ = (CheckConstraint("epoch >= 1", name="epoch_positive"),)
+    __table_args__ = (
+        CheckConstraint("epoch >= 1", name="epoch_positive"),
+        Index("ix_polls_channel_id", "channel_id"),
+    )
 
     id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
     message_id: Mapped[UUID] = mapped_column(
@@ -795,7 +822,10 @@ class PollVote(Base):
     """Atomic uniqueness on opaque UUID poll option votes."""
 
     __tablename__ = "poll_votes"
-    __table_args__ = (Index("ix_poll_votes_poll_id_user_id", "poll_id", "user_id"),)
+    __table_args__ = (
+        Index("ix_poll_votes_poll_id_user_id", "poll_id", "user_id"),
+        Index("ix_poll_votes_user_id", "user_id"),
+    )
 
     poll_id: Mapped[UUID] = mapped_column(
         _UUID, ForeignKey("polls.id", ondelete="CASCADE"), primary_key=True
@@ -1304,6 +1334,7 @@ class FederatedGuestGrant(Base):
         CheckConstraint("min_epoch >= 1", name="min_epoch_positive"),
         Index("ix_federated_guest_grants_channel_id", "channel_id"),
         Index("ix_federated_guest_grants_peer_domain", "peer_domain"),
+        Index("ix_federated_guest_grants_peer_domain_expires_at", "peer_domain", "expires_at"),
     )
 
     user_id: Mapped[UUID] = mapped_column(
@@ -1344,6 +1375,12 @@ class FederationDmOutbox(Base):
         CheckConstraint("max_attempts >= 1", name="max_attempts_positive"),
         Index("ix_federation_dm_outbox_target_domain", "target_domain"),
         Index("ix_federation_dm_outbox_next_attempt_at", "next_attempt_at"),
+        Index(
+            "ix_federation_dm_outbox_status_next_attempt",
+            "status",
+            "next_attempt_at",
+            postgresql_where=text("status = 'pending'"),
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)

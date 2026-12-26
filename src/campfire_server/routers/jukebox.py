@@ -154,16 +154,24 @@ async def list_jukebox_tracks(
         await ensure_channel_access(
             db, channel_id, auth.user.id, is_bot=bool(auth.user.is_bot or auth.is_bot_token)
         )
-        stmt = (
-            select(CustomJukeboxTrack)
-            .where(
-                or_(
-                    CustomJukeboxTrack.channel_id.is_(None),
-                    CustomJukeboxTrack.channel_id == channel_id,
-                )
+        is_guest = bool(auth.role == "guest" or auth.user.is_remote)
+        if is_guest:
+            stmt = (
+                select(CustomJukeboxTrack)
+                .where(CustomJukeboxTrack.channel_id == channel_id)
+                .order_by(CustomJukeboxTrack.created_at.asc(), CustomJukeboxTrack.id.asc())
             )
-            .order_by(CustomJukeboxTrack.created_at.asc(), CustomJukeboxTrack.id.asc())
-        )
+        else:
+            stmt = (
+                select(CustomJukeboxTrack)
+                .where(
+                    or_(
+                        CustomJukeboxTrack.channel_id.is_(None),
+                        CustomJukeboxTrack.channel_id == channel_id,
+                    )
+                )
+                .order_by(CustomJukeboxTrack.created_at.asc(), CustomJukeboxTrack.id.asc())
+            )
     elif auth.user.is_bot or auth.is_bot_token:
         granted_ids = select(BotChannelGrant.channel_id).where(
             BotChannelGrant.bot_user_id == auth.user.id

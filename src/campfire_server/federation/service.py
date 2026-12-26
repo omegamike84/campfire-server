@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import json
 import logging
@@ -63,6 +64,8 @@ logger = logging.getLogger("campfire_server.federation.service")
 GUEST_GRANT_TTL_SECONDS: Final[int] = 3600  # 1 hour max per grant / guest session
 OUTBOX_BASE_BACKOFF_SECONDS: Final[int] = 15
 OUTBOX_MAX_BACKOFF_SECONDS: Final[int] = 3600
+OUTBOX_LEASE_SECONDS: Final[int] = 60
+OUTBOX_DELIVERY_CONCURRENCY: Final[int] = 8
 DISCOVERY_CACHE_POS_TTL_SECONDS: Final[float] = 60.0
 DISCOVERY_CACHE_NEG_TTL_SECONDS: Final[float] = 15.0
 DISCOVERY_CACHE_MAX_ENTRIES: Final[int] = 512
@@ -824,69 +827,158 @@ async def flush_federation_outbox(
     batch_size: int = 50,
     only_ids: set[UUID] | None = None,
 ) -> dict[str, int]:
-    """Attempt delivery of due ``federation_dm_outbox`` items with exponential backoff."""
+    """Claim due ``federation_dm_outbox`` items, close DB, and deliver concurrently."""
     delivered = 0
     retried = 0
     failed = 0
     now = datetime.now(UTC)
+    lease_until = now + timedelta(seconds=OUTBOX_LEASE_SECONDS)
 
+    claimed: list[tuple[UUID, str, str, bytes, int, int, str]] = []
     async with session_factory() as db:
         server_cfg = await db.get(ServerSettings, 1)
         if server_cfg is None or not server_cfg.federation_enabled:
             return {"delivered": 0, "retried": 0, "failed": 0}
+        if only_ids is not None and not only_ids:
+            return {"delivered": 0, "retried": 0, "failed": 0}
+
+        cfg: Settings = app_state.settings
+        bind = db.get_bind() if hasattr(db, "get_bind") else None
+        is_postgres = bind is not None and bind.dialect.name == "postgresql"
 
         stmt = select(FederationDmOutbox).where(
             FederationDmOutbox.status == "pending",
             FederationDmOutbox.next_attempt_at <= now,
         )
         if only_ids is not None:
-            if not only_ids:
-                return {"delivered": 0, "retried": 0, "failed": 0}
             stmt = stmt.where(FederationDmOutbox.id.in_(only_ids))
         stmt = stmt.order_by(FederationDmOutbox.next_attempt_at.asc()).limit(batch_size)
-        items = (await db.execute(stmt)).scalars().all()
+        if is_postgres:
+            stmt = stmt.with_for_update(skip_locked=True)
+        items = list((await db.execute(stmt)).scalars().all())
+        if not items:
+            return {"delivered": 0, "retried": 0, "failed": 0}
+
+        target_domains = {item.target_domain.strip().lower().rstrip(".") for item in items}
+        peer_rows = (
+            await db.execute(
+                select(FederatedPeer.domain, FederatedPeer.base_url).where(
+                    FederatedPeer.domain.in_(target_domains)
+                )
+            )
+        ).all()
+        base_url_map = {
+            dom.strip().lower().rstrip("."): normalize_base_url(url)
+            for dom, url in peer_rows
+            if url
+        }
 
         for item in items:
+            norm_dom = item.target_domain.strip().lower().rstrip(".")
+            if is_postgres:
+                item.next_attempt_at = lease_until
+                item.updated_at = now
+                claimed_ok = True
+            else:
+                cas = await db.execute(
+                    update(FederationDmOutbox)
+                    .where(
+                        FederationDmOutbox.id == item.id,
+                        FederationDmOutbox.status == "pending",
+                        FederationDmOutbox.next_attempt_at <= now,
+                    )
+                    .values(next_attempt_at=lease_until, updated_at=now)
+                    .execution_options(synchronize_session=False)
+                )
+                claimed_ok = (cas.rowcount or 0) == 1
+            if not claimed_ok:
+                continue
+            scheme = "http" if norm_dom in cfg.federation_allowlist_hosts else "https"
+            resolved_base = base_url_map.get(norm_dom, f"{scheme}://{norm_dom}")
             raw_body = json.dumps(item.payload_json, separators=(",", ":")).encode("utf-8")
+            claimed.append(
+                (
+                    item.id,
+                    norm_dom,
+                    item.endpoint_path,
+                    raw_body,
+                    int(item.attempts),
+                    int(item.max_attempts),
+                    resolved_base,
+                )
+            )
+        await db.commit()
+    # DB session is now closed before any outbound S2S network I/O.
+
+    if not claimed:
+        return {"delivered": 0, "retried": 0, "failed": 0}
+
+    sem = asyncio.Semaphore(OUTBOX_DELIVERY_CONCURRENCY)
+
+    async def _deliver_one(
+        entry: tuple[UUID, str, str, bytes, int, int, str],
+    ) -> tuple[UUID, str, int, str | None, datetime | None]:
+        item_id, target_domain, endpoint_path, raw_body, prev_attempts, max_attempts, base_url = (
+            entry
+        )
+        next_attempts = prev_attempts + 1
+        async with sem:
             try:
                 resp = await signed_s2s_call(
                     app_state,
-                    db,
-                    target_domain=item.target_domain,
+                    None,  # type: ignore[arg-type]
+                    target_domain=target_domain,
                     method="POST",
-                    endpoint_path=item.endpoint_path,
+                    endpoint_path=endpoint_path,
                     body_bytes=raw_body,
+                    base_url_override=base_url,
                 )
                 status_code = resp.status_code
-                err_text: str | None = None
                 if 200 <= status_code < 300:
-                    item.status = "delivered"
-                    item.attempts += 1
-                    item.last_error = None
-                    item.updated_at = datetime.now(UTC)
-                    delivered += 1
-                    continue
+                    return item_id, "delivered", next_attempts, None, None
                 err_text = f"HTTP {status_code}"
-                # Non-retryable 4xx (except 408/429) fail immediately.
                 permanent = 400 <= status_code < 500 and status_code not in (408, 429)
             except Exception as exc:
                 err_text = type(exc).__name__
                 permanent = False
 
-            item.attempts += 1
-            item.last_error = (err_text or "delivery failed")[:512]
-            item.updated_at = datetime.now(UTC)
-            if permanent or item.attempts >= item.max_attempts:
-                item.status = "failed"
+        if permanent or next_attempts >= max_attempts:
+            return item_id, "failed", next_attempts, err_text[:512], None
+        delay = min(
+            OUTBOX_BASE_BACKOFF_SECONDS * (2 ** max(0, next_attempts - 1)),
+            OUTBOX_MAX_BACKOFF_SECONDS,
+        )
+        return (
+            item_id,
+            "pending",
+            next_attempts,
+            err_text[:512],
+            datetime.now(UTC) + timedelta(seconds=delay),
+        )
+
+    outcomes = await asyncio.gather(*(_deliver_one(entry) for entry in claimed))
+    finish_now = datetime.now(UTC)
+    async with session_factory() as db:
+        for item_id, new_status, new_attempts, last_error, next_attempt_at in outcomes:
+            values: dict[str, Any] = {
+                "status": new_status,
+                "attempts": new_attempts,
+                "last_error": last_error,
+                "updated_at": finish_now,
+            }
+            if next_attempt_at is not None:
+                values["next_attempt_at"] = next_attempt_at
+            await db.execute(
+                update(FederationDmOutbox)
+                .where(FederationDmOutbox.id == item_id)
+                .values(**values)
+            )
+            if new_status == "delivered":
+                delivered += 1
+            elif new_status == "failed":
                 failed += 1
             else:
-                delay = min(
-                    OUTBOX_BASE_BACKOFF_SECONDS * (2 ** max(0, item.attempts - 1)),
-                    OUTBOX_MAX_BACKOFF_SECONDS,
-                )
-                item.next_attempt_at = datetime.now(UTC) + timedelta(seconds=delay)
                 retried += 1
-
         await db.commit()
 
     return {"delivered": delivered, "retried": retried, "failed": failed}
