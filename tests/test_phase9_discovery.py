@@ -36,7 +36,10 @@ from campfire_server.db.models import (
     ServerSettings,
 )
 from campfire_server.federation.discovery import (
+    DISCOVERY_MAX_CACHED_CARDS,
+    DISCOVERY_MAX_CARDS_PER_PEER,
     ServerCardValidationError,
+    _enforce_directory_cache_limits,
     build_and_sign_server_card,
     build_anonymous_telemetry_payload,
     checkin_to_nexus,
@@ -63,6 +66,12 @@ from campfire_server.pqc import (
 )
 from campfire_server.security.rotation import rotate_server_secret_key
 from campfire_server.security.server_secrets import NEXUS_ADMIN_CONTACT_PURPOSE
+from campfire_server.security.ssrf import (
+    SsrfValidationError,
+    _unwrap_ip,
+    validate_and_resolve_federation_url,
+    validate_and_resolve_provider_endpoint,
+)
 from campfire_server.security.tokens import (
     DEFAULT_KDF_PARAMS,
     DEVICE_SELF_SIG_DOMAIN,
@@ -1103,3 +1112,215 @@ def test_gossip_sync_ignores_disabled_and_respects_callable(tmp_path: Path) -> N
         assert res["peers_queried"] == 0
     finally:
         _close_nodes(alpha)
+
+
+# ---------------------------------------------------------------------------
+# 6. Phase 9 Audit Remediations: Fair Eviction, Query Rejection & NAT64/Teredo
+# ---------------------------------------------------------------------------
+
+
+def test_gossip_cache_per_peer_cap_and_fair_eviction(tmp_path: Path) -> None:
+    assert DISCOVERY_MAX_CARDS_PER_PEER == 24
+    assert DISCOVERY_MAX_CACHED_CARDS == 128
+
+    db = _SqliteTestDb(tmp_path / "fair_eviction.db")
+    try:
+        base_time = datetime.now(UTC) - timedelta(minutes=30)
+        expires_at = datetime.now(UTC) + timedelta(hours=1)
+
+        with db.sync_session() as s:
+            # 105 hop-1 cards (so only 23 hop-2 slots fit in DISCOVERY_MAX_CACHED_CARDS=128).
+            for i in range(105):
+                dom = f"hop1-{i:03d}.test"
+                s.add(
+                    FederationDirectoryCard(
+                        domain=dom,
+                        hop_distance=1,
+                        source_peer_domain=dom,
+                        server_sig_fingerprint_sha384="a" * 96,
+                        card_json={"domain": dom},
+                        signature_b64="sig",
+                        issued_at=base_time,
+                        expires_at=expires_at,
+                        fetched_at=base_time + timedelta(seconds=i),
+                    )
+                )
+            # Small honest peer has 4 OLDER hop-2 cards.
+            for i in range(4):
+                dom = f"good-{i:02d}.test"
+                s.add(
+                    FederationDirectoryCard(
+                        domain=dom,
+                        hop_distance=2,
+                        source_peer_domain="good-peer.test",
+                        server_sig_fingerprint_sha384="b" * 96,
+                        card_json={"domain": dom},
+                        signature_b64="sig",
+                        issued_at=base_time,
+                        expires_at=expires_at,
+                        fetched_at=base_time + timedelta(seconds=i),
+                    )
+                )
+            # Noisy/malicious peer accumulated 30 NEWER hop-2 cards (> cap 24).
+            for i in range(30):
+                dom = f"evil-{i:02d}.test"
+                s.add(
+                    FederationDirectoryCard(
+                        domain=dom,
+                        hop_distance=2,
+                        source_peer_domain="evil-peer.test",
+                        server_sig_fingerprint_sha384="c" * 96,
+                        card_json={"domain": dom},
+                        signature_b64="sig",
+                        issued_at=base_time + timedelta(minutes=10),
+                        expires_at=expires_at,
+                        fetched_at=base_time + timedelta(minutes=10, seconds=i),
+                    )
+                )
+            s.commit()
+
+        async def _run_enforce() -> int:
+            async with db.session_factory() as session:
+                pruned = await _enforce_directory_cache_limits(session)
+                await session.commit()
+                return pruned
+
+        pruned = asyncio.run(_run_enforce())
+        # Total started at 105 + 4 + 30 = 139 -> 11 evicted (6 over per-peer cap + 5 fair global).
+        assert pruned == 11
+
+        with db.sync_session() as s:
+            rows = s.query(FederationDirectoryCard).all()
+            assert len(rows) == DISCOVERY_MAX_CACHED_CARDS
+            good_left = sorted(
+                r.domain for r in rows if r.source_peer_domain == "good-peer.test"
+            )
+            evil_left = sorted(
+                r.domain for r in rows if r.source_peer_domain == "evil-peer.test"
+            )
+            hop1_left = [r for r in rows if r.hop_distance == 1]
+
+            # Honest peer's 4 older hop-2 cards are completely preserved!
+            assert len(good_left) == 4
+            assert len(hop1_left) == 105
+            # Evil peer was trimmed from 30 -> 24 (per-peer cap) -> 19 (fair global eviction),
+            # dropping its oldest entries (evil-00..evil-10).
+            assert len(evil_left) == 19
+            assert evil_left[0] == "evil-11.test"
+            assert evil_left[-1] == "evil-29.test"
+    finally:
+        db.dispose()
+
+
+def test_query_string_rejected_on_nexus_url_and_card_api_base_url(tmp_path: Path) -> None:
+    router = _MultiHostAsgiClient()
+    alpha = _create_node(tmp_path, "alpha.test", "Alpha Camp", router)
+    try:
+        owner = _register_user(alpha, "alice", grants_role="owner")
+
+        # Admin PATCH rejects both non-empty query strings and trailing '?'.
+        for bad_url in (
+            "http://nexus.test?foo=bar",
+            "http://nexus.test/?debug=1",
+            "http://nexus.test?",
+            "http://nexus.test/?",
+        ):
+            resp = alpha["client"].patch(
+                "/api/v1/admin/discovery/settings",
+                headers=owner["headers"],
+                json={"nexus_url": bad_url},
+            )
+            assert resp.status_code == 422, f"Expected 422 for {bad_url!r}, got {resp.status_code}"
+            assert "query string" in resp.json()["detail"].lower()
+
+        # Defense in depth: checkin_to_nexus rejects a pre-existing DB row with query string.
+        with alpha["db"].sync_session() as s:
+            cfg_row = s.get(ServerSettings, 1)
+            assert cfg_row is not None
+            cfg_row.nexus_url = "http://nexus.test?injected=1"
+            cfg_row.telemetry_opt_in = True
+            s.commit()
+
+        checkin_res = asyncio.run(
+            checkin_to_nexus(
+                alpha["app"].state,
+                alpha["db"].session_factory,
+                nexus_client=router,
+            )
+        )
+        assert checkin_res["listed"] is False
+        assert checkin_res["telemetry_sent"] is False
+        assert any("query string" in e.lower() for e in checkin_res["errors"])
+        assert router.requests == []
+
+        # Server card verification rejects api_base_url with query string or trailing '?'.
+        async def _build() -> dict[str, Any]:
+            async with alpha["db"].session_factory() as db:
+                return await build_and_sign_server_card(alpha["app"].state, db)
+
+        base_env = asyncio.run(_build())
+        for bad_base in (
+            "http://alpha.test?x=1",
+            "http://alpha.test/?",
+            "http://alpha.test?",
+        ):
+            bad_card = copy.deepcopy(base_env["card"])
+            bad_card["api_base_url"] = bad_base
+            bad_sig = sig_sign(
+                alpha["app"].state.server_identity.private_key,
+                canonical_json_compact(bad_card).encode("utf-8"),
+                domain_prefix=SERVER_CARD_SIG_DOMAIN,
+            )
+            with pytest.raises(ServerCardValidationError, match="query string"):
+                asyncio.run(
+                    verify_server_card_envelope(
+                        {"card": bad_card, "signature": _b64(bad_sig)},
+                        allowlist=("alpha.test",),
+                    )
+                )
+    finally:
+        _close_nodes(alpha)
+
+
+def test_ssrf_blocks_nat64_and_teredo_addresses() -> None:
+    import ipaddress
+
+    # Verify _unwrap_ip extracts embedded IPv4 from NAT64 well-known and Teredo addresses.
+    assert _unwrap_ip(ipaddress.ip_address("64:ff9b::169.254.169.254")) == ipaddress.ip_address(
+        "169.254.169.254"
+    )
+    assert _unwrap_ip(
+        ipaddress.ip_address("2001:0000:4136:e378:8000:63bf:3fff:fdd2")
+    ) == ipaddress.ip_address("192.0.2.45")
+
+    blocked_urls = (
+        "https://[64:ff9b::169.254.169.254]/",
+        "https://[64:ff9b::127.0.0.1]/",
+        "https://[64:ff9b::8.8.8.8]/",
+        "https://[64:ff9b:1::10.0.0.1]/",
+        "https://[64:ff9b:1::1]/",
+        "https://[2001:0000:4136:e378:8000:63bf:3fff:fdd2]/",
+        "https://[2001:0::1]/",
+    )
+    for url in blocked_urls:
+        with pytest.raises(SsrfValidationError):
+            validate_and_resolve_federation_url(url, resolve_dns=False)
+        with pytest.raises(SsrfValidationError):
+            validate_and_resolve_provider_endpoint(
+                url,
+                provider_kind="openai",
+                resolve_dns=False,
+            )
+
+    # Even allowlisted hosts remain blocked for NAT64 / Teredo defense in depth.
+    for host_ip in (
+        "64:ff9b::8.8.8.8",
+        "64:ff9b:1::1",
+        "2001:0000:4136:e378:8000:63bf:3fff:fdd2",
+    ):
+        with pytest.raises(SsrfValidationError):
+            validate_and_resolve_federation_url(
+                f"https://[{host_ip}]/",
+                allowlist=(host_ip,),
+                resolve_dns=False,
+            )

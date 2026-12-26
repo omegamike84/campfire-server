@@ -1266,7 +1266,7 @@ Discovery, peer gossip, public Nexus listing, and anonymous telemetry are **stri
 **Strict Verification Rules:**
 1. `schema_version == 1`.
 2. `domain` is a valid lowercase hostname.
-3. `api_base_url` host matches `domain`; `https://` is required unless host is explicitly allowlisted in `CAMPFIRE_FEDERATION_ALLOWLIST`.
+3. `api_base_url` host matches `domain` and contains no query string (`?`); `https://` is required unless host is explicitly allowlisted in `CAMPFIRE_FEDERATION_ALLOWLIST`.
 4. `community_name` `1..120` chars, `description` `0..500` chars, `tags` `<= 12` matching `^[a-z0-9-]{1,24}$`, `public_link` `null` or `https://` `<= 512` chars.
 5. `issued_at <= now + 300s`, `expires_at > now`, and `0 < (expires_at - issued_at) <= 86400` (default `3600`).
 6. `server_sig_public_key` decodes to exact `1984` bytes and `SHA-384(pub).hex()` matches `server_sig_fingerprint_sha384` in constant time.
@@ -1277,14 +1277,32 @@ Discovery, peer gossip, public Nexus listing, and anonymous telemetry are **stri
 
 * Servers with `federation_enabled = true` and `discovery_gossip_enabled = true` fetch `GET /api/v1/federation/card` (hop 1) and signed S2S `GET /api/v1/federation/directory` (hop 2) from active `'peered'` peers using the SSRF-hardened DNS-pinned transport.
 * Every card is verified locally before upserting into `federation_directory_cards`. Blocked (`federated_domain_rules.rule = 'block'`), suspended, expired, self, tampered, and `hop_distance > 2` cards are rejected.
-* Cache bounds: max `128` cached cards, max `64` cards inspected per peer, payload cap `<= 512 KiB`.
+* Cache bounds: max `128` cached cards, max `24` hop-2 cards inspected and cached per `source_peer_domain`, payload cap `<= 512 KiB`. When total cached cards exceed `128`, eviction removes the oldest hop-2 cards from the most over-represented `source_peer_domain` first (falling back to oldest hop-1 cards only if hop-1 cards alone exceed `128`) so a single peer cannot eclipse legitimate hop-2 entries.
 
-### 11.3 Opt-In Central Nexus Check-In, Domain Verification & Self-Unlist
+### 11.3 Opt-In Central Nexus Check-In, Directory, Ownership Verification & Self-Unlist
 
+* `nexus_url` MUST NOT contain a query string (including a trailing `?`) before appending `/api/v1/nexus/checkin` or `/api/v1/nexus/telemetry`.
 * When `nexus_list_publicly = true` (and `federation_enabled = true`) and `nexus_url` is configured, the server posts `{ "card": ..., "signature": ..., "admin_contact"?: "..." }` to `POST <nexus_url>/api/v1/nexus/checkin`.
   * `admin_contact` is stored encrypted at rest in `server_settings.nexus_admin_contact_enc` (`AES-256-GCM` with `HKDF-SHA384(CAMPFIRE_SECRET_KEY)`, purpose `"nexus_admin_contact"`, rotated by `rotate_server_secret_key()`), never returned on any public or admin API endpoint (`has_nexus_admin_contact: bool` only).
-  * The Nexus verifies domain ownership by fetching `GET https://<domain>/.well-known/campfire-server` (and/or `/api/v1/federation/card`) and matching `server_sig_fingerprint_sha384` before publishing the listing.
-  * Self-unlist: setting `nexus_list_publicly = false` immediately makes `GET /api/v1/federation/card` return `404 card_not_listed` and halts check-ins so listings expire naturally (or are removed via signed Nexus unlist).
+  * The Nexus verifies domain ownership by fetching `GET {api_base_url}/api/v1/info` and matching `home_domain`, `federation_enabled == true`, and `server_sig_public_key` (and optionally checking `/.well-known/campfire-server` / `/api/v1/federation/card` fingerprint consistency) before publishing the listing.
+  * `CheckinResponse` includes `expires_at` (ISO-8601 UTC string indicating when the published listing expires if not refreshed).
+* **Public Nexus Directory (`GET /api/v1/nexus/directory`):** returns the verified active listing snapshot with:
+  ```json
+  {
+    "generated_at": "2026-12-26T21:15:00Z",
+    "cards": [
+      { "card": { "...": "..." }, "signature": "<base64>" }
+    ],
+    "edges": [
+      { "source": "alpha.example", "target": "beta.example" }
+    ],
+    "total": 1
+  }
+  ```
+  where `generated_at` is an ISO-8601 UTC timestamp, `edges` contains `{ "source", "target" }` portal links between listed domains, `cards` contains verified non-expired card envelopes, and `total` is the total count of active listings.
+* **Self-Unlist & Signed Removal (`DELETE /api/v1/nexus/listings/{domain}`):**
+  * Setting `nexus_list_publicly = false` immediately makes `GET /api/v1/federation/card` return `404 card_not_listed` and halts check-ins so listings expire naturally.
+  * A server may also actively remove its listing via `DELETE /api/v1/nexus/listings/{domain}`, signed with the server's Hybrid `Ed25519 + ML-DSA-65` key using the dedicated domain separator `b"campfire-nexus-unlist-v1|"`. Subsequent check-ins for a delisted domain return `403 domain_delisted` while a delist tombstone is active.
 
 ### 11.4 Zero-PII Anonymous Telemetry (Independent Opt-In)
 
@@ -1307,9 +1325,12 @@ Discovery, peer gossip, public Nexus listing, and anonymous telemetry are **stri
 
 | Method & Path | Auth | Purpose |
 | --- | --- | --- |
-| `GET /api/v1/federation/card` | Public (rate-limited) | Return PQ-signed Server Card, or `404 card_not_listed` when disabled/unlisted. |
+| `GET /api/v1/federation/card` | Public (rate-limited) | Return PQ-signed Server Card, or `404 card_not_listed` when `federation_enabled == false` OR both `nexus_list_publicly` and `discovery_gossip_enabled` are `false`. |
 | `GET /api/v1/federation/directory` | Local non-guest Bearer or S2S signed | Return `{ local_card, cards: [{ hop_distance, card, signature }] }` excluding expired/blocked/suspended. |
 | `GET /api/v1/admin/discovery/settings` | `owner`, `admin` | Read discovery, gossip, Nexus & telemetry settings (never plaintext `nexus_admin_contact`). |
-| `PATCH /api/v1/admin/discovery/settings` | `owner`, `admin` | Update settings (SSRF-validates `nexus_url`, validates tags & `https://` link, encrypts contact). |
+| `PATCH /api/v1/admin/discovery/settings` | `owner`, `admin` | Update settings (SSRF-validates `nexus_url` with no query string, validates tags & `https://` link, encrypts contact). |
 | `POST /api/v1/admin/discovery/gossip/sync` | `owner`, `admin` | Trigger immediate 1–2 hop peer directory gossip sync. |
 | `POST /api/v1/admin/discovery/nexus/checkin` | `owner`, `admin` | Trigger immediate opt-in Nexus check-in and/or anonymous telemetry ping. |
+| `GET /api/v1/nexus/directory` | Public (Nexus service) | Return `{ generated_at, cards, edges: [{ source, target }], total }` of active verified listings. |
+| `POST /api/v1/nexus/checkin` | Signed Server Card (Nexus service) | Verify ownership via `GET {api_base_url}/api/v1/info` and publish listing; returns `CheckinResponse` including ISO-8601 UTC `expires_at` (or `403 domain_delisted` on tombstone). |
+| `DELETE /api/v1/nexus/listings/{domain}` | Hybrid PQ sig `b"campfire-nexus-unlist-v1\|"` (Nexus service) | Immediately unlist a domain and record a delist tombstone (`403 domain_delisted`). |

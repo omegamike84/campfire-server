@@ -32,6 +32,7 @@ from campfire_server.federation.discovery import (
     ServerCardValidationError,
     build_and_sign_server_card,
     checkin_to_nexus,
+    has_url_query,
     sync_peer_directory_gossip,
     validate_discovery_tags,
     validate_public_link,
@@ -349,6 +350,11 @@ async def update_admin_discovery_settings(
                     status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                     detail=f"Invalid nexus_url: {exc}",
                 ) from exc
+            if has_url_query(payload.nexus_url, normalized_url):
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail="Invalid nexus_url: nexus_url must not contain a query string",
+                )
             server_cfg.nexus_url = normalized_url.rstrip("/")
 
     if "nexus_list_publicly" in fields and payload.nexus_list_publicly is not None:

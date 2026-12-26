@@ -67,7 +67,7 @@ SERVER_CARD_MAX_PUBLIC_LINK_LEN: Final[int] = 512
 DISCOVERY_MAX_HOP_DISTANCE: Final[int] = 2
 DISCOVERY_MAX_CACHED_CARDS: Final[int] = 128
 DISCOVERY_MAX_PAYLOAD_BYTES: Final[int] = 512 * 1024  # 512 KiB
-DISCOVERY_MAX_CARDS_PER_PEER: Final[int] = 64
+DISCOVERY_MAX_CARDS_PER_PEER: Final[int] = 24
 TELEMETRY_SCHEMA_VERSION: Final[int] = 1
 TELEMETRY_MAX_RESPONSE_BYTES: Final[int] = 64 * 1024
 
@@ -116,6 +116,13 @@ def _normalize_host(raw: str) -> str:
     if cleaned.startswith("[") and cleaned.endswith("]"):
         cleaned = cleaned[1:-1]
     return cleaned.rstrip(".")
+
+
+def has_url_query(raw_url: str, normalized_url: str | None = None) -> bool:
+    """Return ``True`` if a base URL contains a query string or trailing ``?``."""
+    if "?" in raw_url.strip():
+        return True
+    return normalized_url is not None and bool(urlsplit(normalized_url).query)
 
 
 def _format_utc_iso(dt: datetime) -> str:
@@ -436,6 +443,8 @@ async def verify_server_card_envelope(
         )
     except SsrfValidationError as exc:
         raise ServerCardValidationError(f"Invalid api_base_url: {exc}") from exc
+    if has_url_query(api_base_url, normalized_base):
+        raise ServerCardValidationError("api_base_url must not contain a query string")
     base_host = _normalize_host(urlsplit(normalized_base).hostname or "")
     if base_host != domain:
         raise ServerCardValidationError(
@@ -581,6 +590,75 @@ async def build_anonymous_telemetry_payload(
         "occupancy_bucket": _occupancy_bucket(total_occupants),
         "feature_flags": feature_flags,
     }
+
+
+async def _enforce_directory_cache_limits(db: AsyncSession) -> int:
+    """Enforce per-peer hop-2 cap and fair global eviction across ``source_peer_domain``."""
+    hop2_rows = (
+        await db.execute(
+            select(
+                FederationDirectoryCard.domain,
+                FederationDirectoryCard.source_peer_domain,
+                FederationDirectoryCard.fetched_at,
+            )
+            .where(FederationDirectoryCard.hop_distance == 2)
+            .order_by(
+                FederationDirectoryCard.fetched_at.asc(),
+                FederationDirectoryCard.domain.asc(),
+            )
+        )
+    ).all()
+
+    hop2_by_source: dict[str, list[tuple[str, datetime]]] = {}
+    for dom, src, fetched_at in hop2_rows:
+        hop2_by_source.setdefault(str(src), []).append((str(dom), ensure_utc(fetched_at)))
+
+    evict_domains: set[str] = set()
+    for src, entries in list(hop2_by_source.items()):
+        if len(entries) > DISCOVERY_MAX_CARDS_PER_PEER:
+            excess = len(entries) - DISCOVERY_MAX_CARDS_PER_PEER
+            for dom, _ in entries[:excess]:
+                evict_domains.add(dom)
+            hop2_by_source[src] = entries[excess:]
+
+    total_cached = int(
+        (await db.execute(select(func.count(FederationDirectoryCard.domain)))).scalar_one() or 0
+    )
+    overflow = (total_cached - len(evict_domains)) - DISCOVERY_MAX_CACHED_CARDS
+    while overflow > 0 and any(hop2_by_source.values()):
+        # Evict oldest hop-2 card from the most over-represented source_peer_domain first.
+        worst_src = min(
+            (src for src, entries in hop2_by_source.items() if entries),
+            key=lambda src: (
+                -len(hop2_by_source[src]),
+                hop2_by_source[src][0][1],
+                hop2_by_source[src][0][0],
+            ),
+        )
+        dom, _ = hop2_by_source[worst_src].pop(0)
+        evict_domains.add(dom)
+        overflow -= 1
+
+    if overflow > 0:
+        hop1_q = select(FederationDirectoryCard.domain).where(
+            FederationDirectoryCard.hop_distance != 2
+        )
+        if evict_domains:
+            hop1_q = hop1_q.where(FederationDirectoryCard.domain.notin_(evict_domains))
+        hop1_q = hop1_q.order_by(
+            FederationDirectoryCard.hop_distance.desc(),
+            FederationDirectoryCard.fetched_at.asc(),
+            FederationDirectoryCard.domain.asc(),
+        ).limit(overflow)
+        hop1_evict = (await db.execute(hop1_q)).scalars().all()
+        evict_domains.update(str(dom) for dom in hop1_evict)
+
+    if not evict_domains:
+        return 0
+    evict_res = await db.execute(
+        delete(FederationDirectoryCard).where(FederationDirectoryCard.domain.in_(evict_domains))
+    )
+    return int(evict_res.rowcount or len(evict_domains))
 
 
 async def sync_peer_directory_gossip(
@@ -827,30 +905,7 @@ async def sync_peer_directory_gossip(
                     cards_upserted += 1
 
         await db.flush()
-        total_cached = int(
-            (await db.execute(select(func.count(FederationDirectoryCard.domain)))).scalar_one()
-            or 0
-        )
-        if total_cached > DISCOVERY_MAX_CACHED_CARDS:
-            overflow = total_cached - DISCOVERY_MAX_CACHED_CARDS
-            evict_domains = (
-                await db.execute(
-                    select(FederationDirectoryCard.domain)
-                    .order_by(
-                        FederationDirectoryCard.hop_distance.desc(),
-                        FederationDirectoryCard.fetched_at.asc(),
-                        FederationDirectoryCard.domain.asc(),
-                    )
-                    .limit(overflow)
-                )
-            ).scalars().all()
-            if evict_domains:
-                evict_res = await db.execute(
-                    delete(FederationDirectoryCard).where(
-                        FederationDirectoryCard.domain.in_(evict_domains)
-                    )
-                )
-                cards_pruned += int(evict_res.rowcount or len(evict_domains))
+        cards_pruned += await _enforce_directory_cache_limits(db)
 
         await db.commit()
 
@@ -900,6 +955,14 @@ async def checkin_to_nexus(
                 "listing_status_code": None,
                 "telemetry_status_code": None,
                 "errors": [f"invalid_nexus_url: {exc}"],
+            }
+        if has_url_query(server_cfg.nexus_url, normalized_nexus_url):
+            return {
+                "listed": False,
+                "telemetry_sent": False,
+                "listing_status_code": None,
+                "telemetry_status_code": None,
+                "errors": ["invalid_nexus_url: nexus_url must not contain a query string"],
             }
         base_nexus_url = normalized_nexus_url.rstrip("/")
 

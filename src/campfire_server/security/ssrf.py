@@ -9,6 +9,9 @@ from collections.abc import Iterable
 from urllib.parse import urlsplit, urlunsplit
 
 _CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
+_NAT64_WELL_KNOWN_NETWORK = ipaddress.ip_network("64:ff9b::/96")
+_NAT64_LOCAL_USE_NETWORK = ipaddress.ip_network("64:ff9b:1::/48")
+_TEREDO_NETWORK = ipaddress.ip_network("2001:0000::/32")
 _OBFUSCATED_IPV4_PART_RE = re.compile(r"^(?:0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)$")
 _CLOUD_METADATA_IPS = frozenset(
     {
@@ -54,6 +57,10 @@ def _unwrap_ip(
             return addr.ipv4_mapped
         if addr.sixtofour is not None:
             return addr.sixtofour
+        if addr in _NAT64_WELL_KNOWN_NETWORK:
+            return ipaddress.IPv4Address(int(addr) & 0xFFFFFFFF)
+        if addr.teredo is not None:
+            return addr.teredo[1]
     return addr
 
 
@@ -62,6 +69,14 @@ def _check_ip_allowed(
     *,
     allow_private: bool,
 ) -> None:
+    if isinstance(raw_addr, ipaddress.IPv6Address):
+        if raw_addr in _NAT64_WELL_KNOWN_NETWORK:
+            raise SsrfValidationError(f"Endpoint IP {raw_addr} is blocked (NAT64)")
+        if raw_addr in _NAT64_LOCAL_USE_NETWORK:
+            raise SsrfValidationError(f"Endpoint IP {raw_addr} is blocked (NAT64 local-use)")
+        if raw_addr in _TEREDO_NETWORK:
+            raise SsrfValidationError(f"Endpoint IP {raw_addr} is blocked (Teredo)")
+
     addr = _unwrap_ip(raw_addr)
     if addr in _CLOUD_METADATA_IPS:
         raise SsrfValidationError(f"Endpoint IP {addr} is blocked (cloud metadata)")
