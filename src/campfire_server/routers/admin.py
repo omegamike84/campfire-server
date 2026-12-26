@@ -1227,6 +1227,7 @@ async def update_admin_settings(
     cfg: Settings = request.app.state.settings
     fields = payload.model_fields_set
     changed_fields: list[str] = []
+    ai_agents_was_enabled = bool(row.ai_agents_enabled)
 
     if "community_name" in fields and payload.community_name is not None:
         stripped = payload.community_name.strip()
@@ -1342,8 +1343,23 @@ async def update_admin_settings(
             )
         )
 
+    ai_agent_ids_to_disconnect: list[UUID] = []
+    if ai_agents_was_enabled and not row.ai_agents_enabled:
+        ai_agent_ids_to_disconnect = list(
+            (await db.execute(select(AiAgentConfig.bot_user_id))).scalars().all()
+        )
+
     await db.commit()
     await db.refresh(row)
+
+    ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
+    if ws_hub is not None and ai_agent_ids_to_disconnect:
+        for ai_bot_id in ai_agent_ids_to_disconnect:
+            await ws_hub.disconnect_user(
+                ai_bot_id,
+                code=4403,
+                reason="ai_agents_disabled",
+            )
 
     if any(
         field in changed_fields
@@ -1356,7 +1372,6 @@ async def update_admin_settings(
             "ai_agents_enabled",
         )
     ):
-        ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
         await _broadcast_server_settings(ws_hub, row)
 
     return _build_settings_response(row, secrets_dict)

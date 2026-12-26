@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
 import time
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal
+from urllib.parse import quote, urlsplit, urlunsplit
 from uuid import UUID, uuid4
 
+import httpcore
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -57,7 +61,11 @@ from campfire_server.security.server_secrets import (
     AI_AGENT_SOUL_MD_PURPOSE,
     encrypt_mod_log_note,
 )
-from campfire_server.security.ssrf import SsrfValidationError, validate_provider_endpoint_url
+from campfire_server.security.ssrf import (
+    SsrfValidationError,
+    is_host_in_ollama_allowlist,
+    validate_and_resolve_provider_endpoint,
+)
 from campfire_server.security.tokens import generate_bot_token
 from campfire_server.ws_hub import AppWsHub
 
@@ -99,6 +107,11 @@ _MAX_API_KEY_CHARS = 4096
 _MAX_SOUL_MD_BYTES = 65_536
 _MAX_MEMORY_RESPONSE_BYTES = 16_384
 _HANDSHAKE_TIMEOUT_SECONDS = 8.0
+_BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._\-+/=]+", re.IGNORECASE)
+_API_KEY_HEADER_RE = re.compile(
+    r"((?:x-api-key|x-goog-api-key)\s*[:=]\s*['\"]?)[A-Za-z0-9._\-+/=]+",
+    re.IGNORECASE,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -340,16 +353,69 @@ def _normalize_allowed_actions(actions: list[str]) -> list[str]:
     return result
 
 
-def _derive_provider_type(provider_kind: str, explicit: str | None) -> str:
-    if explicit is not None:
-        return explicit
-    return "local" if provider_kind == "ollama" else "cloud"
+def _derive_provider_type(
+    provider_kind: str,
+    *,
+    allow_local_endpoint: bool = False,
+    endpoint_url: str | None = None,
+    ollama_allowlist: tuple[str, ...] | set[str] | frozenset[str] = (),
+) -> str:
+    """Derive ``provider_type`` strictly server-side (never trusting client input)."""
+    if (
+        provider_kind == "ollama"
+        and allow_local_endpoint is True
+        and is_host_in_ollama_allowlist(endpoint_url, ollama_allowlist)
+    ):
+        return "local"
+    return "cloud"
 
 
 def _derive_provider_label(provider_kind: str, explicit: str | None) -> str:
     if explicit is not None and explicit.strip():
         return explicit.strip()
     return _DEFAULT_PROVIDER_LABELS.get(provider_kind, provider_kind)
+
+
+def _normalize_probe_url(url: str, provider_kind: str) -> str:
+    """Normalize a provider endpoint URL into its lightweight GET probe URL.
+
+    Mirrors ``campfire-companion/src/campfire_companion/providers.py`` so e.g.
+    ``http://ollama:11434/v1`` becomes ``http://ollama:11434/api/tags`` instead of
+    ``/v1/api/tags``, and OpenAI-compat/Anthropic/Gemini base paths append ``/models``.
+    """
+    parsed = urlsplit(url.strip())
+    path = parsed.path.rstrip("/")
+
+    if provider_kind == "ollama":
+        if not path.endswith("/api/tags"):
+            for suffix in ("/v1/chat/completions", "/v1/models", "/v1"):
+                if path.endswith(suffix):
+                    path = path[: -len(suffix)]
+                    break
+            path = f"{path}/api/tags"
+    elif provider_kind == "anthropic":
+        if path.endswith("/messages"):
+            path = path[: -len("/messages")] + "/models"
+        elif path.endswith("/models"):
+            pass
+        elif path.endswith("/v1"):
+            path = f"{path}/models"
+        else:
+            path = f"{path}/v1/models"
+    elif provider_kind == "gemini":
+        if path.endswith("/models"):
+            pass
+        elif path.endswith("/v1beta") or path.endswith("/v1"):
+            path = f"{path}/models"
+        else:
+            path = f"{path}/v1beta/models"
+    else:
+        if path.endswith("/chat/completions"):
+            path = path[: -len("/chat/completions")] + "/models"
+        elif not path.endswith("/models"):
+            path = f"{path}/models"
+
+    return urlunsplit((parsed.scheme, parsed.netloc, path, parsed.query, ""))
 
 
 def _utc_day_month(now: datetime | None = None) -> tuple[str, str]:
@@ -365,9 +431,122 @@ def _effective_usage(row: AiAgentConfig, now: datetime | None = None) -> tuple[i
 
 
 def _scrub_secret(text: str, secret: str | None) -> str:
+    """Scrub raw/URL-encoded API keys and sensitive auth header values from diagnostics."""
+    scrubbed = text
     if secret and len(secret) >= 4:
-        return text.replace(secret, "[REDACTED]")
-    return text
+        scrubbed = scrubbed.replace(secret, "[REDACTED]")
+        encoded = quote(secret, safe="")
+        if encoded != secret:
+            scrubbed = scrubbed.replace(encoded, "[REDACTED]")
+    scrubbed = _BEARER_RE.sub(r"\1[REDACTED]", scrubbed)
+    scrubbed = _API_KEY_HEADER_RE.sub(r"\1[REDACTED]", scrubbed)
+    return scrubbed
+
+
+class _HttpCoreAsyncByteStream(httpx.AsyncByteStream):
+    def __init__(self, stream: Any) -> None:
+        self._stream = stream
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        async for chunk in self._stream:
+            yield chunk
+
+    async def aclose(self) -> None:
+        await self._stream.aclose()
+
+
+class _PinnedAsyncNetworkBackend(httpcore.AsyncNetworkBackend):
+    """Connects TCP strictly to pre-validated IPs to prevent DNS-rebinding TOCTOU."""
+
+    def __init__(self, expected_host: str, pinned_ips: tuple[str, ...]) -> None:
+        self._expected_host = expected_host.strip().lower().strip("[]").rstrip(".")
+        self._pinned_ips = pinned_ips
+        self._delegate = httpcore.AnyIOBackend()
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Any | None = None,
+    ) -> httpcore.AsyncNetworkStream:
+        norm_host = host.strip().lower().strip("[]").rstrip(".")
+        if norm_host != self._expected_host:
+            raise httpcore.ConnectError(
+                f"DNS-pinning guard refused unexpected host {host!r}"
+            )
+        if not self._pinned_ips:
+            raise httpcore.ConnectError(
+                f"DNS-pinning guard has no validated IP addresses for {host!r}"
+            )
+        last_exc: Exception | None = None
+        for ip in self._pinned_ips:
+            try:
+                return await self._delegate.connect_tcp(
+                    ip,
+                    port,
+                    timeout=timeout,
+                    local_address=local_address,
+                    socket_options=socket_options,
+                )
+            except Exception as exc:
+                last_exc = exc
+        assert last_exc is not None
+        raise last_exc
+
+    async def connect_unix_socket(
+        self,
+        path: str,
+        timeout: float | None = None,
+        socket_options: Any | None = None,
+    ) -> httpcore.AsyncNetworkStream:
+        raise httpcore.ConnectError("Unix sockets are forbidden by SSRF policy")
+
+    async def sleep(self, seconds: float) -> None:
+        await self._delegate.sleep(seconds)
+
+
+class _PinnedAsyncTransport(httpx.AsyncBaseTransport):
+    """httpx transport using ``_PinnedAsyncNetworkBackend`` while preserving Host/TLS SNI."""
+
+    def __init__(self, expected_host: str, pinned_ips: tuple[str, ...]) -> None:
+        self._pool = httpcore.AsyncConnectionPool(
+            ssl_context=httpx.create_ssl_context(verify=True),
+            network_backend=_PinnedAsyncNetworkBackend(expected_host, pinned_ips),
+            retries=0,
+        )
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        req = httpcore.Request(
+            method=request.method,
+            url=httpcore.URL(
+                scheme=request.url.raw_scheme,
+                host=request.url.raw_host,
+                port=request.url.port,
+                target=request.url.raw_path,
+            ),
+            headers=request.headers.raw,
+            content=request.stream,  # type: ignore[arg-type]
+            extensions=request.extensions,
+        )
+        try:
+            resp = await self._pool.handle_async_request(req)
+        except httpcore.TimeoutException as exc:
+            raise httpx.TimeoutException(str(exc), request=request) from exc
+        except httpcore.NetworkError as exc:
+            raise httpx.ConnectError(str(exc), request=request) from exc
+        except httpcore.ProtocolError as exc:
+            raise httpx.RemoteProtocolError(str(exc), request=request) from exc
+        return httpx.Response(
+            status_code=resp.status,
+            headers=resp.headers,
+            stream=_HttpCoreAsyncByteStream(resp.stream),
+            extensions=resp.extensions,
+        )
+
+    async def aclose(self) -> None:
+        await self._pool.aclose()
 
 
 def _encrypt_opt_text(secret_key_bytes: bytes, purpose: str, value: str | None) -> bytes | None:
@@ -392,20 +571,21 @@ async def _require_ai_agents_enabled(db: AsyncSession) -> ServerSettings:
     return row
 
 
-def _validate_endpoint_or_400(
+async def _validate_endpoint_and_resolve_or_400(
     endpoint_url: str | None,
     *,
     provider_kind: str,
     allow_local_endpoint: bool,
     cfg: Settings,
-) -> str | None:
+) -> tuple[str | None, tuple[str, ...]]:
     if endpoint_url is None:
-        return None
+        return None, ()
     stripped = endpoint_url.strip()
     if not stripped:
-        return None
+        return None, ()
     try:
-        return validate_provider_endpoint_url(
+        return await asyncio.to_thread(
+            validate_and_resolve_provider_endpoint,
             stripped,
             provider_kind=provider_kind,
             allow_local_endpoint=allow_local_endpoint,
@@ -547,13 +727,18 @@ async def create_ai_agent(
         extra_key=str(auth.user.id),
     )
     cfg: Settings = request.app.state.settings
-    normalized_endpoint = _validate_endpoint_or_400(
+    normalized_endpoint, _ = await _validate_endpoint_and_resolve_or_400(
         payload.endpoint_url,
         provider_kind=payload.provider_kind,
         allow_local_endpoint=payload.allow_local_endpoint,
         cfg=cfg,
     )
-    provider_type = _derive_provider_type(payload.provider_kind, payload.provider_type)
+    provider_type = _derive_provider_type(
+        payload.provider_kind,
+        allow_local_endpoint=payload.allow_local_endpoint,
+        endpoint_url=normalized_endpoint,
+        ollama_allowlist=cfg.ollama_allowlist_hosts,
+    )
     provider_label = _derive_provider_label(payload.provider_kind, payload.provider_label)
 
     now = datetime.now(UTC)
@@ -699,21 +884,32 @@ async def update_ai_agent(
     new_endpoint = payload.endpoint_url if "endpoint_url" in fields else ai_cfg.endpoint_url
 
     if any(k in fields for k in ("provider_kind", "allow_local_endpoint", "endpoint_url")):
-        new_endpoint = _validate_endpoint_or_400(
+        new_endpoint, _ = await _validate_endpoint_and_resolve_or_400(
             new_endpoint,
             provider_kind=new_provider_kind,
             allow_local_endpoint=new_allow_local,
             cfg=cfg,
         )
 
-    if "provider_kind" in fields and payload.provider_kind is not None:
+    provider_kind_changed = (
+        "provider_kind" in fields
+        and payload.provider_kind is not None
+        and payload.provider_kind != ai_cfg.provider_kind
+    )
+    if provider_kind_changed and payload.provider_kind is not None:
         ai_cfg.provider_kind = payload.provider_kind
         changed_fields.append("provider_kind")
-    if "provider_type" in fields and payload.provider_type is not None:
-        ai_cfg.provider_type = payload.provider_type
+
+    derived_provider_type = _derive_provider_type(
+        new_provider_kind,
+        allow_local_endpoint=new_allow_local,
+        endpoint_url=new_endpoint,
+        ollama_allowlist=cfg.ollama_allowlist_hosts,
+    )
+    if derived_provider_type != ai_cfg.provider_type:
+        ai_cfg.provider_type = derived_provider_type
         changed_fields.append("provider_type")
-    elif "provider_kind" in fields and payload.provider_kind is not None:
-        ai_cfg.provider_type = _derive_provider_type(payload.provider_kind, None)
+
     if "provider_label" in fields and payload.provider_label is not None:
         cleaned_label = payload.provider_label.strip()
         if not cleaned_label:
@@ -722,6 +918,9 @@ async def update_ai_agent(
                 detail="provider_label cannot be empty",
             )
         ai_cfg.provider_label = cleaned_label
+        changed_fields.append("provider_label")
+    elif provider_kind_changed:
+        ai_cfg.provider_label = _derive_provider_label(new_provider_kind, None)
         changed_fields.append("provider_label")
     if "model_name" in fields and payload.model_name is not None:
         cleaned_model = payload.model_name.strip()
@@ -896,6 +1095,11 @@ async def delete_ai_agent(
     )
     await db.execute(delete(BotChannelGrant).where(BotChannelGrant.bot_user_id == bot.id))
     await db.execute(delete(BotCommand).where(BotCommand.bot_user_id == bot.id))
+    await db.execute(
+        update(AiMemoryRequest)
+        .where(AiMemoryRequest.bot_user_id == bot.id)
+        .values(response_json=None)
+    )
     await db.delete(ai_cfg)
 
     bot.status = "deleted"
@@ -972,11 +1176,18 @@ async def delete_ai_agent(
 async def test_ai_agent_handshake(
     bot_id: UUID,
     request: Request,
-    _auth: AuthContext = Depends(require_role("owner", "admin")),  # noqa: B008
+    auth: AuthContext = Depends(require_role("owner", "admin")),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> AiHandshakeResponse:
     """Run an SSRF-validated async HTTP handshake probe without ever leaking the API key."""
     await _require_ai_agents_enabled(db)
+    check_rate_limit(
+        request,
+        "admin_ai_agent_handshake",
+        limit=10,
+        window_seconds=60,
+        extra_key=str(auth.user.id),
+    )
     bot = await db.get(User, bot_id)
     ai_cfg = await db.get(AiAgentConfig, bot_id)
     if bot is None or not bot.is_bot or bot.status == "deleted" or ai_cfg is None:
@@ -986,20 +1197,33 @@ async def test_ai_agent_handshake(
         )
 
     cfg: Settings = request.app.state.settings
-    target_url = ai_cfg.endpoint_url or _DEFAULT_PROBE_URLS.get(ai_cfg.provider_kind)
-    if target_url is not None:
-        target_url = _validate_endpoint_or_400(
-            target_url,
+    raw_target_url = ai_cfg.endpoint_url or _DEFAULT_PROBE_URLS.get(ai_cfg.provider_kind)
+    validated_url: str | None = None
+    resolved_ips: tuple[str, ...] = ()
+    if raw_target_url is not None:
+        validated_url, resolved_ips = await _validate_endpoint_and_resolve_or_400(
+            raw_target_url,
             provider_kind=ai_cfg.provider_kind,
             allow_local_endpoint=ai_cfg.allow_local_endpoint,
             cfg=cfg,
         )
 
+    probe_url = (
+        _normalize_probe_url(validated_url, ai_cfg.provider_kind)
+        if validated_url is not None
+        else None
+    )
+
     api_key = _decrypt_opt_text(
         cfg.secret_key_bytes, AI_AGENT_API_KEY_PURPOSE, ai_cfg.api_key_enc
     )
     provider_kind = ai_cfg.provider_kind
-    provider_type = ai_cfg.provider_type
+    provider_type = _derive_provider_type(
+        ai_cfg.provider_kind,
+        allow_local_endpoint=ai_cfg.allow_local_endpoint,
+        endpoint_url=ai_cfg.endpoint_url,
+        ollama_allowlist=cfg.ollama_allowlist_hosts,
+    )
     model_name = ai_cfg.model_name
     await db.close()
 
@@ -1011,7 +1235,7 @@ async def test_ai_agent_handshake(
                 provider_kind=provider_kind,
                 provider_type=provider_type,
                 model_name=model_name,
-                endpoint_url=target_url,
+                endpoint_url=probe_url,
                 api_key=api_key,
             )
             elapsed_ms = round((time.monotonic() - started) * 1000.0, 2)
@@ -1042,7 +1266,7 @@ async def test_ai_agent_handshake(
                 error=_scrub_secret(f"{type(exc).__name__}: {exc}", api_key),
             )
 
-    if target_url is None:
+    if probe_url is None:
         elapsed_ms = round((time.monotonic() - started) * 1000.0, 2)
         return AiHandshakeResponse(
             ok=False,
@@ -1063,15 +1287,13 @@ async def test_ai_agent_handshake(
         else:
             headers["Authorization"] = f"Bearer {api_key}"
 
-    probe_url = (
-        target_url.rstrip("/") + "/api/tags"
-        if provider_kind == "ollama" and not target_url.rstrip("/").endswith("/api/tags")
-        else target_url
-    )
+    expected_host = urlsplit(probe_url).hostname or ""
+    transport = _PinnedAsyncTransport(expected_host, resolved_ips)
     try:
         async with httpx.AsyncClient(
             timeout=_HANDSHAKE_TIMEOUT_SECONDS,
             follow_redirects=False,
+            transport=transport,
         ) as client:
             resp = await client.get(probe_url, headers=headers)
         elapsed_ms = round((time.monotonic() - started) * 1000.0, 2)
@@ -1238,16 +1460,23 @@ async def fulfill_my_memory_request(
     await _require_ai_agents_enabled(db)
     row = (
         await db.execute(
-            select(AiMemoryRequest).where(
+            select(AiMemoryRequest)
+            .where(
                 AiMemoryRequest.id == req_id,
                 AiMemoryRequest.bot_user_id == auth.user.id,
             )
+            .with_for_update()
         )
     ).scalar_one_or_none()
     if row is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Memory request not found",
+        )
+    if row.status == "fulfilled":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Memory request has already been fulfilled",
         )
     row.status = "fulfilled"
     row.fulfilled_at = datetime.now(UTC)
@@ -1273,6 +1502,13 @@ async def get_my_ai_memories(
 ) -> AiMemoryRequestPublic:
     """Return latest ``view`` memory request for caller, or enqueue one and notify the bot."""
     ensure_not_bot(auth, "Bots cannot request AI agent memories")
+    check_rate_limit(
+        request,
+        "ai_agent_memories_view",
+        limit=20,
+        window_seconds=60,
+        extra_key=str(auth.user.id),
+    )
     ai_cfg = await db.get(AiAgentConfig, bot_id)
     if ai_cfg is None:
         raise HTTPException(
@@ -1366,6 +1602,13 @@ async def forget_my_ai_memories(
 ) -> AiMemoryRequestPublic:
     """Create a ``forget`` memory purge request and emit ``ai_memory_forget`` to the bot."""
     ensure_not_bot(auth, "Bots cannot request AI agent memory deletion")
+    check_rate_limit(
+        request,
+        "ai_agent_memories_forget",
+        limit=20,
+        window_seconds=60,
+        extra_key=str(auth.user.id),
+    )
     ai_cfg = await db.get(AiAgentConfig, bot_id)
     if ai_cfg is None:
         raise HTTPException(

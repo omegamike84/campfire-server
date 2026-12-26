@@ -18,12 +18,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from campfire_server.config import Settings
 from campfire_server.db.models import (
     AiAgentConfig,
+    AiMemoryRequest,
     BotChannelGrant,
     BotCommand,
     BotToken,
     Channel,
     ChannelMember,
     ModerationLog,
+    ServerSettings,
     User,
     UserIdentityKey,
 )
@@ -682,11 +684,18 @@ async def grant_bot_channel(
             detail="Channel not found",
         )
     ai_cfg = await db.get(AiAgentConfig, bot.id)
-    if ai_cfg is not None and channel.type != "text":
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="AI agents may only be invited to text channels",
-        )
+    if ai_cfg is not None:
+        settings_row = await db.get(ServerSettings, 1)
+        if settings_row is None or not settings_row.ai_agents_enabled:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="AI agents are disabled on this server",
+            )
+        if channel.type != "text":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="AI agents may only be invited to text channels",
+            )
 
     existing = await db.get(BotChannelGrant, (bot.id, channel.id))
     created = False
@@ -905,6 +914,11 @@ async def delete_bot(
     )
     await db.execute(delete(BotChannelGrant).where(BotChannelGrant.bot_user_id == bot.id))
     await db.execute(delete(BotCommand).where(BotCommand.bot_user_id == bot.id))
+    await db.execute(
+        update(AiMemoryRequest)
+        .where(AiMemoryRequest.bot_user_id == bot.id)
+        .values(response_json=None)
+    )
     await db.execute(delete(AiAgentConfig).where(AiAgentConfig.bot_user_id == bot.id))
 
     bot.status = "deleted"

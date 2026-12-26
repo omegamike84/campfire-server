@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import ipaddress
+import re
 import socket
 from collections.abc import Iterable
 from urllib.parse import urlsplit, urlunsplit
 
 _CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
+_OBFUSCATED_IPV4_PART_RE = re.compile(r"^(?:0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)$")
 _CLOUD_METADATA_IPS = frozenset(
     {
         ipaddress.ip_address("169.254.169.254"),
@@ -78,6 +80,43 @@ def _check_ip_allowed(
             raise SsrfValidationError(f"Endpoint IP {addr} is blocked (private network)")
 
 
+def _parse_obfuscated_ipv4(host: str) -> ipaddress.IPv4Address | None:
+    """Parse POSIX ``inet_aton``-style obfuscated IPv4 literals (decimal, octal, hex, short)."""
+    parts = host.split(".")
+    if not (1 <= len(parts) <= 4):
+        return None
+    if not all(_OBFUSCATED_IPV4_PART_RE.fullmatch(part) for part in parts):
+        return None
+
+    values: list[int] = []
+    for part in parts:
+        if part.startswith(("0x", "0X")):
+            values.append(int(part, 16))
+        elif len(part) > 1 and part.startswith("0"):
+            values.append(int(part, 8))
+        else:
+            values.append(int(part, 10))
+
+    if len(values) == 1:
+        if not (0 <= values[0] <= 0xFFFFFFFF):
+            return None
+        packed = values[0]
+    elif len(values) == 2:
+        if not (0 <= values[0] <= 0xFF and 0 <= values[1] <= 0xFFFFFF):
+            return None
+        packed = (values[0] << 24) | values[1]
+    elif len(values) == 3:
+        if not (0 <= values[0] <= 0xFF and 0 <= values[1] <= 0xFF and 0 <= values[2] <= 0xFFFF):
+            return None
+        packed = (values[0] << 24) | (values[1] << 16) | values[2]
+    else:
+        if not all(0 <= val <= 0xFF for val in values):
+            return None
+        packed = (values[0] << 24) | (values[1] << 16) | (values[2] << 8) | values[3]
+
+    return ipaddress.IPv4Address(packed)
+
+
 def _parse_literal_ip(
     host: str,
 ) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
@@ -85,28 +124,40 @@ def _parse_literal_ip(
     try:
         return ipaddress.ip_address(candidate)
     except ValueError:
-        return None
+        return _parse_obfuscated_ipv4(candidate)
 
 
-def validate_provider_endpoint_url(
+def is_host_in_ollama_allowlist(
+    endpoint_url: str | None,
+    ollama_allowlist: tuple[str, ...] | set[str] | frozenset[str],
+) -> bool:
+    """Return ``True`` only when ``endpoint_url`` parses cleanly and its host is allowlisted."""
+    if not endpoint_url or not endpoint_url.strip():
+        return False
+    try:
+        parsed = urlsplit(endpoint_url.strip())
+    except ValueError:
+        return False
+    if not parsed.hostname:
+        return False
+    norm_host = _normalize_hostname(parsed.hostname)
+    norm_allowlist = {_normalize_hostname(h) for h in ollama_allowlist if _normalize_hostname(h)}
+    return bool(norm_host and norm_host in norm_allowlist)
+
+
+def validate_and_resolve_provider_endpoint(
     url: str,
     *,
     provider_kind: str,
     allow_local_endpoint: bool = False,
     ollama_allowlist: tuple[str, ...] | set[str] | frozenset[str] = (),
     resolve_dns: bool = True,
-) -> str:
-    """Validate and normalize an AI provider endpoint URL against SSRF policy.
+) -> tuple[str, tuple[str, ...]]:
+    """Validate an AI provider endpoint URL once and return ``(normalized_url, resolved_ips)``.
 
-    - Requires ``https://`` by default.
-    - Forbids userinfo (``user:pass@``), fragments (``#``), control chars, non-HTTP(S) schemes.
-    - Blocks private, loopback, link-local, multicast, reserved, unspecified, CGNAT
-      (``100.64.0.0/10``), and cloud metadata (``169.254.169.254``) on both literal IPs
-      and resolved DNS answers (when ``resolve_dns=True``).
-    - Permits ``http://`` and private/Docker/LAN hosts ONLY when
-      ``provider_kind == "ollama"`` AND ``allow_local_endpoint is True`` AND the normalized
-      hostname is explicitly in ``ollama_allowlist``. Cloud metadata and link-local
-      addresses remain blocked even when allowlisted.
+    Callers performing outbound HTTP requests should pin their connection to ``resolved_ips``
+    (while keeping the original hostname for HTTP ``Host``, TLS SNI, and cert verification)
+    to eliminate DNS-rebinding TOCTOU windows.
     """
     if not isinstance(url, str):
         raise SsrfValidationError("Endpoint URL must be a string")
@@ -158,16 +209,19 @@ def validate_provider_endpoint_url(
             "Plaintext http:// endpoints are forbidden except for allowlisted local Ollama hosts"
         )
 
+    resolved_ips: list[str] = []
     literal_ip = _parse_literal_ip(norm_host)
     if literal_ip is not None:
-        if literal_ip in _CLOUD_METADATA_IPS:
-            raise SsrfValidationError(f"Endpoint IP {literal_ip} is blocked (cloud metadata)")
+        unwrapped = _unwrap_ip(literal_ip)
+        if unwrapped in _CLOUD_METADATA_IPS:
+            raise SsrfValidationError(f"Endpoint IP {unwrapped} is blocked (cloud metadata)")
         _check_ip_allowed(literal_ip, allow_private=is_allowlisted_ollama)
         formatted_host = (
             f"[{literal_ip}]"
             if isinstance(literal_ip, ipaddress.IPv6Address)
             else str(literal_ip)
         )
+        resolved_ips.append(str(unwrapped))
     else:
         is_localhost = norm_host == "localhost" or norm_host.endswith(".localhost")
         if is_localhost and not is_allowlisted_ollama:
@@ -184,6 +238,7 @@ def validate_provider_endpoint_url(
                 raise SsrfValidationError(
                     f"Endpoint hostname '{norm_host}' resolved to no addresses"
                 )
+            seen_ips: set[str] = set()
             for info in infos:
                 sockaddr = info[4]
                 if not sockaddr:
@@ -195,8 +250,47 @@ def validate_provider_endpoint_url(
                         f"Endpoint hostname '{norm_host}' resolved to an invalid IP"
                     )
                 _check_ip_allowed(resolved_ip, allow_private=is_allowlisted_ollama)
+                canon = str(_unwrap_ip(resolved_ip))
+                if canon not in seen_ips:
+                    seen_ips.add(canon)
+                    resolved_ips.append(canon)
+            if not resolved_ips:
+                raise SsrfValidationError(
+                    f"Endpoint hostname '{norm_host}' resolved to no valid addresses"
+                )
         formatted_host = norm_host
 
     netloc = f"{formatted_host}:{port}" if port is not None else formatted_host
     normalized = urlunsplit((scheme, netloc, parsed.path, parsed.query, ""))
+    return normalized, tuple(resolved_ips)
+
+
+def validate_provider_endpoint_url(
+    url: str,
+    *,
+    provider_kind: str,
+    allow_local_endpoint: bool = False,
+    ollama_allowlist: tuple[str, ...] | set[str] | frozenset[str] = (),
+    resolve_dns: bool = True,
+) -> str:
+    """Validate and normalize an AI provider endpoint URL against SSRF policy.
+
+    - Requires ``https://`` by default.
+    - Forbids userinfo (``user:pass@``), fragments (``#``), control chars, non-HTTP(S) schemes.
+    - Blocks private, loopback, link-local, multicast, reserved, unspecified, CGNAT
+      (``100.64.0.0/10``), and cloud metadata (``169.254.169.254``) on both literal IPs
+      (including obfuscated decimal/octal/hex/short IPv4) and resolved DNS answers (when
+      ``resolve_dns=True``).
+    - Permits ``http://`` and private/Docker/LAN hosts ONLY when
+      ``provider_kind == "ollama"`` AND ``allow_local_endpoint is True`` AND the normalized
+      hostname is explicitly in ``ollama_allowlist``. Cloud metadata and link-local
+      addresses remain blocked even when allowlisted.
+    """
+    normalized, _ = validate_and_resolve_provider_endpoint(
+        url,
+        provider_kind=provider_kind,
+        allow_local_endpoint=allow_local_endpoint,
+        ollama_allowlist=ollama_allowlist,
+        resolve_dns=resolve_dns,
+    )
     return normalized

@@ -9,8 +9,10 @@ import socket
 from contextlib import asynccontextmanager, redirect_stdout
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 from uuid import UUID, uuid4
 
+import httpcore
 import pytest
 from alembic import command
 from alembic.config import Config as AlembicConfig
@@ -42,12 +44,21 @@ from campfire_server.pqc import (
     sig_keygen,
     sig_sign,
 )
+from campfire_server.routers.ai_agents import (
+    _normalize_probe_url,
+    _PinnedAsyncNetworkBackend,
+    _scrub_secret,
+)
 from campfire_server.security.rotation import rotate_server_secret_key
 from campfire_server.security.server_secrets import (
     AI_AGENT_API_KEY_PURPOSE,
     AI_AGENT_SOUL_MD_PURPOSE,
 )
-from campfire_server.security.ssrf import SsrfValidationError, validate_provider_endpoint_url
+from campfire_server.security.ssrf import (
+    SsrfValidationError,
+    validate_and_resolve_provider_endpoint,
+    validate_provider_endpoint_url,
+)
 from campfire_server.security.tokens import (
     DEFAULT_KDF_PARAMS,
     DEVICE_SELF_SIG_DOMAIN,
@@ -108,6 +119,17 @@ class _RecordingWsHub(AppWsHub):
         self.all_events: list[tuple[str, dict[str, Any]]] = []
         self.channel_events: list[tuple[str, set[str] | None, str, dict[str, Any]]] = []
         self.user_events: list[tuple[str, str, dict[str, Any]]] = []
+        self.disconnected: list[tuple[str, int, str]] = []
+
+    async def disconnect_user(
+        self,
+        user_id: str | UUID,
+        *,
+        code: int = 4401,
+        reason: str = "revoked",
+    ) -> int:
+        self.disconnected.append((str(user_id).lower(), code, reason))
+        return await super().disconnect_user(user_id, code=code, reason=reason)
 
     async def broadcast_all(
         self,
@@ -481,7 +503,14 @@ def test_ssrf_dns_resolution_blocks_private_answers(monkeypatch: pytest.MonkeyPa
 # ---------------------------------------------------------------------------
 
 
-def test_ai_agent_full_lifecycle(env: dict[str, Any]) -> None:
+def test_ai_agent_full_lifecycle(env: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
+    def _fake_getaddrinfo(host: str, port: int, *_args: Any, **_kwargs: Any):
+        if host == "ollama":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("172.20.0.10", port))]
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", _fake_getaddrinfo)
+
     client: TestClient = env["client"]
     owner = env["owner"]
     alice = env["alice"]
@@ -569,7 +598,7 @@ def test_ai_agent_full_lifecycle(env: dict[str, Any]) -> None:
             "provider_kind": "ollama",
             "provider_label": "Ollama Local",
             "model_name": "llama3.2",
-            "endpoint_url": None,
+            "endpoint_url": "http://ollama:11434",
             "allow_local_endpoint": True,
             "api_key": api_key_secret,
             "soul_md": soul_secret,
@@ -836,12 +865,15 @@ def test_ai_agent_full_lifecycle(env: dict[str, Any]) -> None:
             == soul_secret
         )
 
-    # Disabling ai_agents_enabled blocks PATCH, handshake & bot runtime routes
+    # Disabling ai_agents_enabled disconnects active AI agent WS sockets and blocks routes
+    ws_hub.disconnected.clear()
     client.patch(
         "/api/v1/admin/settings",
         headers=owner["headers"],
         json={"ai_agents_enabled": False},
     )
+    assert (bot_id.lower(), 4403, "ai_agents_disabled") in ws_hub.disconnected
+    assert all(uid != str(alice["user_id"]).lower() for uid, _, _ in ws_hub.disconnected)
     assert (
         client.patch(
             f"/api/v1/admin/ai-agents/{bot_id}",
@@ -882,6 +914,13 @@ def test_ai_agent_full_lifecycle(env: dict[str, Any]) -> None:
         assert db.get(AiAgentConfig, UUID(bot_id)) is None
         bot_row = db.get(User, UUID(bot_id))
         assert bot_row is not None and bot_row.status == "deleted"
+        mem_rows = (
+            db.execute(select(AiMemoryRequest).where(AiMemoryRequest.bot_user_id == UUID(bot_id)))
+            .scalars()
+            .all()
+        )
+        assert mem_rows
+        assert all(m.response_json is None for m in mem_rows)
         ch_row = db.get(Channel, UUID(text_ch["id"]))
         assert ch_row is not None and ch_row.cek_rotation_pending is True
         tok_row = db.execute(
@@ -909,4 +948,379 @@ def test_compose_companion_service_is_profile_gated() -> None:
         raw = (_SERVER_ROOT / filename).read_text(encoding="utf-8")
         assert "companion:" in raw
         assert 'profiles: ["companion"]' in raw
+
+
+# ---------------------------------------------------------------------------
+# 4. Phase 7 Security & QA Audit Regression Tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "https://2130706433/v1",
+        "https://0177.0.0.1/v1",
+        "https://0x7f000001/v1",
+        "https://127.1/v1",
+        "https://127.0.1/v1",
+        "https://0x7f.0.0.1/v1",
+        "https://2852039166/v1",
+        "https://0xa9fea9fe/v1",
+        "https://0/v1",
+    ],
+)
+def test_ssrf_blocks_obfuscated_ipv4_literals(bad_url: str) -> None:
+    with pytest.raises(SsrfValidationError):
+        validate_provider_endpoint_url(
+            bad_url,
+            provider_kind="openai_compat",
+            allow_local_endpoint=False,
+            ollama_allowlist=("ollama",),
+            resolve_dns=False,
+        )
+
+
+def test_ssrf_validate_and_resolve_single_lookup_and_pinning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = 0
+
+    def fake_getaddrinfo(host: str, port: int, *_args: Any, **_kwargs: Any):
+        nonlocal calls
+        calls += 1
+        assert host == "api.example.com"
+        return [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port)),
+        ]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+    url, ips = validate_and_resolve_provider_endpoint(
+        "https://API.EXAMPLE.COM/v1",
+        provider_kind="openai",
+        resolve_dns=True,
+    )
+    assert url == "https://api.example.com/v1"
+    assert ips == ("93.184.216.34",)
+    assert calls == 1
+
+    # Verify DNS-pinning backend connects strictly to the pinned IP and rejects other hosts.
+    import asyncio
+
+    backend = _PinnedAsyncNetworkBackend("api.example.com", ips)
+    seen_targets: list[tuple[str, int]] = []
+
+    class _FakeDelegate:
+        async def connect_tcp(self, host: str, port: int, **_kwargs: Any) -> object:
+            seen_targets.append((host, port))
+            return object()
+
+    backend._delegate = _FakeDelegate()  # type: ignore[assignment]
+    asyncio.run(backend.connect_tcp("api.example.com", 443))
+    assert seen_targets == [("93.184.216.34", 443)]
+
+    with pytest.raises(httpcore.ConnectError):
+        asyncio.run(backend.connect_tcp("evil.example.com", 443))
+
+
+def test_normalize_probe_url_variants() -> None:
+    assert _normalize_probe_url("http://ollama:11434", "ollama") == "http://ollama:11434/api/tags"
+    assert (
+        _normalize_probe_url("http://ollama:11434/v1", "ollama") == "http://ollama:11434/api/tags"
+    )
+    assert (
+        _normalize_probe_url("http://ollama:11434/v1/", "ollama") == "http://ollama:11434/api/tags"
+    )
+    assert (
+        _normalize_probe_url("http://ollama:11434/v1/models", "ollama")
+        == "http://ollama:11434/api/tags"
+    )
+    assert (
+        _normalize_probe_url("http://ollama:11434/v1/chat/completions", "ollama")
+        == "http://ollama:11434/api/tags"
+    )
+    assert (
+        _normalize_probe_url("http://ollama:11434/api/tags", "ollama")
+        == "http://ollama:11434/api/tags"
+    )
+    assert (
+        _normalize_probe_url("https://api.openai.com/v1", "openai")
+        == "https://api.openai.com/v1/models"
+    )
+    assert (
+        _normalize_probe_url("https://api.openai.com/v1/chat/completions", "openai")
+        == "https://api.openai.com/v1/models"
+    )
+    assert (
+        _normalize_probe_url("https://api.anthropic.com", "anthropic")
+        == "https://api.anthropic.com/v1/models"
+    )
+    assert (
+        _normalize_probe_url("https://api.anthropic.com/v1", "anthropic")
+        == "https://api.anthropic.com/v1/models"
+    )
+    assert (
+        _normalize_probe_url("https://generativelanguage.googleapis.com/v1beta", "gemini")
+        == "https://generativelanguage.googleapis.com/v1beta/models"
+    )
+    assert (
+        _normalize_probe_url("https://generativelanguage.googleapis.com", "gemini")
+        == "https://generativelanguage.googleapis.com/v1beta/models"
+    )
+
+
+def test_scrub_secret_redacts_raw_urlencoded_and_headers() -> None:
+    secret = "sk-abc+def/ghi=1234"
+    encoded = quote(secret, safe="")
+    raw = (
+        f"raw={secret} enc={encoded} "
+        "Authorization: Bearer tok_xyz_999 "
+        "x-api-key: anth_secret_888 "
+        "x-goog-api-key=gem_secret_777"
+    )
+    scrubbed = _scrub_secret(raw, secret)
+    assert secret not in scrubbed
+    assert encoded not in scrubbed
+    assert "tok_xyz_999" not in scrubbed
+    assert "anth_secret_888" not in scrubbed
+    assert "gem_secret_777" not in scrubbed
+    assert scrubbed.count("[REDACTED]") == 5
+
+
+def test_provider_type_server_derived_label_reset_and_ollama_probe(
+    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def _fake_getaddrinfo(host: str, port: int, *_args: Any, **_kwargs: Any):
+        if host == "ollama":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("172.20.0.10", port))]
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", _fake_getaddrinfo)
+
+    client: TestClient = env["client"]
+    owner = env["owner"]
+    app = env["app"]
+
+    assert (
+        client.patch(
+            "/api/v1/admin/settings",
+            headers=owner["headers"],
+            json={"ai_agents_enabled": True},
+        ).status_code
+        == 200
+    )
+
+    # Spoofed provider_type="local" on openai MUST be forced to "cloud"
+    spoof_resp = client.post(
+        "/api/v1/admin/ai-agents",
+        headers=owner["headers"],
+        json={
+            "username": "spoofai",
+            "display_name": "Spoof AI",
+            "provider_kind": "openai",
+            "provider_type": "local",
+            "provider_label": "Fake Local",
+            "model_name": "gpt-4.1-mini",
+            "endpoint_url": "https://api.openai.com/v1",
+            "allow_local_endpoint": True,
+        },
+    )
+    assert spoof_resp.status_code == 201, spoof_resp.text
+    spoof_id = spoof_resp.json()["agent"]["bot_user_id"]
+    assert spoof_resp.json()["agent"]["provider_type"] == "cloud"
+    assert spoof_resp.json()["agent"]["provider_label"] == "Fake Local"
+
+    # PATCH changing provider_kind without explicit provider_label resets label to default
+    to_ollama = client.patch(
+        f"/api/v1/admin/ai-agents/{spoof_id}",
+        headers=owner["headers"],
+        json={
+            "provider_kind": "ollama",
+            "allow_local_endpoint": True,
+            "endpoint_url": "http://ollama:11434/v1",
+        },
+    )
+    assert to_ollama.status_code == 200, to_ollama.text
+    assert to_ollama.json()["provider_type"] == "local"
+    assert to_ollama.json()["provider_label"] == "Ollama"
+
+    # Handshake probe normalizes http://ollama:11434/v1 -> http://ollama:11434/api/tags
+    seen_urls: list[str | None] = []
+
+    async def capture_probe(**kwargs: Any) -> dict[str, Any]:
+        seen_urls.append(kwargs.get("endpoint_url"))
+        return {"ok": True, "latency_ms": 5.0}
+
+    app.state.ai_handshake_probe = capture_probe
+    hs = client.post(
+        f"/api/v1/admin/ai-agents/{spoof_id}/test-handshake",
+        headers=owner["headers"],
+    )
+    assert hs.status_code == 200, hs.text
+    assert seen_urls == ["http://ollama:11434/api/tags"]
+
+    # PATCH back to openai with spoofed provider_type="local" resets label to "OpenAI" & "cloud"
+    to_openai = client.patch(
+        f"/api/v1/admin/ai-agents/{spoof_id}",
+        headers=owner["headers"],
+        json={
+            "provider_kind": "openai",
+            "provider_type": "local",
+            "endpoint_url": "https://api.openai.com/v1",
+        },
+    )
+    assert to_openai.status_code == 200, to_openai.text
+    assert to_openai.json()["provider_type"] == "cloud"
+    assert to_openai.json()["provider_label"] == "OpenAI"
+
+    # Ollama with endpoint_url=None (no allowlisted host) MUST also be "cloud"
+    no_ep_ollama = client.post(
+        "/api/v1/admin/ai-agents",
+        headers=owner["headers"],
+        json={
+            "username": "cloudollama",
+            "display_name": "NoEP Ollama",
+            "provider_kind": "ollama",
+            "provider_type": "local",
+            "model_name": "llama3.2",
+            "endpoint_url": None,
+            "allow_local_endpoint": True,
+        },
+    )
+    assert no_ep_ollama.status_code == 201, no_ep_ollama.text
+    assert no_ep_ollama.json()["agent"]["provider_type"] == "cloud"
+
+
+def test_rate_limits_grant_gate_idempotent_fulfill_and_bot_delete_cleanup(
+    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def _fake_getaddrinfo(_host: str, port: int, *_args: Any, **_kwargs: Any):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", _fake_getaddrinfo)
+
+    client: TestClient = env["client"]
+    owner = env["owner"]
+    alice = env["alice"]
+    app = env["app"]
+    sqlite_db: _FileSqliteTestDb = env["sqlite_db"]
+
+    assert (
+        client.patch(
+            "/api/v1/admin/settings",
+            headers=owner["headers"],
+            json={"ai_agents_enabled": True},
+        ).status_code
+        == 200
+    )
+
+    create_resp = client.post(
+        "/api/v1/admin/ai-agents",
+        headers=owner["headers"],
+        json={
+            "username": "ratebot",
+            "display_name": "Rate Bot",
+            "provider_kind": "openai",
+            "model_name": "gpt-4.1-mini",
+        },
+    )
+    assert create_resp.status_code == 201, create_resp.text
+    bot_id = create_resp.json()["agent"]["bot_user_id"]
+    bot_token = create_resp.json()["token"]
+    bot_headers = {"Authorization": f"Bearer {bot_token}"}
+
+    text_ch = client.post(
+        "/api/v1/channels",
+        headers=owner["headers"],
+        json={"name": "gated-chat", "type": "text"},
+    ).json()
+
+    # Fulfill memory request cannot overwrite an already-fulfilled request (409)
+    mem_req = client.get(
+        f"/api/v1/ai-agents/{bot_id}/memories/me", headers=alice["headers"]
+    )
+    assert mem_req.status_code == 200
+    req_id = mem_req.json()["id"]
+
+    first_fulfill = client.post(
+        f"/api/v1/bots/me/memory-requests/{req_id}/fulfill",
+        headers=bot_headers,
+        json={"response_json": {"memories": ["first"]}},
+    )
+    assert first_fulfill.status_code == 200
+
+    second_fulfill = client.post(
+        f"/api/v1/bots/me/memory-requests/{req_id}/fulfill",
+        headers=bot_headers,
+        json={"response_json": {"memories": ["overwritten"]}},
+    )
+    assert second_fulfill.status_code == 409
+    with sqlite_db.sync_session() as db:
+        row = db.get(AiMemoryRequest, UUID(req_id))
+        assert row is not None
+        assert row.response_json == {"memories": ["first"]}
+
+    # Rate limit GET /ai-agents/{id}/memories/me (20/60s -> 1 already used, 19 more OK, 21st 429)
+    for _ in range(19):
+        r = client.get(f"/api/v1/ai-agents/{bot_id}/memories/me", headers=alice["headers"])
+        assert r.status_code == 200
+    assert (
+        client.get(
+            f"/api/v1/ai-agents/{bot_id}/memories/me", headers=alice["headers"]
+        ).status_code
+        == 429
+    )
+
+    # Rate limit DELETE /ai-agents/{id}/memories/me (20/60s)
+    for _ in range(20):
+        r = client.delete(f"/api/v1/ai-agents/{bot_id}/memories/me", headers=alice["headers"])
+        assert r.status_code == 200
+    assert (
+        client.delete(
+            f"/api/v1/ai-agents/{bot_id}/memories/me", headers=alice["headers"]
+        ).status_code
+        == 429
+    )
+
+    # Rate limit POST /admin/ai-agents/{id}/test-handshake (10/60s)
+    async def ok_probe(**_kwargs: Any) -> dict[str, Any]:
+        return {"ok": True, "latency_ms": 1.0}
+
+    app.state.ai_handshake_probe = ok_probe
+    for _ in range(10):
+        r = client.post(
+            f"/api/v1/admin/ai-agents/{bot_id}/test-handshake",
+            headers=owner["headers"],
+        )
+        assert r.status_code == 200
+    assert (
+        client.post(
+            f"/api/v1/admin/ai-agents/{bot_id}/test-handshake",
+            headers=owner["headers"],
+        ).status_code
+        == 429
+    )
+
+    # Disabling kill-switch blocks granting AI agent to a channel (403)
+    assert (
+        client.patch(
+            "/api/v1/admin/settings",
+            headers=owner["headers"],
+            json={"ai_agents_enabled": False},
+        ).status_code
+        == 200
+    )
+    grant_blocked = client.post(
+        f"/api/v1/admin/bots/{bot_id}/channels/{text_ch['id']}",
+        headers=owner["headers"],
+    )
+    assert grant_blocked.status_code == 403
+
+    # delete_bot also nulls out AiMemoryRequest.response_json
+    del_bot = client.delete(f"/api/v1/admin/bots/{bot_id}", headers=owner["headers"])
+    assert del_bot.status_code == 204
+    with sqlite_db.sync_session() as db:
+        row = db.get(AiMemoryRequest, UUID(req_id))
+        assert row is not None
+        assert row.response_json is None
 
