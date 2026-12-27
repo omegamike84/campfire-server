@@ -21,7 +21,7 @@ Caddy 2.10+  (:443/tcp, :80/tcp)
   ├── /api/*, /healthz, /.well-known/campfire-server ─► FastAPI / Uvicorn (api:8000, 2MB cap) ──► PostgreSQL 16 (postgres:5432)
   ├── /api/v1/webhooks/* ─► 403 Forbidden externally (internal Docker network only)
   ├── /livekit/* ────────► LiveKit Server SFU (livekit:7880; media mux :7882/udp, :7881/tcp)
-  └── / ─────────────────► Static campfire-web PWA bundle (/srv/web, CSP connect-src 'self' https: wss:, frame-ancestors 'none')
+  └── / ─────────────────► Static campfire-web PWA bundle (/srv/web, CSP script-src 'self' 'wasm-unsafe-eval', worker-src 'self', connect-src 'self' https: wss:, frame-ancestors 'none')
 ```
 
 | Layer | Primitive / Guarantee |
@@ -301,6 +301,7 @@ uv run python scripts/e2ee_load_bot.py \
   * **Shadow-User Isolation & Pagination:** `is_remote=False` enforced across local `/users`, public `/channels/{id}/members`, unread increments, friend lookups, and admin health counts. Opt-in cursor pagination (`?paginated=true&limit=200&after_id=...` / `after_device_id=...`, preserving plain JSON lists by default) with `ETag` / RFC 9110 `If-None-Match` `304` on `GET /api/v1/channels/{id}/keys`, `limit` (`1..1000`) on `GET /api/v1/envelopes/me`, and `120/min` on `cek_envelopes_upload`.
   * **Executor Isolation & DB Indexes:** Dedicated bounded `_ARGON2_EXECUTOR` (`max_workers=2`, returning `503 Retry-After: 2` on saturation) isolated from `_PQC_SIG_EXECUTOR` (`ML-DSA-65`/`Ed25519`); Alembic `0018_phase91_scalability_indexes` syncs all scalability indexes including partial PG indexes for `federation_dm_outbox`, `federated_guest_grants`, and remote `users(home_domain)`.
   * **Realtime WS:** Pre-serialized `cek_envelope_available` fanout, `WS_QUEUE_MAXSIZE=256`, and reconnect presence coalescing.
+* **Caddy WebAssembly PQC CSP (Phase 9.5):** Both `Caddyfile` and `Caddyfile.dev` allow `script-src 'self' 'wasm-unsafe-eval'; worker-src 'self';` so `campfire-web`'s SRI-pinned self-hosted PQ WASM worker (`public/assets/campfire_pq.wasm`) runs cleanly without ever permitting `'unsafe-inline'` or `'unsafe-eval'`.
 * **TOTP MFA, Provisioning & Optional SMTP:** RFC 6238 TOTP + 10 single-use backup codes, `require_mfa_for_staff`, `pending_claim` admin provisioning links, 3-tier RBAC, and optional encrypted SMTP password-reset fallback (TLS/STARTTLS mandatory when `CAMPFIRE_DEV_MODE=false`).
 
 ---
