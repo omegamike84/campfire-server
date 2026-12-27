@@ -63,14 +63,16 @@
 			"position": [0.0, 0.0, 0.0],
 			"size": [9.0, 2.0, 9.0],
 			"radius": 4.5,
-			"acoustic_only": true
+			"acoustic_only": true,
+			"crypto_isolated": false
 		},
 		{
 			"id": "AudioZone_table_01",
 			"position": [7.75, 0.0, -2.5],
 			"size": [6.0, 2.0, 6.0],
 			"radius": 3.0,
-			"acoustic_only": true
+			"acoustic_only": false,
+			"crypto_isolated": true
 		}
 	],
 	"screens": [
@@ -179,5 +181,12 @@
 				"bus": "AmbienceSFX"
 			}
 		]
+	},
+	"environment_cycle": {
+		"default_mode": "auto_clock",
+		"dusk_hour": 18,
+		"midnight_hour": 23,
+		"dawn_hour": 6,
+		"weather_presets": ["clear", "fireflies", "rain", "wind"]
 	}
 }

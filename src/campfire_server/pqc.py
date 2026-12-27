@@ -118,6 +118,9 @@ ROOM_PACK_SIG_DOMAIN: Final[bytes] = b"campfire-room-pack-sig-v1|"
 JUKEBOX_SIG_DOMAIN: Final[bytes] = b"campfire-jukebox-sig-v1|"
 AVATAR_ASSET_SIG_DOMAIN: Final[bytes] = b"campfire-avatar-asset-sig-v1|"
 MEK_INFO_PREFIX: Final[bytes] = b"campfire-livekit-e2ee-v1|"
+BOOTH_KEY_AAD_PREFIX: Final[bytes] = b"campfire-booth-key-v1|"
+BOOTH_KEY_SIG_DOMAIN: Final[bytes] = b"campfire-booth-key-sig-v1|"
+BOOTH_MEK_INFO_PREFIX: Final[bytes] = b"campfire-booth-mek-v1|"
 AUTH_SECRET_INFO: Final[bytes] = b"campfire-auth-v1"
 VAULT_KEY_INFO: Final[bytes] = b"campfire-vault-v1"
 RECOVERY_AUTH_INFO: Final[bytes] = b"campfire-recovery-auth-v1"
@@ -1555,6 +1558,66 @@ def derive_mek(cek: bytes, channel_id: str | bytes, epoch: int) -> bytes:
         raise ValueError("channel_id must be non-empty")
     info = MEK_INFO_PREFIX + ch + b"|" + str(epoch).encode("ascii")
     return hkdf_sha384(ikm=cek, salt=b"", info=info, length=AES256GCM_KEY_LEN)
+
+
+def build_booth_key_aad(
+    channel_id: str,
+    booth_id: str,
+    booth_epoch: int,
+    sender_device_id: str,
+    recipient_device_id: str,
+) -> bytes:
+    """Build canonical AES-256-GCM AAD for a PQ-wrapped spatial booth key envelope.
+
+    Preserves ``booth_id`` exact case (``.strip()`` only) and lowercases UUID fields.
+    """
+    if isinstance(booth_epoch, bool) or not isinstance(booth_epoch, int) or booth_epoch < 1:
+        raise ValueError(f"booth_epoch must be >= 1, got {booth_epoch}")
+    cid = channel_id.strip().lower()
+    bid = booth_id.strip()
+    sdev = sender_device_id.strip().lower()
+    rdev = recipient_device_id.strip().lower()
+    if not cid or not bid or not sdev or not rdev:
+        raise ValueError(
+            "channel_id, booth_id, sender_device_id, and recipient_device_id must be non-empty"
+        )
+    for field_name, val in (
+        ("channel_id", cid),
+        ("booth_id", bid),
+        ("sender_device_id", sdev),
+        ("recipient_device_id", rdev),
+    ):
+        if "|" in val:
+            raise ValueError(f"AAD field {field_name!r} must not contain '|'")
+    return BOOTH_KEY_AAD_PREFIX + f"{cid}|{bid}|{booth_epoch}|{sdev}|{rdev}".encode()
+
+
+def derive_booth_mek(
+    booth_secret: bytes,
+    channel_id: str,
+    booth_id: str,
+    booth_epoch: int,
+) -> bytes:
+    """Derive 32-byte isolated spatial booth LiveKit SFrame Media Epoch Key (MEK_booth).
+
+    Preserves ``booth_id`` exact case (``.strip()`` only) and lowercases ``channel_id``.
+    """
+    if len(booth_secret) != AES256GCM_KEY_LEN:
+        raise ValueError(
+            f"booth_secret must be {AES256GCM_KEY_LEN} bytes, got {len(booth_secret)}"
+        )
+    if isinstance(booth_epoch, bool) or not isinstance(booth_epoch, int) or booth_epoch < 1:
+        raise ValueError(f"booth_epoch must be >= 1, got {booth_epoch}")
+    cid = channel_id.strip().lower()
+    bid = booth_id.strip()
+    if not cid or not bid:
+        raise ValueError("channel_id and booth_id must be non-empty")
+    if "|" in cid:
+        raise ValueError("channel_id must not contain '|'")
+    if "|" in bid:
+        raise ValueError("booth_id must not contain '|'")
+    info = BOOTH_MEK_INFO_PREFIX + f"{cid}|{bid}|{booth_epoch}".encode()
+    return hkdf_sha384(ikm=booth_secret, salt=b"", info=info, length=AES256GCM_KEY_LEN)
 
 
 # ---------------------------------------------------------------------------

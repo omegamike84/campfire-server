@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import math
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -35,6 +37,13 @@ from campfire_server.federation.service import (
     revoke_guest_channel_grant,
     revoke_guest_grants_matching,
 )
+from campfire_server.pqc import (
+    BOOTH_KEY_SIG_DOMAIN,
+    HYBRID_KEM_CT_LEN,
+    HYBRID_SIG_LEN,
+    build_booth_key_aad,
+    sig_verify_async,
+)
 from campfire_server.rooms.dm_calls import DmCallManager
 from campfire_server.rooms.livekit_service import (
     LIVEKIT_TOKEN_TTL_SECONDS,
@@ -45,8 +54,13 @@ from campfire_server.rooms.livekit_service import (
 from campfire_server.rooms.manifests import RoomManifestRegistry
 from campfire_server.rooms.state import (
     DEFAULT_RESERVATION_TTL_S,
+    MAX_BOOTH_ENVELOPES_PER_BATCH,
+    BoothEpochMismatchError,
+    BoothKeyEnvelopeRecord,
+    BoothNotInError,
     NotInRoomError,
     NotJoinedError,
+    RecipientNotInBoothError,
     RoomStateManager,
     SeatConflictError,
     StreamLimitError,
@@ -68,7 +82,7 @@ from campfire_server.security.deps import (
     require_role,
 )
 from campfire_server.security.rate_limit import check_rate_limit
-from campfire_server.security.tokens import decode_b64_bytes
+from campfire_server.security.tokens import b64_encode, decode_b64_bytes
 from campfire_server.ws_hub import AppWsHub
 
 router = APIRouter(prefix="/api/v1/channels/{channel_id}", tags=["rooms"])
@@ -77,6 +91,12 @@ logger = logging.getLogger("campfire_server.routers.rooms")
 
 _MAX_COMPACT_AVATAR_RECIPE_BYTES = 2048
 _MAX_REASON_CIPHERTEXT_BYTES = 4096
+_BOOTH_RANGE_TOLERANCE_M = 1.5
+_MIN_WRAPPED_BOOTH_KEY_BYTES = 28
+_MAX_WRAPPED_BOOTH_KEY_BYTES = 256
+_BOOTH_SIG_VERIFY_CONCURRENCY = 4
+
+PostureType = Literal["open", "listening", "heads_down"]
 
 StreamType = Literal["screen", "webcam"]
 StreamPreset = Literal["720p30", "1080p60"]
@@ -231,6 +251,85 @@ class UnbindSurfaceResponse(BaseModel):
     surface_id: str
     unbound: bool
     previous_user_id: UUID | None = None
+
+
+class EnterBoothRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    position: list[float] | None = None
+
+
+class LeaveBoothRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class BoothTransitionResponse(BaseModel):
+    channel_id: UUID
+    booth_id: str
+    booth_epoch: int
+    occupant_ids: list[str]
+    key_leader_user_id: str | None = None
+    exited_booth: dict[str, Any] | None = None
+
+
+class LeaveBoothResponse(BaseModel):
+    channel_id: UUID
+    left: bool
+    booth_id: str | None = None
+    booth_epoch: int | None = None
+
+
+class BoothKeyEnvelopeItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    recipient_device_id: UUID
+    kem_ciphertext: str
+    wrapped_booth_key: str
+    sender_sig: str
+
+
+class UploadBoothEnvelopesRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    booth_epoch: Annotated[int, Field(ge=1)]
+    sender_device_id: UUID
+    envelopes: Annotated[
+        list[BoothKeyEnvelopeItem],
+        Field(min_length=1, max_length=MAX_BOOTH_ENVELOPES_PER_BATCH),
+    ]
+
+
+class UploadBoothEnvelopesResponse(BaseModel):
+    channel_id: UUID
+    booth_id: str
+    booth_epoch: int
+    stored_count: int
+
+
+class BoothKeyEnvelopePublic(BaseModel):
+    channel_id: UUID
+    booth_id: str
+    booth_epoch: int
+    sender_user_id: UUID
+    sender_device_id: UUID
+    sender_ik_sig_pub: str
+    recipient_device_id: UUID
+    kem_ciphertext: str
+    wrapped_booth_key: str
+    sender_sig: str
+    created_at: datetime
+
+
+class SetPostureRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    posture: PostureType
+
+
+class PostureResponse(BaseModel):
+    channel_id: UUID
+    user_id: UUID
+    posture: PostureType
 
 
 async def get_channel_member_ids(db: AsyncSession, channel: Channel) -> set[str] | None:
@@ -722,6 +821,13 @@ async def leave_channel(
                 "seat_id": result.released_seat_id,
                 "user_id": None,
             },
+        )
+    if result.exited_booth is not None:
+        await ws_hub.broadcast_channel(
+            ch_id,
+            member_ids,
+            "booth_state_changed",
+            result.exited_booth,
         )
     if result.released_toast:
         await ws_hub.broadcast_channel(
@@ -1342,6 +1448,14 @@ async def kick_member(
                 },
                 exclude_user_id=target_id,
             )
+        if ev_leave.exited_booth is not None:
+            await ws_hub.broadcast_channel(
+                ev_id,
+                ev_members,
+                "booth_state_changed",
+                ev_leave.exited_booth,
+                exclude_user_id=target_id,
+            )
         if ev_leave.released_toast:
             await ws_hub.broadcast_channel(
                 ev_id,
@@ -1529,6 +1643,14 @@ async def _broadcast_pruned_streams(
                 "user_id": pruned_uid,
                 "released_surface_id": released_surface_id,
             },
+        )
+    pruned_booth_exits = await room_state.drain_pruned_booth_exits(channel_id)
+    for exited_booth in pruned_booth_exits:
+        await ws_hub.broadcast_channel(
+            channel_id,
+            member_ids,
+            "booth_state_changed",
+            exited_booth,
         )
 
 
@@ -2119,3 +2241,590 @@ async def unbind_surface(
         unbound=result.unbound,
         previous_user_id=UUID(result.previous_user_id) if result.previous_user_id else None,
     )
+
+
+def _booth_envelope_record_to_dict(rec: BoothKeyEnvelopeRecord) -> dict[str, Any]:
+    return {
+        "channel_id": rec.channel_id,
+        "booth_id": rec.booth_id,
+        "booth_epoch": rec.booth_epoch,
+        "sender_user_id": rec.sender_user_id,
+        "sender_device_id": rec.sender_device_id,
+        "sender_ik_sig_pub": b64_encode(rec.sender_ik_sig_pub),
+        "recipient_device_id": rec.recipient_device_id,
+        "kem_ciphertext": b64_encode(rec.kem_ciphertext),
+        "wrapped_booth_key": b64_encode(rec.wrapped_booth_key),
+        "sender_sig": b64_encode(rec.sender_sig),
+        "created_at": rec.created_at.isoformat(),
+    }
+
+
+@router.post("/booths/leave", response_model=LeaveBoothResponse)
+async def leave_booth(
+    channel_id: UUID,
+    request: Request,
+    _payload: LeaveBoothRequest | None = None,
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> LeaveBoothResponse:
+    """Exit the caller's current crypto-isolated spatial booth and rotate its epoch."""
+    ensure_not_bot(auth, "Bots cannot enter or leave spatial booths")
+    check_rate_limit(
+        request,
+        "booth_transition",
+        limit=30,
+        window_seconds=60,
+        extra_key=str(auth.user.id),
+    )
+    channel = await ensure_channel_access(
+        db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
+    if channel.type != "campfire":
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Spatial booths are only supported in campfire channels",
+        )
+    member_ids = await get_channel_member_ids(db, channel)
+    ch_id = channel.id
+    user_id = auth.user.id
+    await db.close()
+
+    room_state: RoomStateManager = request.app.state.room_state
+    lk_service: LiveKitServiceProtocol = request.app.state.livekit_service
+    ws_hub: AppWsHub = request.app.state.ws_hub
+
+    result = await room_state.leave_booth(ch_id, user_id)
+    await _broadcast_pruned_streams(room_state, ws_hub, ch_id, member_ids)
+    if result.exited_booth is None:
+        return LeaveBoothResponse(channel_id=ch_id, left=False)
+
+    room_name = build_room_name(ch_id)
+    try:
+        await lk_service.update_participant_attributes(
+            room_name,
+            str(user_id).lower(),
+            {"booth_id": ""},
+        )
+    except Exception as exc:
+        logger.warning(
+            "failed clearing LiveKit booth_id attribute",
+            extra={"room_name": room_name, "error": type(exc).__name__},
+        )
+    await ws_hub.broadcast_channel(
+        ch_id,
+        member_ids,
+        "booth_state_changed",
+        result.exited_booth,
+    )
+    return LeaveBoothResponse(
+        channel_id=ch_id,
+        left=True,
+        booth_id=str(result.exited_booth["booth_id"]),
+        booth_epoch=int(result.exited_booth["booth_epoch"]),
+    )
+
+
+@router.post("/booths/{booth_id}/enter", response_model=BoothTransitionResponse)
+async def enter_booth(
+    channel_id: UUID,
+    booth_id: str,
+    request: Request,
+    payload: EnterBoothRequest | None = None,
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> BoothTransitionResponse:
+    """Enter (or switch into) a crypto-isolated spatial booth defined in the scene manifest."""
+    ensure_not_bot(auth, "Bots cannot enter spatial booths")
+    check_rate_limit(
+        request,
+        "booth_transition",
+        limit=30,
+        window_seconds=60,
+        extra_key=str(auth.user.id),
+    )
+    channel = await ensure_channel_access(
+        db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
+    if channel.type != "campfire":
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Spatial booths are only supported in campfire channels",
+        )
+    if (
+        (auth.role == "guest" or auth.user.is_remote)
+        and await get_active_guest_grant(db, auth.user.id, channel.id) is None
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Active guest grant required to enter a spatial booth",
+        )
+    member_ids = await get_channel_member_ids(db, channel)
+    ch_id = channel.id
+    scene_id = channel.scene_id or "retro_forest_camp_2d_v1"
+    user_id = auth.user.id
+    await db.close()
+
+    manifests: RoomManifestRegistry = request.app.state.room_manifests
+    room_state: RoomStateManager = request.app.state.room_state
+    lk_service: LiveKitServiceProtocol = request.app.state.livekit_service
+    ws_hub: AppWsHub = request.app.state.ws_hub
+
+    if room_state.is_kicked_excluded(ch_id, user_id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You were recently kicked from this channel and cannot enter a booth yet",
+        )
+
+    zone = manifests.get_audio_zone(scene_id, booth_id)
+    if zone is None or not zone.crypto_isolated or zone.acoustic_only:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"Audio zone '{booth_id}' is not a crypto-isolated booth in scene '{scene_id}'",
+        )
+
+    if payload is not None and payload.position is not None:
+        pos = payload.position
+        if len(pos) != 3 or not all(
+            not isinstance(coord, bool) and math.isfinite(coord) for coord in pos
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="position must be a 3-element array of finite numbers",
+            )
+        dist_xz = math.hypot(pos[0] - zone.position[0], pos[2] - zone.position[2])
+        if dist_xz > zone.radius + _BOOTH_RANGE_TOLERANCE_M:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="booth_position_out_of_range",
+            )
+
+    try:
+        result = await room_state.enter_booth(ch_id, user_id, booth_id)
+    except NotInRoomError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(exc),
+        ) from exc
+    finally:
+        await _broadcast_pruned_streams(room_state, ws_hub, ch_id, member_ids)
+
+    room_name = build_room_name(ch_id)
+    try:
+        await lk_service.update_participant_attributes(
+            room_name,
+            str(user_id).lower(),
+            {"booth_id": booth_id},
+        )
+    except Exception as exc:
+        logger.warning(
+            "failed updating LiveKit booth_id attribute",
+            extra={"room_name": room_name, "error": type(exc).__name__},
+        )
+
+    if result.exited_booth is not None:
+        await ws_hub.broadcast_channel(
+            ch_id,
+            member_ids,
+            "booth_state_changed",
+            result.exited_booth,
+        )
+    if result.entered_booth is not None:
+        await ws_hub.broadcast_channel(
+            ch_id,
+            member_ids,
+            "booth_state_changed",
+            result.entered_booth,
+        )
+        return BoothTransitionResponse(
+            channel_id=ch_id,
+            booth_id=booth_id,
+            booth_epoch=int(result.entered_booth["booth_epoch"]),
+            occupant_ids=list(result.entered_booth["occupant_ids"]),
+            key_leader_user_id=result.entered_booth["key_leader_user_id"],
+            exited_booth=result.exited_booth,
+        )
+
+    summary = await room_state.get_booth_summary(ch_id, booth_id)
+    if summary is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Booth state unavailable",
+        )
+    return BoothTransitionResponse(
+        channel_id=ch_id,
+        booth_id=booth_id,
+        booth_epoch=int(summary["epoch"]),
+        occupant_ids=list(summary["occupant_ids"]),
+        key_leader_user_id=summary["key_leader_user_id"],
+        exited_booth=None,
+    )
+
+
+@router.post(
+    "/booths/{booth_id}/envelopes",
+    response_model=UploadBoothEnvelopesResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def upload_booth_envelopes(
+    channel_id: UUID,
+    booth_id: str,
+    payload: UploadBoothEnvelopesRequest,
+    request: Request,
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> UploadBoothEnvelopesResponse:
+    """Verify and relay ephemeral PQ booth key envelopes strictly to booth members."""
+    ensure_not_bot(auth, "Bots cannot upload booth key envelopes")
+    check_rate_limit(
+        request,
+        "booth_envelopes_upload",
+        limit=120,
+        window_seconds=60,
+        extra_key=f"{auth.user.id}:{channel_id}",
+    )
+    if payload.sender_device_id != auth.device_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="sender_device_id must match the authenticated device",
+        )
+    channel = await ensure_channel_access(
+        db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
+    if channel.type != "campfire":
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Spatial booths are only supported in campfire channels",
+        )
+    ch_id = channel.id
+    scene_id = channel.scene_id or "retro_forest_camp_2d_v1"
+    manifests: RoomManifestRegistry = request.app.state.room_manifests
+    room_state: RoomStateManager = request.app.state.room_state
+    ws_hub: AppWsHub = request.app.state.ws_hub
+
+    if room_state.is_kicked_excluded(ch_id, auth.user.id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You were recently kicked from this channel and cannot upload booth envelopes",
+        )
+    zone = manifests.get_audio_zone(scene_id, booth_id)
+    if zone is None or not zone.crypto_isolated or zone.acoustic_only:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"Audio zone '{booth_id}' is not a crypto-isolated booth in scene '{scene_id}'",
+        )
+
+    sender_key = await require_active_device(db, auth.user.id, payload.sender_device_id)
+    sender_ik_sig_pub = bytes(sender_key.ik_sig_pub)
+
+    if not await room_state.is_user_in_booth(ch_id, auth.user.id, booth_id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="not_in_booth",
+        )
+    current_epoch = await room_state.get_booth_epoch(ch_id, booth_id)
+    if current_epoch is None or payload.booth_epoch != current_epoch:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"Booth envelopes may only be uploaded for current booth epoch "
+                f"{current_epoch or 0} (got {payload.booth_epoch})"
+            ),
+        )
+
+    seen_recipients: set[UUID] = set()
+    decoded_items: list[tuple[UUID, bytes, bytes, bytes, bytes]] = []
+    for item in payload.envelopes:
+        if item.recipient_device_id in seen_recipients:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Duplicate recipient_device_id in batch: {item.recipient_device_id}",
+            )
+        seen_recipients.add(item.recipient_device_id)
+        kem_ct = decode_b64_bytes(
+            item.kem_ciphertext,
+            field_name="kem_ciphertext",
+            exact_len=HYBRID_KEM_CT_LEN,
+        )
+        wrapped_booth_key = decode_b64_bytes(
+            item.wrapped_booth_key,
+            field_name="wrapped_booth_key",
+            min_len=_MIN_WRAPPED_BOOTH_KEY_BYTES,
+            max_len=_MAX_WRAPPED_BOOTH_KEY_BYTES,
+        )
+        sender_sig = decode_b64_bytes(
+            item.sender_sig,
+            field_name="sender_sig",
+            exact_len=HYBRID_SIG_LEN,
+        )
+        aad = build_booth_key_aad(
+            str(ch_id),
+            booth_id,
+            payload.booth_epoch,
+            str(payload.sender_device_id),
+            str(item.recipient_device_id),
+        )
+        sig_payload = aad + b"|" + kem_ct + wrapped_booth_key
+        decoded_items.append(
+            (item.recipient_device_id, kem_ct, wrapped_booth_key, sender_sig, sig_payload)
+        )
+
+    recipient_device_ids = [rec_id for rec_id, *_ in decoded_items]
+    recipient_key_rows = (
+        await db.execute(
+            select(UserIdentityKey).where(
+                UserIdentityKey.device_id.in_(recipient_device_ids),
+                UserIdentityKey.revoked_at.is_(None),
+            )
+        )
+    ).scalars().all()
+    recipient_keys_by_device = {row.device_id: row for row in recipient_key_rows}
+    for rec_id in recipient_device_ids:
+        if rec_id not in recipient_keys_by_device:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Active recipient device not found: {rec_id}",
+            )
+    recipient_user_ids_by_device = {
+        str(dev_id).lower(): str(key_row.user_id).lower()
+        for dev_id, key_row in recipient_keys_by_device.items()
+    }
+    sender_user_id = auth.user.id
+    sender_device_id = payload.sender_device_id
+    # Release DB connection before PQ signature verification and WS delivery.
+    await db.close()
+
+    for rec_id in recipient_device_ids:
+        rec_uid = recipient_user_ids_by_device[str(rec_id).lower()]
+        if not await room_state.is_user_in_booth(ch_id, rec_uid, booth_id):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="recipient_not_in_booth",
+            )
+
+    sem = asyncio.Semaphore(_BOOTH_SIG_VERIFY_CONCURRENCY)
+
+    async def _verify_one(sig_payload: bytes, sender_sig: bytes) -> bool:
+        async with sem:
+            return await sig_verify_async(
+                sender_ik_sig_pub,
+                sig_payload,
+                sender_sig,
+                domain_prefix=BOOTH_KEY_SIG_DOMAIN,
+            )
+
+    verify_results = await asyncio.gather(
+        *(
+            _verify_one(sig_payload, sender_sig)
+            for _, _, _, sender_sig, sig_payload in decoded_items
+        )
+    )
+    for (rec_id, _, _, _, _), is_valid in zip(decoded_items, verify_results, strict=True):
+        if not is_valid:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Invalid sender_sig for recipient device {rec_id}",
+            )
+
+    now = datetime.now(UTC)
+    records = [
+        BoothKeyEnvelopeRecord(
+            channel_id=str(ch_id).lower(),
+            booth_id=booth_id,
+            booth_epoch=payload.booth_epoch,
+            sender_user_id=str(sender_user_id).lower(),
+            sender_device_id=str(sender_device_id).lower(),
+            sender_ik_sig_pub=sender_ik_sig_pub,
+            recipient_device_id=str(rec_id).lower(),
+            kem_ciphertext=kem_ct,
+            wrapped_booth_key=wrapped_booth_key,
+            sender_sig=sender_sig,
+            created_at=now,
+        )
+        for rec_id, kem_ct, wrapped_booth_key, sender_sig, _ in decoded_items
+    ]
+
+    try:
+        deliveries = await room_state.store_booth_envelopes(
+            ch_id,
+            booth_id,
+            payload.booth_epoch,
+            sender_user_id,
+            records,
+            recipient_user_ids_by_device,
+        )
+    except BoothNotInError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="not_in_booth",
+        ) from exc
+    except BoothEpochMismatchError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+    except RecipientNotInBoothError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="recipient_not_in_booth",
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+
+    # Deliver strictly to targeted booth recipient user(s); NEVER broadcast to room.
+    for rec_uid, rec in deliveries:
+        await ws_hub.send_to_user(
+            rec_uid,
+            "booth_key_envelope",
+            _booth_envelope_record_to_dict(rec),
+        )
+
+    return UploadBoothEnvelopesResponse(
+        channel_id=ch_id,
+        booth_id=booth_id,
+        booth_epoch=payload.booth_epoch,
+        stored_count=len(records),
+    )
+
+
+@router.get("/booths/{booth_id}/envelopes", response_model=list[BoothKeyEnvelopePublic])
+async def get_booth_envelopes(
+    channel_id: UUID,
+    booth_id: str,
+    request: Request,
+    epoch: int | None = Query(default=None, ge=1),
+    device_id: UUID | None = None,
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> list[BoothKeyEnvelopePublic]:
+    """Fetch ephemeral PQ-wrapped ``MEK_booth`` envelopes for the caller's own device."""
+    ensure_not_bot(auth, "Bots cannot fetch booth key envelopes")
+    channel = await ensure_channel_access(
+        db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
+    if channel.type != "campfire":
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Spatial booths are only supported in campfire channels",
+        )
+    target_device_id = device_id or auth.device_id
+    own_device = (
+        await db.execute(
+            select(UserIdentityKey.id).where(
+                UserIdentityKey.user_id == auth.user.id,
+                UserIdentityKey.device_id == target_device_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if own_device is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Cannot fetch booth key envelopes for another user's device",
+        )
+    ch_id = channel.id
+    user_id = auth.user.id
+    await db.close()
+
+    room_state: RoomStateManager = request.app.state.room_state
+    try:
+        records = await room_state.get_booth_envelopes(
+            ch_id,
+            booth_id,
+            user_id,
+            target_device_id,
+            epoch=epoch,
+        )
+    except BoothNotInError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="not_in_booth",
+        ) from exc
+
+    return [
+        BoothKeyEnvelopePublic(
+            channel_id=UUID(rec.channel_id),
+            booth_id=rec.booth_id,
+            booth_epoch=rec.booth_epoch,
+            sender_user_id=UUID(rec.sender_user_id),
+            sender_device_id=UUID(rec.sender_device_id),
+            sender_ik_sig_pub=b64_encode(rec.sender_ik_sig_pub),
+            recipient_device_id=UUID(rec.recipient_device_id),
+            kem_ciphertext=b64_encode(rec.kem_ciphertext),
+            wrapped_booth_key=b64_encode(rec.wrapped_booth_key),
+            sender_sig=b64_encode(rec.sender_sig),
+            created_at=rec.created_at,
+        )
+        for rec in records
+    ]
+
+
+@router.put("/posture", response_model=PostureResponse)
+async def set_posture(
+    channel_id: UUID,
+    payload: SetPostureRequest,
+    request: Request,
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> PostureResponse:
+    """Update the caller's graduated presence posture inside a campfire channel."""
+    ensure_not_bot(auth, "Bots cannot set room postures")
+    check_rate_limit(
+        request,
+        "room_posture",
+        limit=30,
+        window_seconds=60,
+        extra_key=str(auth.user.id),
+    )
+    channel = await ensure_channel_access(
+        db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
+    if channel.type != "campfire":
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Presence postures are only supported in campfire channels",
+        )
+    member_ids = await get_channel_member_ids(db, channel)
+    ch_id = channel.id
+    user_id = auth.user.id
+    await db.close()
+
+    room_state: RoomStateManager = request.app.state.room_state
+    lk_service: LiveKitServiceProtocol = request.app.state.livekit_service
+    ws_hub: AppWsHub = request.app.state.ws_hub
+
+    try:
+        updated = await room_state.set_posture(ch_id, user_id, payload.posture)
+    except NotInRoomError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(exc),
+        ) from exc
+    finally:
+        await _broadcast_pruned_streams(room_state, ws_hub, ch_id, member_ids)
+
+    room_name = build_room_name(ch_id)
+    try:
+        await lk_service.update_participant_attributes(
+            room_name,
+            str(user_id).lower(),
+            {"posture": updated},
+        )
+    except Exception as exc:
+        logger.warning(
+            "failed updating LiveKit posture attribute",
+            extra={"room_name": room_name, "error": type(exc).__name__},
+        )
+
+    await ws_hub.broadcast_channel(
+        ch_id,
+        member_ids,
+        "posture_updated",
+        {
+            "channel_id": str(ch_id),
+            "user_id": str(user_id),
+            "posture": updated,
+        },
+    )
+    return PostureResponse(channel_id=ch_id, user_id=user_id, posture=updated)  # type: ignore[arg-type]

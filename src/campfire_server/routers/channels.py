@@ -1492,6 +1492,14 @@ async def remove_channel_member(
                     },
                     exclude_user_id=user_id,
                 )
+            if leave_result is not None and leave_result.exited_booth is not None:
+                await ws_hub.broadcast_channel(
+                    ch_id,
+                    remaining_members,
+                    "booth_state_changed",
+                    leave_result.exited_booth,
+                    exclude_user_id=user_id,
+                )
             if leave_result is not None and leave_result.released_toast:
                 await ws_hub.broadcast_channel(
                     ch_id,

@@ -31,6 +31,8 @@ from campfire_server.db.models import (
     User,
     UserIdentityKey,
 )
+from campfire_server.rooms.livekit_service import build_room_name
+from campfire_server.rooms.state import VALID_POSTURES, NotInRoomError
 from campfire_server.security.tokens import (
     BOT_TOKEN_PREFIX,
     ensure_utc,
@@ -645,6 +647,106 @@ async def app_websocket(websocket: WebSocket) -> None:
                     and hub.set_presence(user_id, status_val)
                 ):
                     await _broadcast_presence_update(websocket.app, hub, user_id, status_val)
+            elif frame_type == "set_posture":
+                if is_bot:
+                    hub.enqueue_json(
+                        conn,
+                        {
+                            "type": "error",
+                            "code": "forbidden",
+                            "detail": "Bots cannot set room postures",
+                        },
+                    )
+                    continue
+                raw_ch = frame.get("channel_id")
+                posture_val = frame.get("posture")
+                if not isinstance(posture_val, str) or posture_val not in VALID_POSTURES:
+                    hub.enqueue_json(
+                        conn,
+                        {
+                            "type": "error",
+                            "code": "invalid_posture",
+                            "detail": "posture must be one of: open, listening, heads_down",
+                        },
+                    )
+                    continue
+                try:
+                    posture_cid = UUID(str(raw_ch).strip())
+                except (ValueError, TypeError):
+                    hub.enqueue_json(
+                        conn,
+                        {
+                            "type": "error",
+                            "code": "invalid_channel_id",
+                            "detail": "channel_id must be a valid UUID",
+                        },
+                    )
+                    continue
+                room_state = getattr(websocket.app.state, "room_state", None)
+                if room_state is None:
+                    hub.enqueue_json(
+                        conn,
+                        {
+                            "type": "error",
+                            "code": "not_in_room",
+                            "detail": "Room state unavailable",
+                        },
+                    )
+                    continue
+                try:
+                    updated_posture = await room_state.set_posture(
+                        posture_cid, user_id, posture_val
+                    )
+                except NotInRoomError:
+                    hub.enqueue_json(
+                        conn,
+                        {
+                            "type": "error",
+                            "code": "not_in_room",
+                            "detail": "You must join this channel before setting posture",
+                        },
+                    )
+                    continue
+                member_ids: set[str] | None = None
+                session_factory = getattr(websocket.app.state, "db_session_factory", None)
+                if session_factory is not None:
+                    async with session_factory() as db_sess:
+                        ch_row = await db_sess.get(Channel, posture_cid)
+                        if ch_row is not None and (ch_row.is_private or ch_row.type == "dm"):
+                            m_rows = (
+                                await db_sess.execute(
+                                    select(ChannelMember.user_id).where(
+                                        ChannelMember.channel_id == ch_row.id
+                                    )
+                                )
+                            ).scalars().all()
+                            member_ids = {str(uid).lower() for uid in m_rows}
+                lk_service = getattr(websocket.app.state, "livekit_service", None)
+                if lk_service is not None:
+                    try:
+                        await lk_service.update_participant_attributes(
+                            build_room_name(posture_cid),
+                            str(user_id).lower(),
+                            {"posture": updated_posture},
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "failed updating LiveKit posture attribute over WS",
+                            extra={
+                                "channel_id": str(posture_cid),
+                                "error": type(exc).__name__,
+                            },
+                        )
+                await hub.broadcast_channel(
+                    posture_cid,
+                    member_ids,
+                    "posture_updated",
+                    {
+                        "channel_id": str(posture_cid),
+                        "user_id": str(user_id),
+                        "posture": updated_posture,
+                    },
+                )
     except WebSocketDisconnect:
         pass
     except RuntimeError:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -35,6 +36,111 @@ def _extract_ids(entries: Any, *, field_name: str, manifest_name: str) -> frozen
 
 
 @dataclass(frozen=True, slots=True)
+class AudioZoneSpec:
+    """Parsed audio/booth zone descriptor from a room manifest."""
+
+    id: str
+    position: tuple[float, float, float]
+    size: tuple[float, float, float]
+    radius: float
+    acoustic_only: bool
+    crypto_isolated: bool
+
+
+def _parse_vec3(raw: Any, *, field_name: str, manifest_name: str) -> tuple[float, float, float]:
+    if raw is None:
+        return (0.0, 0.0, 0.0)
+    if not isinstance(raw, list) or len(raw) != 3:
+        raise ValueError(f"Manifest {manifest_name} {field_name} must be a 3-element number array")
+    values: list[float] = []
+    for elem in raw:
+        if isinstance(elem, bool) or not isinstance(elem, (int, float)) or not math.isfinite(elem):
+            raise ValueError(
+                f"Manifest {manifest_name} {field_name} elements must be finite numbers"
+            )
+        values.append(float(elem))
+    return (values[0], values[1], values[2])
+
+
+def _parse_audio_zones(
+    entries: Any, *, manifest_name: str
+) -> tuple[tuple[AudioZoneSpec, ...], frozenset[str]]:
+    if not isinstance(entries, list):
+        return (), frozenset()
+    zones: list[AudioZoneSpec] = []
+    booth_ids: set[str] = set()
+    seen_ids: set[str] = set()
+    for item in entries:
+        if not isinstance(item, dict):
+            continue
+        raw_id = item.get("id")
+        if not isinstance(raw_id, str) or not raw_id:
+            continue
+        if not _ELEMENT_ID_RE.fullmatch(raw_id):
+            raise ValueError(
+                f"Manifest {manifest_name} has invalid audio_zone id {raw_id!r}"
+            )
+        if raw_id in seen_ids:
+            raise ValueError(f"Manifest {manifest_name} has duplicate audio_zone id {raw_id!r}")
+        seen_ids.add(raw_id)
+
+        raw_crypto = item.get("crypto_isolated", False)
+        if not isinstance(raw_crypto, bool):
+            raise ValueError(
+                f"Manifest {manifest_name} audio_zone {raw_id!r} crypto_isolated must be a boolean"
+            )
+        if "acoustic_only" in item:
+            raw_acoustic = item["acoustic_only"]
+            if not isinstance(raw_acoustic, bool):
+                raise ValueError(
+                    f"Manifest {manifest_name} audio_zone {raw_id!r} "
+                    "acoustic_only must be a boolean"
+                )
+        else:
+            raw_acoustic = not raw_crypto
+
+        if raw_crypto and raw_acoustic:
+            raise ValueError(
+                f"Manifest {manifest_name} audio_zone {raw_id!r} cannot set both "
+                "crypto_isolated=true and acoustic_only=true"
+            )
+
+        position = _parse_vec3(
+            item.get("position"),
+            field_name=f"audio_zone {raw_id!r} position",
+            manifest_name=manifest_name,
+        )
+        size = _parse_vec3(
+            item.get("size"), field_name=f"audio_zone {raw_id!r} size", manifest_name=manifest_name
+        )
+        raw_radius = item.get("radius", 0.0)
+        if (
+            isinstance(raw_radius, bool)
+            or not isinstance(raw_radius, (int, float))
+            or not math.isfinite(raw_radius)
+            or raw_radius < 0
+        ):
+            raise ValueError(
+                f"Manifest {manifest_name} audio_zone {raw_id!r} "
+                "radius must be a non-negative finite number"
+            )
+
+        zones.append(
+            AudioZoneSpec(
+                id=raw_id,
+                position=position,
+                size=size,
+                radius=float(raw_radius),
+                acoustic_only=raw_acoustic,
+                crypto_isolated=raw_crypto,
+            )
+        )
+        if raw_crypto:
+            booth_ids.add(raw_id)
+    return tuple(zones), frozenset(booth_ids)
+
+
+@dataclass(frozen=True, slots=True)
 class RoomManifest:
     """Parsed read-only representation of a ``<scene_id>.manifest.json`` file."""
 
@@ -47,6 +153,8 @@ class RoomManifest:
     screen_ids: frozenset[str]
     raw: dict[str, Any]
     trace_ids: frozenset[str] = frozenset()
+    audio_zones: tuple[AudioZoneSpec, ...] = ()
+    crypto_booth_ids: frozenset[str] = frozenset()
     renderer: str = "3d"
     display_name: str = ""
     tile_size: int | None = None
@@ -157,6 +265,9 @@ class RoomManifestRegistry:
                         f"Manifest {manifest_path.name} has invalid mood_preset {mood_preset!r}"
                     )
 
+            audio_zones, crypto_booth_ids = _parse_audio_zones(
+                data.get("audio_zones"), manifest_name=manifest_path.name
+            )
             loaded[scene_id] = RoomManifest(
                 scene_id=scene_id,
                 schema_version=schema_version,
@@ -174,6 +285,8 @@ class RoomManifestRegistry:
                 trace_ids=_extract_ids(
                     data.get("traces"), field_name="trace", manifest_name=manifest_path.name
                 ),
+                audio_zones=audio_zones,
+                crypto_booth_ids=crypto_booth_ids,
                 raw=data,
                 renderer=raw_renderer,
                 display_name=display_name,
@@ -243,6 +356,27 @@ class RoomManifestRegistry:
             return frozenset({"Trace_noticeboard_01"})
         return manifest.trace_ids
 
+    def valid_booth_ids(self, scene_id: str | None) -> frozenset[str]:
+        """Return allowlisted crypto-isolated booth IDs for ``scene_id``."""
+        if not scene_id:
+            return frozenset()
+        manifest = self._manifests.get(scene_id)
+        if manifest is None:
+            return frozenset()
+        return manifest.crypto_booth_ids
+
+    def get_audio_zone(self, scene_id: str | None, zone_id: str) -> AudioZoneSpec | None:
+        """Return the ``AudioZoneSpec`` matching ``zone_id`` in ``scene_id``, or ``None``."""
+        if not scene_id:
+            return None
+        manifest = self._manifests.get(scene_id)
+        if manifest is None:
+            return None
+        for zone in manifest.audio_zones:
+            if zone.id == zone_id:
+                return zone
+        return None
+
     def max_occupants(self, scene_id: str, default: int = 16) -> int:
         """Return the manifest's ``max_occupants`` for ``scene_id``."""
         manifest = self._manifests.get(scene_id)
@@ -272,6 +406,9 @@ def manifest_from_custom_room(row: Any) -> RoomManifest:
     schema_version = data.get("schema_version", 1)
     if isinstance(schema_version, bool) or not isinstance(schema_version, int):
         schema_version = 1
+    audio_zones, crypto_booth_ids = _parse_audio_zones(
+        data.get("audio_zones"), manifest_name=row.scene_id
+    )
     return RoomManifest(
         scene_id=row.scene_id,
         schema_version=schema_version,
@@ -285,6 +422,8 @@ def manifest_from_custom_room(row: Any) -> RoomManifest:
         trace_ids=_extract_ids(
             data.get("traces"), field_name="trace", manifest_name=row.scene_id
         ),
+        audio_zones=audio_zones,
+        crypto_booth_ids=crypto_booth_ids,
         raw=data,
         renderer=row.renderer,
         display_name=row.display_name,

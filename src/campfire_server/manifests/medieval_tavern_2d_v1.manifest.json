@@ -63,14 +63,24 @@
 			"position": [-6.5, 0.0, -0.5],
 			"size": [10.0, 2.0, 10.0],
 			"radius": 5.0,
-			"acoustic_only": true
+			"acoustic_only": true,
+			"crypto_isolated": false
 		},
 		{
 			"id": "AudioZone_bar_01",
 			"position": [7.0, 0.0, -2.5],
 			"size": [8.5, 2.0, 7.0],
 			"radius": 4.25,
-			"acoustic_only": true
+			"acoustic_only": true,
+			"crypto_isolated": false
+		},
+		{
+			"id": "AudioZone_booth_01",
+			"position": [-5.0, 0.0, 3.9],
+			"size": [6.0, 2.0, 4.0],
+			"radius": 3.0,
+			"acoustic_only": false,
+			"crypto_isolated": true
 		}
 	],
 	"screens": [
@@ -184,5 +194,12 @@
 				"bus": "AmbienceSFX"
 			}
 		]
+	},
+	"environment_cycle": {
+		"default_mode": "auto_clock",
+		"dusk_hour": 18,
+		"midnight_hour": 23,
+		"dawn_hour": 6,
+		"weather_presets": ["clear", "rain", "wind"]
 	}
 }

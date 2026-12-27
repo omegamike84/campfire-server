@@ -19,6 +19,9 @@ from uuid import UUID
 
 DEFAULT_RESERVATION_TTL_S = 30.0
 DEFAULT_KICK_EXCLUSION_TTL_S = 900.0
+VALID_POSTURES = frozenset({"open", "listening", "heads_down"})
+MAX_BOOTH_ENVELOPES_PER_BATCH = 64
+MAX_BOOTH_ENVELOPES_STORED = 256
 
 
 class SeatConflictError(Exception):
@@ -73,6 +76,34 @@ class NotInRoomError(Exception):
         super().__init__("You must join this channel before claiming a seat")
 
 
+class BoothNotInError(Exception):
+    """Raised when a caller attempts a booth-scoped operation without being in that booth."""
+
+    def __init__(self, user_id: str, booth_id: str) -> None:
+        self.user_id = user_id
+        self.booth_id = booth_id
+        super().__init__("not_in_booth")
+
+
+class BoothEpochMismatchError(Exception):
+    """Raised when a booth envelope upload targets a stale or future booth epoch."""
+
+    def __init__(self, current_epoch: int, requested_epoch: int) -> None:
+        self.current_epoch = current_epoch
+        self.requested_epoch = requested_epoch
+        super().__init__(
+            f"Booth epoch mismatch: current is {current_epoch}, got {requested_epoch}"
+        )
+
+
+class RecipientNotInBoothError(Exception):
+    """Raised when an envelope targets a device whose owner is not currently in the booth."""
+
+    def __init__(self, recipient_device_id: str) -> None:
+        self.recipient_device_id = recipient_device_id
+        super().__init__("recipient_not_in_booth")
+
+
 @dataclass(slots=True)
 class StreamSlotState:
     """Server-authoritative state for one active screen/webcam stream."""
@@ -106,6 +137,8 @@ class OccupantState:
     display_name: str = ""
     role: str = "member"
     seat_id: str = ""
+    booth_id: str = ""
+    posture: str = "open"
     toast_active: bool = False
     muted: bool = False
     avatar_recipe: str = ""
@@ -117,10 +150,76 @@ class OccupantState:
             "display_name": self.display_name,
             "role": self.role,
             "seat_id": self.seat_id,
+            "booth_id": self.booth_id,
+            "posture": self.posture,
             "toast_active": self.toast_active,
             "muted": self.muted,
             "avatar_recipe": self.avatar_recipe,
         }
+
+
+@dataclass(frozen=True, slots=True)
+class BoothKeyEnvelopeRecord:
+    """Ephemeral PQ-wrapped spatial booth key envelope held strictly in memory."""
+
+    channel_id: str
+    booth_id: str
+    booth_epoch: int
+    sender_user_id: str
+    sender_device_id: str
+    sender_ik_sig_pub: bytes
+    recipient_device_id: str
+    kem_ciphertext: bytes
+    wrapped_booth_key: bytes
+    sender_sig: bytes
+    created_at: datetime
+
+
+@dataclass(slots=True)
+class BoothState:
+    """In-memory authoritative state for one crypto-isolated spatial booth."""
+
+    booth_id: str
+    epoch: int = 0
+    occupants: set[str] = field(default_factory=set)
+    envelopes: dict[tuple[int, str], BoothKeyEnvelopeRecord] = field(default_factory=dict)
+
+    @property
+    def key_leader_user_id(self) -> str | None:
+        return min(self.occupants) if self.occupants else None
+
+    def to_summary_dict(self) -> dict[str, Any]:
+        return {
+            "booth_id": self.booth_id,
+            "epoch": self.epoch,
+            "occupant_ids": sorted(self.occupants),
+            "key_leader_user_id": self.key_leader_user_id,
+        }
+
+    def to_event_dict(
+        self,
+        channel_id: str,
+        action: str,
+        actor_user_id: str,
+    ) -> dict[str, Any]:
+        return {
+            "channel_id": channel_id,
+            "booth_id": self.booth_id,
+            "booth_epoch": self.epoch,
+            "occupant_ids": sorted(self.occupants),
+            "key_leader_user_id": self.key_leader_user_id,
+            "action": action,
+            "actor_user_id": actor_user_id,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class BoothTransitionResult:
+    """Result of entering, switching, or leaving a crypto-isolated spatial booth."""
+
+    exited_booth: dict[str, Any] | None
+    entered_booth: dict[str, Any] | None
+    actor_user_id: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,6 +233,7 @@ class RoomLeaveResult:
     max_occupants: int
     stopped_stream: bool = False
     released_surface_id: str | None = None
+    exited_booth: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -149,6 +249,7 @@ class RoomFinishedResult:
     stopped_stream_releases: dict[str, str | None] = field(default_factory=dict)
     released_surface_holders: dict[str, str] = field(default_factory=dict)
     removed_occupant_ids: list[str] = field(default_factory=list)
+    cleared_booths: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass(frozen=True, slots=True)
@@ -218,6 +319,10 @@ class _ChannelRoom:
     toast_expires_at: datetime | None = None
     kick_exclusions: dict[str, float] = field(default_factory=dict)
     pending_pruned_streams: list[tuple[str, str | None]] = field(default_factory=list)
+    booths: dict[str, BoothState] = field(default_factory=dict)
+    pending_booth_exits: list[dict[str, Any]] = field(default_factory=list)
+    pending_postures: dict[str, str] = field(default_factory=dict)
+    channel_id: str = ""
 
 
 def _norm_id(value: str | UUID) -> str:
@@ -242,17 +347,51 @@ class RoomStateManager:
     def _room_for(self, channel_key: str) -> _ChannelRoom:
         room = self._rooms.get(channel_key)
         if room is None:
-            room = _ChannelRoom()
+            room = _ChannelRoom(channel_id=channel_key)
             self._rooms[channel_key] = room
+        elif not room.channel_id:
+            room.channel_id = channel_key
         return room
+
+    def _remove_user_from_booth(
+        self,
+        channel_key: str,
+        room: _ChannelRoom,
+        user_key: str,
+    ) -> dict[str, Any] | None:
+        exited: dict[str, Any] | None = None
+        for booth in room.booths.values():
+            if user_key in booth.occupants:
+                booth.occupants.discard(user_key)
+                booth.epoch += 1
+                booth.envelopes.clear()
+                exited = booth.to_event_dict(channel_key, "leave", user_key)
+        occ = room.occupants.get(user_key)
+        if occ is not None:
+            occ.booth_id = ""
+        return exited
 
     def _prune_expired_reservations(self, room: _ChannelRoom, now: float) -> None:
         expired = [uid for uid, exp in room.reservations.items() if exp <= now]
         for uid in expired:
             del room.reservations[uid]
+            if uid not in room.occupants:
+                room.pending_postures.pop(uid, None)
         for seat_id, holder in list(room.seats.items()):
             if holder not in room.occupants and holder not in room.reservations:
                 del room.seats[seat_id]
+        for booth in room.booths.values():
+            for holder in list(booth.occupants):
+                if holder not in room.occupants and holder not in room.reservations:
+                    booth.occupants.discard(holder)
+                    booth.epoch += 1
+                    booth.envelopes.clear()
+                    room.pending_booth_exits.append(
+                        booth.to_event_dict(room.channel_id, "leave", holder)
+                    )
+        for uid in list(room.pending_postures.keys()):
+            if uid not in room.occupants and uid not in room.reservations:
+                room.pending_postures.pop(uid, None)
 
     def _prune_stale_streams(self, room: _ChannelRoom) -> list[tuple[str, str | None]]:
         """Drop streams and surface bindings whose user is neither joined nor reserved."""
@@ -290,6 +429,20 @@ class RoomStateManager:
                 return []
             drained = list(room.pending_pruned_streams)
             room.pending_pruned_streams.clear()
+            return drained
+
+    async def drain_pruned_booth_exits(
+        self,
+        channel_id: str | UUID,
+    ) -> list[dict[str, Any]]:
+        """Pop and return ``booth_state_changed`` exit payloads pruned since last drain."""
+        ckey = _norm_id(channel_id)
+        async with self._lock_for(ckey):
+            room = self._rooms.get(ckey)
+            if room is None or not room.pending_booth_exits:
+                return []
+            drained = list(room.pending_booth_exits)
+            room.pending_booth_exits.clear()
             return drained
 
     def _prune_expired_exclusions(self, room: _ChannelRoom, now: float) -> None:
@@ -496,6 +649,19 @@ class RoomStateManager:
                     seat_id = s_id
                     break
 
+            booth_id = existing.booth_id if existing else ""
+            for b_id, booth in room.booths.items():
+                if ukey in booth.occupants:
+                    booth_id = b_id
+                    break
+
+            pending_posture = room.pending_postures.pop(ukey, None)
+            posture = (
+                pending_posture
+                if pending_posture is not None
+                else (existing.posture if existing else "open")
+            )
+
             toast_active = room.toast_user_id == ukey
             muted = existing.muted if existing else False
             if "muted" in info:
@@ -509,6 +675,8 @@ class RoomStateManager:
                 ),
                 role=str(info.get("role", existing.role if existing else "member")),
                 seat_id=seat_id,
+                booth_id=booth_id,
+                posture=posture,
                 toast_active=toast_active,
                 muted=muted,
                 avatar_recipe=str(
@@ -556,12 +724,15 @@ class RoomStateManager:
 
             had_occupant = room.occupants.pop(ukey, None) is not None
             had_reservation = room.reservations.pop(ukey, None) is not None
+            room.pending_postures.pop(ukey, None)
 
             released_seat_id: str | None = None
             for s_id, holder in list(room.seats.items()):
                 if holder == ukey:
                     del room.seats[s_id]
                     released_seat_id = s_id
+
+            exited_booth = self._remove_user_from_booth(ckey, room, ukey)
 
             stopped_stream = room.streams.pop(ukey, None) is not None
             released_surface_id: str | None = None
@@ -584,6 +755,7 @@ class RoomStateManager:
                 max_occupants=room.max_occupants,
                 stopped_stream=stopped_stream,
                 released_surface_id=released_surface_id,
+                exited_booth=exited_booth,
             )
 
     async def mark_room_finished(self, channel_id: str | UUID) -> RoomFinishedResult:
@@ -611,6 +783,13 @@ class RoomStateManager:
             removed_occupants = sorted(set(room.occupants.keys()) | set(room.streams.keys()))
             prev_toast = room.toast_user_id
             max_occ = room.max_occupants
+            cleared_booths: list[dict[str, Any]] = []
+            for booth in sorted(room.booths.values(), key=lambda b: b.booth_id):
+                if booth.occupants:
+                    booth.occupants.clear()
+                    booth.epoch += 1
+                    booth.envelopes.clear()
+                    cleared_booths.append(booth.to_event_dict(ckey, "leave", ""))
 
             room.occupants.clear()
             room.reservations.clear()
@@ -618,6 +797,9 @@ class RoomStateManager:
             room.streams.clear()
             room.surface_bindings.clear()
             room.pending_pruned_streams.clear()
+            room.booths.clear()
+            room.pending_booth_exits.clear()
+            room.pending_postures.clear()
             room.toast_user_id = None
             room.toast_expires_at = None
 
@@ -636,6 +818,7 @@ class RoomStateManager:
                 stopped_stream_releases=stopped_stream_releases,
                 released_surface_holders=released_surface_holders,
                 removed_occupant_ids=removed_occupants,
+                cleared_booths=cleared_booths,
             )
 
     async def prune_idle_rooms(self) -> int:
@@ -664,6 +847,9 @@ class RoomStateManager:
                     room.seats.clear()
                     room.surface_bindings.clear()
                     room.pending_pruned_streams.clear()
+                    room.booths.clear()
+                    room.pending_booth_exits.clear()
+                    room.pending_postures.clear()
                     room.toast_user_id = None
                     room.toast_expires_at = None
                     self._rooms.pop(ckey, None)
@@ -807,6 +993,233 @@ class RoomStateManager:
             occupant = room.occupants.get(ukey)
             if occupant is not None:
                 occupant.muted = muted
+
+    async def enter_booth(
+        self,
+        channel_id: str | UUID,
+        user_id: str | UUID,
+        booth_id: str,
+    ) -> BoothTransitionResult:
+        """Move ``user_id`` into crypto-isolated ``booth_id`` (idempotent if already inside)."""
+        ckey = _norm_id(channel_id)
+        ukey = _norm_id(user_id)
+        bid = booth_id.strip()
+        if not bid:
+            raise ValueError("booth_id must be non-empty")
+        async with self._lock_for(ckey):
+            room = self._rooms.get(ckey)
+            if room is None:
+                raise NotInRoomError(ukey)
+            self._prune_expired_reservations(room, self._clock())
+            if ukey not in room.occupants and ukey not in room.reservations:
+                raise NotInRoomError(ukey)
+
+            current_booth = room.booths.get(bid)
+            if current_booth is not None and ukey in current_booth.occupants:
+                return BoothTransitionResult(
+                    exited_booth=None,
+                    entered_booth=None,
+                    actor_user_id=ukey,
+                )
+
+            exited_booth = self._remove_user_from_booth(ckey, room, ukey)
+
+            booth = room.booths.get(bid)
+            if booth is None:
+                booth = BoothState(booth_id=bid)
+                room.booths[bid] = booth
+            booth.occupants.add(ukey)
+            booth.epoch += 1
+            booth.envelopes.clear()
+            occ = room.occupants.get(ukey)
+            if occ is not None:
+                occ.booth_id = bid
+
+            entered_booth = booth.to_event_dict(ckey, "enter", ukey)
+            return BoothTransitionResult(
+                exited_booth=exited_booth,
+                entered_booth=entered_booth,
+                actor_user_id=ukey,
+            )
+
+    async def leave_booth(
+        self,
+        channel_id: str | UUID,
+        user_id: str | UUID,
+    ) -> BoothTransitionResult:
+        """Remove ``user_id`` from their current booth, bumping epoch and purging envelopes."""
+        ckey = _norm_id(channel_id)
+        ukey = _norm_id(user_id)
+        async with self._lock_for(ckey):
+            room = self._rooms.get(ckey)
+            if room is None:
+                return BoothTransitionResult(
+                    exited_booth=None,
+                    entered_booth=None,
+                    actor_user_id=ukey,
+                )
+            self._prune_expired_reservations(room, self._clock())
+            exited = self._remove_user_from_booth(ckey, room, ukey)
+            return BoothTransitionResult(
+                exited_booth=exited,
+                entered_booth=None,
+                actor_user_id=ukey,
+            )
+
+    async def get_booth_summary(
+        self,
+        channel_id: str | UUID,
+        booth_id: str,
+    ) -> dict[str, Any] | None:
+        """Return the current booth summary dict, or ``None`` if booth has no state."""
+        ckey = _norm_id(channel_id)
+        bid = booth_id.strip()
+        async with self._lock_for(ckey):
+            room = self._rooms.get(ckey)
+            if room is None:
+                return None
+            self._prune_expired_reservations(room, self._clock())
+            booth = room.booths.get(bid)
+            if booth is None:
+                return None
+            return booth.to_summary_dict()
+
+    async def is_user_in_booth(
+        self,
+        channel_id: str | UUID,
+        user_id: str | UUID,
+        booth_id: str,
+    ) -> bool:
+        """Return ``True`` if ``user_id`` is currently inside ``booth_id``."""
+        ckey = _norm_id(channel_id)
+        ukey = _norm_id(user_id)
+        bid = booth_id.strip()
+        async with self._lock_for(ckey):
+            room = self._rooms.get(ckey)
+            if room is None:
+                return False
+            self._prune_expired_reservations(room, self._clock())
+            booth = room.booths.get(bid)
+            return booth is not None and ukey in booth.occupants
+
+    async def get_booth_epoch(
+        self,
+        channel_id: str | UUID,
+        booth_id: str,
+    ) -> int | None:
+        """Return current epoch for ``booth_id`` or ``None`` if not yet initialized."""
+        ckey = _norm_id(channel_id)
+        bid = booth_id.strip()
+        async with self._lock_for(ckey):
+            room = self._rooms.get(ckey)
+            if room is None:
+                return None
+            self._prune_expired_reservations(room, self._clock())
+            booth = room.booths.get(bid)
+            return booth.epoch if booth is not None else None
+
+    async def store_booth_envelopes(
+        self,
+        channel_id: str | UUID,
+        booth_id: str,
+        booth_epoch: int,
+        sender_user_id: str | UUID,
+        records: list[BoothKeyEnvelopeRecord],
+        recipient_user_ids_by_device: dict[str, str],
+    ) -> list[tuple[str, BoothKeyEnvelopeRecord]]:
+        """Atomically validate booth membership/epoch and store PQ booth key envelopes."""
+        if not records:
+            raise ValueError("records must be non-empty")
+        if len(records) > MAX_BOOTH_ENVELOPES_PER_BATCH:
+            raise ValueError(
+                f"Cannot store more than {MAX_BOOTH_ENVELOPES_PER_BATCH} envelopes per batch"
+            )
+        ckey = _norm_id(channel_id)
+        ukey = _norm_id(sender_user_id)
+        bid = booth_id.strip()
+        async with self._lock_for(ckey):
+            room = self._rooms.get(ckey)
+            if room is None:
+                raise BoothNotInError(ukey, bid)
+            self._prune_expired_reservations(room, self._clock())
+            booth = room.booths.get(bid)
+            if booth is None or ukey not in booth.occupants:
+                raise BoothNotInError(ukey, bid)
+            if booth_epoch != booth.epoch:
+                raise BoothEpochMismatchError(booth.epoch, booth_epoch)
+            for rec in records:
+                rec_dev_key = rec.recipient_device_id.lower()
+                owner_uid = recipient_user_ids_by_device.get(rec_dev_key)
+                if owner_uid is None or owner_uid.lower() not in booth.occupants:
+                    raise RecipientNotInBoothError(rec.recipient_device_id)
+
+            new_keys = sum(
+                1
+                for rec in records
+                if (booth_epoch, rec.recipient_device_id.lower()) not in booth.envelopes
+            )
+            if len(booth.envelopes) + new_keys > MAX_BOOTH_ENVELOPES_STORED:
+                raise ValueError("Booth envelope storage limit exceeded for current epoch")
+
+            deliveries: list[tuple[str, BoothKeyEnvelopeRecord]] = []
+            for rec in records:
+                rec_dev_key = rec.recipient_device_id.lower()
+                booth.envelopes[(booth_epoch, rec_dev_key)] = rec
+                deliveries.append((recipient_user_ids_by_device[rec_dev_key].lower(), rec))
+            return deliveries
+
+    async def get_booth_envelopes(
+        self,
+        channel_id: str | UUID,
+        booth_id: str,
+        user_id: str | UUID,
+        device_id: str | UUID,
+        *,
+        epoch: int | None = None,
+    ) -> list[BoothKeyEnvelopeRecord]:
+        """Return booth key envelopes strictly scoped to current booth occupants & epoch."""
+        ckey = _norm_id(channel_id)
+        ukey = _norm_id(user_id)
+        dkey = _norm_id(device_id)
+        bid = booth_id.strip()
+        async with self._lock_for(ckey):
+            room = self._rooms.get(ckey)
+            if room is None:
+                raise BoothNotInError(ukey, bid)
+            self._prune_expired_reservations(room, self._clock())
+            booth = room.booths.get(bid)
+            if booth is None or ukey not in booth.occupants:
+                raise BoothNotInError(ukey, bid)
+            target_epoch = booth.epoch if epoch is None else epoch
+            if target_epoch != booth.epoch:
+                return []
+            rec = booth.envelopes.get((target_epoch, dkey))
+            return [rec] if rec is not None else []
+
+    async def set_posture(
+        self,
+        channel_id: str | UUID,
+        user_id: str | UUID,
+        posture: str,
+    ) -> str:
+        """Update graduated presence posture for an active occupant or reservation holder."""
+        if posture not in VALID_POSTURES:
+            raise ValueError(f"Invalid posture '{posture}'")
+        ckey = _norm_id(channel_id)
+        ukey = _norm_id(user_id)
+        async with self._lock_for(ckey):
+            room = self._rooms.get(ckey)
+            if room is None:
+                raise NotInRoomError(ukey)
+            self._prune_expired_reservations(room, self._clock())
+            if ukey not in room.occupants and ukey not in room.reservations:
+                raise NotInRoomError(ukey)
+            occ = room.occupants.get(ukey)
+            if occ is not None:
+                occ.posture = posture
+            else:
+                room.pending_postures[ukey] = posture
+            return posture
 
     async def start_stream(
         self,
@@ -1023,6 +1436,7 @@ class RoomStateManager:
                     "max_occupants": max_occupants,
                     "occupants": [],
                     "seats": {},
+                    "booths": [],
                     "streams": [],
                     "surface_bindings": {},
                     "toast_user_id": None,
@@ -1058,6 +1472,11 @@ class RoomStateManager:
                 room.streams.values(),
                 key=lambda s: (s.started_at, s.user_id),
             )
+            booths = [
+                b.to_summary_dict()
+                for b in sorted(room.booths.values(), key=lambda b: b.booth_id)
+                if b.occupants or b.epoch > 0
+            ]
             return {
                 "channel_id": ckey,
                 "scene_id": scene_id,
@@ -1065,6 +1484,7 @@ class RoomStateManager:
                 "max_occupants": max_occupants,
                 "occupants": [occ.to_dict() for occ in room.occupants.values()],
                 "seats": dict(room.seats),
+                "booths": booths,
                 "streams": [s.to_dict() for s in sorted_streams],
                 "surface_bindings": dict(room.surface_bindings),
                 "toast_user_id": room.toast_user_id,

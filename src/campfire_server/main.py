@@ -907,6 +907,8 @@ def create_app(
             "hearth_traces",
             "archive_import",
             "sidecar_bridges",
+            "crypto_booths",
+            "presence_postures",
         ):
             if cap not in caps:
                 caps.append(cap)

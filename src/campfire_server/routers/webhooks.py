@@ -226,6 +226,13 @@ async def receive_livekit_webhook(request: Request) -> dict[str, str]:
                     "user_id": None,
                 },
             )
+        if result.exited_booth is not None:
+            await ws_hub.broadcast_channel(
+                channel_id,
+                member_ids,
+                "booth_state_changed",
+                result.exited_booth,
+            )
         if result.released_toast:
             await ws_hub.broadcast_channel(
                 channel_id,
@@ -308,6 +315,13 @@ async def receive_livekit_webhook(request: Request) -> dict[str, str]:
                     "seat_id": seat_id,
                     "user_id": None,
                 },
+            )
+        for exited_booth in result.cleared_booths:
+            await ws_hub.broadcast_channel(
+                channel_id,
+                member_ids,
+                "booth_state_changed",
+                exited_booth,
             )
         if result.released_toast:
             await ws_hub.broadcast_channel(
