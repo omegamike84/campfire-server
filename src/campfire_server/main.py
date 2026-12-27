@@ -115,6 +115,7 @@ from campfire_server.routers import (
     webhooks,
     ws,
 )
+from campfire_server.security.deps import AuthSessionCache
 from campfire_server.security.rate_limit import SlidingWindowRateLimiter
 from campfire_server.security.smtp import is_smtp_configured
 from campfire_server.ws_hub import AppWsHub
@@ -811,6 +812,7 @@ def create_app(
     app.state.db_engine = db_engine
     app.state.db_session_factory = active_session_factory
     app.state.rate_limiter = SlidingWindowRateLimiter()
+    app.state.auth_cache = AuthSessionCache()
     app.state.healthz_cache = None
     app.state.healthz_lock_by_loop = {}
     app.state.room_manifests = room_manifests or RoomManifestRegistry(cfg.room_manifests_dir)

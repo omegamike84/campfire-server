@@ -23,6 +23,8 @@ from campfire_server.db.models import (
     BotChannelGrant,
     BotToken,
     Channel,
+    ChannelMember,
+    DmParticipant,
     FederatedGuestGrant,
     Friendship,
     Session,
@@ -262,16 +264,74 @@ async def _authenticate_ws(
     return await _authenticate_token(websocket.app, token)
 
 
-async def _load_blocked_user_ids(app: object, user_id: UUID) -> set[str]:
-    """Return normalized user IDs that have a ``blocked`` relationship with ``user_id``."""
+async def _can_subscribe_channel(
+    app: object,
+    hub: AppWsHub,
+    user_id: UUID,
+    channel_id: UUID,
+    *,
+    is_bot: bool,
+    is_guest: bool,
+) -> bool:
+    """Verify ``user_id`` may subscribe to presence updates for ``channel_id``."""
     session_factory = getattr(app.state, "db_session_factory", None)  # type: ignore[attr-defined]
     if session_factory is None:
-        return set()
+        return False
+    now = datetime.now(UTC)
     async with session_factory() as db:
-        rows = (
+        channel = await db.get(Channel, channel_id)
+        if channel is None:
+            return False
+        if is_bot:
+            if channel.type == "dm":
+                return False
+            grant = await db.get(BotChannelGrant, (user_id, channel_id))
+            return grant is not None
+        if is_guest:
+            ukey = str(user_id).lower()
+            ckey = str(channel_id).lower()
+            if ckey not in hub._guest_channel_grants.get(ukey, ()):
+                return False
+            g_row = (
+                await db.execute(
+                    select(FederatedGuestGrant.user_id).where(
+                        FederatedGuestGrant.user_id == user_id,
+                        FederatedGuestGrant.channel_id == channel_id,
+                        FederatedGuestGrant.expires_at > now,
+                        FederatedGuestGrant.min_epoch <= channel.current_key_epoch,
+                    )
+                )
+            ).scalar_one_or_none()
+            return g_row is not None
+        if channel.type == "dm":
+            dm_part = await db.get(DmParticipant, (channel_id, user_id))
+            return dm_part is not None
+        if channel.is_private:
+            member = await db.get(ChannelMember, (channel_id, user_id))
+            return member is not None
+        return True
+
+
+async def _load_presence_relationships(
+    app: object,
+    user_id: UUID,
+) -> tuple[set[str], set[str]]:
+    """Return ``(related_user_ids, blocked_user_ids)`` for scoped presence fanout."""
+    session_factory = getattr(app.state, "db_session_factory", None)  # type: ignore[attr-defined]
+    if session_factory is None:
+        return set(), set()
+
+    related: set[str] = set()
+    blocked: set[str] = set()
+    async with session_factory() as db:
+        friend_rows = (
             await db.execute(
-                select(Friendship.user_id, Friendship.peer_user_id).where(
-                    Friendship.status == "blocked",
+                select(
+                    Friendship.user_id,
+                    Friendship.peer_user_id,
+                    Friendship.status,
+                ).where(
+                    Friendship.status.in_(("accepted", "blocked")),
                     or_(
                         Friendship.user_id == user_id,
                         Friendship.peer_user_id == user_id,
@@ -279,13 +339,53 @@ async def _load_blocked_user_ids(app: object, user_id: UUID) -> set[str]:
                 )
             )
         ).all()
-    blocked: set[str] = set()
-    for uid, pid in rows:
-        if uid == user_id and pid is not None:
-            blocked.add(str(pid).lower())
-        elif pid == user_id:
-            blocked.add(str(uid).lower())
-    return blocked
+        for uid, pid, f_status in friend_rows:
+            other: UUID | None = None
+            if uid == user_id and pid is not None:
+                other = pid
+            elif pid == user_id:
+                other = uid
+            if other is None:
+                continue
+            okey = str(other).lower()
+            if f_status == "blocked":
+                blocked.add(okey)
+            elif f_status == "accepted":
+                related.add(okey)
+
+        dm_ids_subq = select(DmParticipant.dm_thread_id).where(
+            DmParticipant.user_id == user_id
+        )
+        dm_peers = (
+            await db.execute(
+                select(DmParticipant.user_id).where(
+                    DmParticipant.dm_thread_id.in_(dm_ids_subq),
+                    DmParticipant.user_id != user_id,
+                )
+            )
+        ).scalars().all()
+        related.update(str(uid).lower() for uid in dm_peers)
+
+        priv_ids_subq = (
+            select(ChannelMember.channel_id)
+            .join(Channel, Channel.id == ChannelMember.channel_id)
+            .where(
+                ChannelMember.user_id == user_id,
+                Channel.is_private.is_(True),
+                Channel.type != "dm",
+            )
+        )
+        priv_peers = (
+            await db.execute(
+                select(ChannelMember.user_id).where(
+                    ChannelMember.channel_id.in_(priv_ids_subq),
+                    ChannelMember.user_id != user_id,
+                )
+            )
+        ).scalars().all()
+        related.update(str(uid).lower() for uid in priv_peers)
+
+    return related, blocked
 
 
 async def _broadcast_presence_update(
@@ -296,18 +396,38 @@ async def _broadcast_presence_update(
 ) -> None:
     if not hub.should_broadcast_presence(user_id, status_val):
         return
-    blocked = await _load_blocked_user_ids(app, user_id)
-    if blocked:
-        await hub.broadcast_all(
-            "presence_update",
-            {"user_id": str(user_id), "status": status_val},
-            exclude_user_ids=blocked,
-        )
-    else:
-        await hub.broadcast_all(
-            "presence_update",
-            {"user_id": str(user_id), "status": status_val},
-        )
+    ukey = str(user_id).lower()
+    related, blocked = await _load_presence_relationships(app, user_id)
+
+    room_peers: set[str] = set()
+    room_state = getattr(app.state, "room_state", None)  # type: ignore[attr-defined]
+    if room_state is not None:
+        for ch_key in room_state.active_channel_ids_for_user(user_id):
+            room_peers.update(room_state.occupant_ids(ch_key))
+
+    channel_peers = hub.channel_peer_user_ids(user_id)
+
+    candidates: set[str] = {ukey}
+    candidates.update(related)
+    candidates.update(room_peers)
+    candidates.update(channel_peers)
+    candidates.difference_update(blocked)
+
+    # Never send presence updates to bots; guests only see active room co-occupants.
+    candidates.difference_update(hub._bot_users)
+    for gkey in list(hub._guest_users.keys()):
+        if gkey in candidates and gkey not in room_peers:
+            candidates.discard(gkey)
+
+    connected = set(hub.online_user_ids())
+    recipients = candidates & connected
+    if not recipients:
+        return
+    await hub.send_to_users(
+        recipients,
+        "presence_update",
+        {"user_id": str(user_id), "status": status_val},
+    )
 
 
 @router.websocket("/api/v1/ws")
@@ -473,6 +593,47 @@ async def app_websocket(websocket: WebSocket) -> None:
                     conn,
                     {"type": "reauth_ok", "expires_at": new_exp_ts},
                 )
+            elif frame_type == "subscribe_channel":
+                raw_ch = frame.get("channel_id")
+                if raw_ch is None or (isinstance(raw_ch, str) and not raw_ch.strip()):
+                    hub.subscribe_channel(conn, None)
+                    hub.enqueue_json(conn, {"type": "subscribed", "channel_id": None})
+                else:
+                    try:
+                        sub_cid = UUID(str(raw_ch).strip())
+                    except (ValueError, TypeError):
+                        hub.enqueue_json(
+                            conn,
+                            {
+                                "type": "error",
+                                "code": "forbidden",
+                                "detail": "Cannot subscribe to channel",
+                            },
+                        )
+                        continue
+                    allowed = await _can_subscribe_channel(
+                        websocket.app,
+                        hub,
+                        user_id,
+                        sub_cid,
+                        is_bot=is_bot,
+                        is_guest=is_guest,
+                    )
+                    if not allowed:
+                        hub.enqueue_json(
+                            conn,
+                            {
+                                "type": "error",
+                                "code": "forbidden",
+                                "detail": "Cannot subscribe to channel",
+                            },
+                        )
+                        continue
+                    hub.subscribe_channel(conn, sub_cid)
+                    hub.enqueue_json(
+                        conn,
+                        {"type": "subscribed", "channel_id": str(sub_cid)},
+                    )
             elif frame_type == "presence":
                 if is_guest:
                     continue

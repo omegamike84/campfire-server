@@ -80,6 +80,8 @@ class AppWsHub:
         self._bot_users: set[str] = set()
         self._guest_channel_grants: dict[str, set[str]] = {}
         self._guest_users: dict[str, str] = {}  # user_id -> home_domain
+        self._channel_subscribers: dict[str, set[str]] = {}
+        self._conn_channel: dict[WsConnection, str] = {}
         self._max_connections_per_user = max_connections_per_user
         self._send_timeout_seconds = send_timeout_seconds
         self._queue_maxsize = queue_maxsize
@@ -148,6 +150,49 @@ class AppWsHub:
         gkey = _norm_id(guest_user_id)
         self._guest_channel_grants.pop(gkey, None)
         self._guest_users.pop(gkey, None)
+
+    def _remove_conn_channel(self, conn: WsConnection) -> None:
+        old_ch = self._conn_channel.pop(conn, None)
+        if old_ch is None:
+            return
+        bucket = self._connections.get(conn.user_id)
+        if bucket:
+            for other in bucket:
+                if other is not conn and self._conn_channel.get(other) == old_ch:
+                    return
+        subs = self._channel_subscribers.get(old_ch)
+        if subs is not None:
+            subs.discard(conn.user_id)
+            if not subs:
+                del self._channel_subscribers[old_ch]
+
+    def subscribe_channel(self, conn: WsConnection, channel_id: str | UUID | None) -> None:
+        """Bind ``conn`` to a single actively viewed channel (or ``None`` to unsubscribe)."""
+        self._remove_conn_channel(conn)
+        if channel_id is None or conn.closed:
+            return
+        ckey = _norm_id(channel_id)
+        self._conn_channel[conn] = ckey
+        self._channel_subscribers.setdefault(ckey, set()).add(conn.user_id)
+
+    def channel_peer_user_ids(self, user_id: str | UUID) -> set[str]:
+        """Return normalized user IDs actively viewing any channel that ``user_id`` views."""
+        ukey = _norm_id(user_id)
+        bucket = self._connections.get(ukey)
+        if not bucket:
+            return set()
+        channels: set[str] = set()
+        for conn in bucket:
+            ch = self._conn_channel.get(conn)
+            if ch is not None:
+                channels.add(ch)
+        if not channels:
+            return set()
+        peers: set[str] = set()
+        for ch in channels:
+            peers.update(self._channel_subscribers.get(ch, ()))
+        peers.discard(ukey)
+        return peers
 
     def connection_count(self, user_id: str | UUID) -> int:
         bucket = self._connections.get(_norm_id(user_id))
@@ -240,6 +285,7 @@ class AppWsHub:
         Returns ``True`` if user has no remaining connections.
         """
         conn.closed = True
+        self._remove_conn_channel(conn)
         writer = conn.writer_task
         if writer is not None and not writer.done():
             current: asyncio.Task[Any] | None = None
@@ -527,6 +573,7 @@ class AppWsHub:
         closed = 0
         for conn in list(bucket):
             conn.closed = True
+            self._remove_conn_channel(conn)
             if conn.writer_task is not None and not conn.writer_task.done():
                 conn.writer_task.cancel()
             try:

@@ -25,6 +25,7 @@ from campfire_server.db.models import (
     ChannelKeyEnvelope,
     ChannelKeyEpoch,
     ChannelMember,
+    ChannelReadState,
     CustomJukeboxTrack,
     DmParticipant,
     DmThread,
@@ -1212,6 +1213,28 @@ async def add_channel_member(
 
     membership = ChannelMember(channel_id=channel.id, user_id=target.id)
     db.add(membership)
+    if int(channel.last_message_seq) > 0 and not target.is_bot:
+        bind = db.get_bind()
+        if bind.dialect.name == "sqlite":
+            from sqlalchemy.dialects.sqlite import insert as dialect_insert
+        else:
+            from sqlalchemy.dialects.postgresql import insert as dialect_insert
+        rs_stmt = (
+            dialect_insert(ChannelReadState)
+            .values(
+                user_id=target.id,
+                channel_id=channel.id,
+                last_read_message_id=None,
+                unread_count=0,
+                last_read_seq=int(channel.last_message_seq),
+                muted=False,
+                updated_at=datetime.now(UTC),
+            )
+            .on_conflict_do_nothing(
+                index_elements=[ChannelReadState.user_id, ChannelReadState.channel_id]
+            )
+        )
+        await db.execute(rs_stmt)
     await db.commit()
     await db.refresh(membership)
 

@@ -24,6 +24,7 @@ from campfire_server.security.deps import (
     get_current_auth,
     get_current_auth_allow_unregistered_bot,
     get_db,
+    invalidate_auth_cache,
 )
 from campfire_server.security.images import validate_image_bytes
 from campfire_server.security.rate_limit import check_rate_limit
@@ -284,6 +285,7 @@ async def upload_my_avatar(
     user.avatar_sha256 = sha256_hex
     await db.commit()
     await db.refresh(user)
+    invalidate_auth_cache(request, user_id=user.id)
     profile = _user_to_profile(user)
     await db.close()
 
@@ -324,6 +326,7 @@ async def delete_my_avatar(
     user.avatar_sha256 = None
     await db.commit()
     await db.refresh(user)
+    invalidate_auth_cache(request, user_id=user.id)
     profile = _user_to_profile(user)
     await db.close()
 

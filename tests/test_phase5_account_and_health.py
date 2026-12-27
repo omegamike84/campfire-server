@@ -26,6 +26,7 @@ from sqlalchemy.pool import StaticPool
 
 from campfire_server.config import Settings
 from campfire_server.db import (
+    Attachment,
     AvatarPreset,
     Base,
     Channel,
@@ -949,6 +950,25 @@ async def test_admin_health_uploads_storage_livekit_states_and_realtime(tmp_path
                         current_key_epoch=1,
                         max_occupants=8,
                         scene_id="forest_camp_v1",
+                    )
+                )
+                s.flush()
+                s.add(
+                    Attachment(
+                        id=uuid4(),
+                        channel_id=ch_id,
+                        uploader_id=owner["user_id"],
+                        storage_uuid_path="a.enc",
+                        ciphertext_byte_size=100,
+                    )
+                )
+                s.add(
+                    Attachment(
+                        id=uuid4(),
+                        channel_id=ch_id,
+                        uploader_id=owner["user_id"],
+                        storage_uuid_path="b.enc",
+                        ciphertext_byte_size=250,
                     )
                 )
                 s.commit()

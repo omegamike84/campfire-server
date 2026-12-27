@@ -41,6 +41,7 @@ from campfire_server.security.deps import (
     get_current_auth,
     get_current_auth_allow_unregistered_bot,
     get_db,
+    invalidate_auth_cache,
 )
 from campfire_server.security.rate_limit import check_rate_limit
 from campfire_server.security.server_secrets import encrypt_mod_log_note
@@ -316,6 +317,7 @@ async def _revoke_device_row(
         )
     )
     await db.commit()
+    invalidate_auth_cache(request, user_id=target_user_id, device_id=device_id)
 
     ws_hub = getattr(request.app.state, "ws_hub", None)
     channels_notified = 0

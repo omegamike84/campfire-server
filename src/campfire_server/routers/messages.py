@@ -14,7 +14,7 @@ from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import delete, literal, select, update
+from sqlalchemy import delete, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -23,7 +23,6 @@ from campfire_server.db.models import (
     Attachment,
     Channel,
     ChannelKeyEpoch,
-    ChannelMember,
     ChannelReadState,
     DmParticipant,
     DmThread,
@@ -181,54 +180,41 @@ async def _increment_unread_counts(
     excluded_user_ids: set[str],
     now: datetime,
 ) -> None:
-    """Atomically increment ``unread_count`` for other authorized channel members in O(1) params."""
-    skip_ids: set[UUID] = {author_id}
+    """Advance ``channels.last_message_seq`` and author/excluded cursors in strictly O(1) writes."""
+    new_seq = (
+        await db.execute(
+            update(Channel)
+            .where(Channel.id == channel.id)
+            .values(last_message_seq=Channel.last_message_seq + 1)
+            .returning(Channel.last_message_seq)
+        )
+    ).scalar_one()
+    channel.last_message_seq = int(new_seq)
+
+    candidate_ids: set[UUID] = {author_id}
     for raw_id in excluded_user_ids:
         try:
-            skip_ids.add(UUID(raw_id))
+            candidate_ids.add(UUID(raw_id))
         except (ValueError, TypeError):
             continue
 
-    if channel.is_private:
-        source_stmt = (
-            select(
-                ChannelMember.user_id,
-                literal(channel.id).label("channel_id"),
-                literal(None).label("last_read_message_id"),
-                literal(1).label("unread_count"),
-                literal(False).label("muted"),
-                literal(now).label("updated_at"),
+    skip_ids = list(
+        (
+            await db.execute(
+                select(User.id)
+                .where(
+                    User.id.in_(candidate_ids),
+                    User.is_bot.is_(False),
+                    User.is_remote.is_(False),
+                    User.status == "active",
+                    User.is_banned.is_(False),
+                )
+                .order_by(User.id.asc())
             )
-            .join(User, User.id == ChannelMember.user_id)
-            .where(
-                ChannelMember.channel_id == channel.id,
-                ChannelMember.user_id.not_in(skip_ids),
-                User.is_banned.is_(False),
-                User.is_bot.is_(False),
-                User.is_remote.is_(False),
-                User.status == "active",
-            )
-            .order_by(ChannelMember.user_id.asc())
-        )
-    else:
-        source_stmt = (
-            select(
-                User.id.label("user_id"),
-                literal(channel.id).label("channel_id"),
-                literal(None).label("last_read_message_id"),
-                literal(1).label("unread_count"),
-                literal(False).label("muted"),
-                literal(now).label("updated_at"),
-            )
-            .where(
-                User.id.not_in(skip_ids),
-                User.is_banned.is_(False),
-                User.is_bot.is_(False),
-                User.is_remote.is_(False),
-                User.status == "active",
-            )
-            .order_by(User.id.asc())
-        )
+        ).scalars().all()
+    )
+    if not skip_ids:
+        return
 
     if hasattr(db, "get_bind"):
         bind = db.get_bind()
@@ -241,25 +227,24 @@ async def _increment_unread_counts(
     else:
         from sqlalchemy.dialects.postgresql import insert as dialect_insert
 
-    stmt = dialect_insert(ChannelReadState).from_select(
-        [
-            "user_id",
-            "channel_id",
-            "last_read_message_id",
-            "unread_count",
-            "muted",
-            "updated_at",
-        ],
-        source_stmt,
-    )
-    stmt = stmt.on_conflict_do_update(
-        index_elements=[ChannelReadState.user_id, ChannelReadState.channel_id],
-        set_={
-            "unread_count": ChannelReadState.unread_count + 1,
-            "updated_at": stmt.excluded.updated_at,
-        },
-    )
-    await db.execute(stmt)
+    for uid in skip_ids:
+        stmt = dialect_insert(ChannelReadState).values(
+            user_id=uid,
+            channel_id=channel.id,
+            last_read_message_id=None,
+            unread_count=0,
+            last_read_seq=1,
+            muted=False,
+            updated_at=now,
+        )
+        stmt = stmt.on_conflict_do_update(
+            index_elements=[ChannelReadState.user_id, ChannelReadState.channel_id],
+            set_={
+                "last_read_seq": ChannelReadState.last_read_seq + 1,
+                "updated_at": now,
+            },
+        )
+        await db.execute(stmt)
 
 
 @router.post("", response_model=MessagePublic, status_code=status.HTTP_201_CREATED)

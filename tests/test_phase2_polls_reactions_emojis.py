@@ -24,6 +24,7 @@ from sqlalchemy.pool import StaticPool
 from campfire_server.config import Settings
 from campfire_server.db import (
     Base,
+    Channel,
     ChannelReadState,
     CustomEmoji,
     Invite,
@@ -1045,10 +1046,19 @@ def test_polls_create_vote_multi_close_expiry_and_zero_plaintext(tmp_path: Path)
             assert poll_data["total_voters"] == 0
             assert poll_data["my_votes"] == []
 
-            # Unread count incremented for bob
+            # Unread count incremented via O(1) channel sequence for bob (no eager row)
             with db.sync_session() as s:
+                ch_row = s.get(Channel, UUID(channel_id))
+                assert ch_row is not None and ch_row.last_message_seq >= 1
                 bob_rs = s.get(ChannelReadState, (UUID(bob["user_id"]), UUID(channel_id)))
-                assert bob_rs is not None and bob_rs.unread_count >= 1
+                assert bob_rs is None
+            bob_rs_list = {
+                x["channel_id"]: x
+                for x in client.get(
+                    "/api/v1/read-states", headers=_bearer(bob["access_token"])
+                ).json()
+            }
+            assert bob_rs_list[channel_id]["unread_count"] >= 1
 
             # WS message_created (with embedded poll summary) + poll_updated (created)
             mc = ws_hub.of_type("message_created")

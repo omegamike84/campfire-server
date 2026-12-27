@@ -814,6 +814,7 @@ def test_admin_settings_and_write_only_smtp_secrets(env: Any) -> None:
         assert u is not None
         u.mfa_enabled = True
         s.commit()
+    _app.state.auth_cache.clear()
 
     secret_smtp_pw = "SUPER_SECRET_SMTP_PASS_2026!"
     with client.websocket_connect("/api/v1/ws") as owner_ws:

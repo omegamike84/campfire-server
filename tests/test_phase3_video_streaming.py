@@ -1003,6 +1003,7 @@ def test_staff_mfa_enforced_for_surface_override_and_unbind() -> None:
                 assert mod_row is not None
                 mod_row.mfa_enabled = True
                 s.commit()
+            app.state.auth_cache.clear()
 
             r_del_ok = client.delete(
                 f"/api/v1/channels/{campfire.id}/surfaces/Screen_main",

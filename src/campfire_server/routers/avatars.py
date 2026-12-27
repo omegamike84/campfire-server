@@ -16,7 +16,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from campfire_server.db.models import AvatarPreset, User, UserCampfireAvatar
 from campfire_server.routers.channels import ensure_channel_access
-from campfire_server.security.deps import AuthContext, ensure_not_guest, get_current_auth, get_db
+from campfire_server.security.deps import (
+    AuthContext,
+    ensure_not_guest,
+    get_current_auth,
+    get_db,
+    invalidate_auth_cache,
+)
 from campfire_server.security.rate_limit import check_rate_limit
 
 router = APIRouter(prefix="/api/v1/avatars", tags=["avatars"])
@@ -225,6 +231,8 @@ async def create_avatar_preset(
             status_code=status.HTTP_409_CONFLICT,
             detail="Avatar preset conflict; please retry",
         ) from exc
+    if payload.is_default:
+        invalidate_auth_cache(request, user_id=auth.user.id)
     await db.refresh(preset)
     return _preset_to_public(preset)
 
@@ -297,10 +305,13 @@ async def upsert_avatar_preset(
         preset.recipe_json = recipe_dict
         preset.is_default = payload.is_default
 
+    default_changed = False
     if payload.is_default:
         user_row.default_avatar_preset_id = preset.id
+        default_changed = True
     elif user_row.default_avatar_preset_id == preset.id:
         user_row.default_avatar_preset_id = None
+        default_changed = True
 
     try:
         await db.commit()
@@ -310,6 +321,8 @@ async def upsert_avatar_preset(
             status_code=status.HTTP_409_CONFLICT,
             detail="Avatar preset conflict; please retry",
         ) from exc
+    if default_changed:
+        invalidate_auth_cache(request, user_id=auth.user.id)
     await db.refresh(preset)
     return _preset_to_public(preset)
 
@@ -349,10 +362,14 @@ async def delete_avatar_preset(
     await db.execute(
         delete(UserCampfireAvatar).where(UserCampfireAvatar.preset_id == preset.id)
     )
+    default_cleared = False
     if user_row.default_avatar_preset_id == preset.id:
         user_row.default_avatar_preset_id = None
+        default_cleared = True
     await db.delete(preset)
     await db.commit()
+    if default_cleared:
+        invalidate_auth_cache(request, user_id=auth.user.id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 

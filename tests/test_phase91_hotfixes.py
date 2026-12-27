@@ -425,7 +425,7 @@ def test_item1_shadow_user_isolation_and_pagination(tmp_path: Path) -> None:
             # alice + bob + bot = 3 local active users (shadow excluded)
             assert r_health.json()["counts"]["users_active"] == 3
 
-            # _increment_unread_counts never creates ChannelReadState for shadow users.
+            # _increment_unread_counts is O(1) and never creates rows for shadow or passive users.
             from campfire_server.routers.messages import _increment_unread_counts
 
             async def _check_unread() -> None:
@@ -440,6 +440,8 @@ def test_item1_shadow_user_isolation_and_pagination(tmp_path: Path) -> None:
                         now=datetime.now(UTC),
                     )
                     await sess.commit()
+                    await sess.refresh(ch_obj)
+                    assert ch_obj.last_message_seq == 1
                     rows = (
                         await sess.execute(
                             select(ChannelReadState.user_id).where(
@@ -447,7 +449,8 @@ def test_item1_shadow_user_isolation_and_pagination(tmp_path: Path) -> None:
                             )
                         )
                     ).scalars().all()
-                    assert bob["user_id"] in rows
+                    assert owner["user_id"] in rows
+                    assert bob["user_id"] not in rows
                     assert shadow.id not in rows
 
             asyncio.run(_check_unread())
@@ -722,7 +725,7 @@ def test_item3_executor_isolation_saturation_503_and_alembic_0018(tmp_path: Path
     alembic_cfg.set_main_option("sqlalchemy.url", f"sqlite:///{db_file}")
 
     script = ScriptDirectory.from_config(alembic_cfg)
-    assert script.get_heads() == ["0019_phase98_dm_attachments"]
+    assert script.get_heads() == ["0020_phase10_wave1_seq_unread"]
 
     command.upgrade(alembic_cfg, "0017_phase9_discovery")
     command.upgrade(alembic_cfg, "head")
@@ -1425,9 +1428,16 @@ def test_wave3_bots_do_not_accumulate_unread_rows(tmp_path: Path) -> None:
             assert send_resp.status_code == 201, send_resp.text
 
             with db.sync_session() as s:
+                ch_row = s.get(Channel, UUID(ch_id))
+                assert ch_row is not None and ch_row.last_message_seq == 1
                 bot_rs = s.get(ChannelReadState, (bot_id, UUID(ch_id)))
                 bob_rs = s.get(ChannelReadState, (bob["user_id"], UUID(ch_id)))
                 assert bot_rs is None
-                assert bob_rs is not None and bob_rs.unread_count == 1
+                assert bob_rs is None
+            bob_rs_list = {
+                x["channel_id"]: x
+                for x in client.get("/api/v1/read-states", headers=bob["headers"]).json()
+            }
+            assert bob_rs_list[ch_id]["unread_count"] == 1
     finally:
         db.dispose()

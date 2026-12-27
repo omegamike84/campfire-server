@@ -434,6 +434,7 @@ class Channel(Base):
             "AND federation_access != 'local_only')",
             name="is_listed_requires_public_federated",
         ),
+        CheckConstraint("last_message_seq >= 0", name="last_message_seq_non_negative"),
     )
 
     id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
@@ -457,6 +458,9 @@ class Channel(Base):
     )
     current_key_epoch: Mapped[int] = mapped_column(
         Integer, nullable=False, default=1, server_default=text("1")
+    )
+    last_message_seq: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=text("0")
     )
     cek_rotation_pending: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=text("false")
@@ -667,6 +671,7 @@ class ChannelReadState(Base):
     __tablename__ = "channel_read_states"
     __table_args__ = (
         CheckConstraint("unread_count >= 0", name="unread_count_non_negative"),
+        CheckConstraint("last_read_seq >= 0", name="last_read_seq_non_negative"),
         Index("ix_channel_read_states_channel_id", "channel_id"),
     )
 
@@ -679,6 +684,9 @@ class ChannelReadState(Base):
     last_read_message_id: Mapped[UUID | None] = mapped_column(_UUID, nullable=True)
     unread_count: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0, server_default=text("0")
+    )
+    last_read_seq: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=text("0")
     )
     muted: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=text("false")

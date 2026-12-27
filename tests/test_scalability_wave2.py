@@ -31,7 +31,6 @@ from campfire_server.db.models import (
     AccountClaimToken,
     Attachment,
     Channel,
-    ChannelMember,
     ChannelReadState,
     PasswordResetToken,
     RecoveryResetChallenge,
@@ -125,7 +124,7 @@ async def test_sql_unread_upsert_public_private_and_excluded() -> None:
         _set_role(db, owner["user_id"], "owner")
         alice = _register(client, "alice_u")
         bob = _register(client, "bob_u")
-        charlie = _register(client, "charlie_u")
+        _register(client, "charlie_u")
 
         pub_ch = _create_channel_with_epoch(client, owner, name="general", is_private=False)
         priv_ch = _create_channel_with_epoch(
@@ -169,40 +168,48 @@ async def test_sql_unread_upsert_public_private_and_excluded() -> None:
         await s.commit()
 
     with SyncSession(db.engine) as s:
+        pub_row = s.get(Channel, UUID(pub_ch["id"]))
+        priv_row = s.get(Channel, UUID(priv_ch["id"]))
+        assert pub_row is not None and pub_row.last_message_seq == 2
+        assert priv_row is not None and priv_row.last_message_seq == 1
+
+        # O(1) sequence-based unreads: ONLY author/excluded users get cursor rows.
         pub_states = {
-            r.user_id: r.unread_count
+            r.user_id: r.last_read_seq
             for r in s.execute(
                 select(ChannelReadState).where(ChannelReadState.channel_id == UUID(pub_ch["id"]))
             ).scalars()
         }
         assert pub_states == {
-            alice["user_id"]: 2,
-            charlie["user_id"]: 2,
+            owner["user_id"]: 2,
+            bob["user_id"]: 2,
         }
 
         priv_states = {
-            r.user_id: r.unread_count
+            r.user_id: r.last_read_seq
             for r in s.execute(
                 select(ChannelReadState).where(ChannelReadState.channel_id == UUID(priv_ch["id"]))
             ).scalars()
         }
-        assert priv_states == {alice["user_id"]: 1}
+        assert priv_states == {owner["user_id"]: 1}
 
-    # Verify PostgreSQL dialect compiles cleanly to INSERT ... SELECT ... ORDER BY ... ON CONFLICT
-    stmt_source = (
-        select(ChannelMember.user_id)
-        .where(ChannelMember.channel_id == UUID(priv_ch["id"]))
-        .order_by(ChannelMember.user_id.asc())
+    # Verify PostgreSQL dialect compiles cleanly to single-row INSERT ... ON CONFLICT DO UPDATE
+    pg_insert = postgresql.insert(ChannelReadState).values(
+        user_id=owner["user_id"],
+        channel_id=UUID(priv_ch["id"]),
+        last_read_message_id=None,
+        unread_count=0,
+        last_read_seq=1,
+        muted=False,
+        updated_at=now,
     )
-    pg_insert = postgresql.insert(ChannelReadState).from_select(["user_id"], stmt_source)
     compiled = str(
         pg_insert.on_conflict_do_update(
             index_elements=[ChannelReadState.user_id, ChannelReadState.channel_id],
-            set_={"unread_count": ChannelReadState.unread_count + 1},
+            set_={"last_read_seq": ChannelReadState.last_read_seq + 1},
         ).compile(dialect=postgresql.dialect())
     )
     assert "INSERT INTO channel_read_states" in compiled
-    assert "ORDER BY channel_members.user_id ASC" in compiled
     assert "ON CONFLICT (user_id, channel_id) DO UPDATE" in compiled
 
 
@@ -409,9 +416,9 @@ def test_ws_in_band_reauth_preserves_presence_and_rejects_bad_token() -> None:
 
             ws_b.send_json({"type": "auth", "token": bob["access_token"]})
             assert ws_b.receive_json()["type"] == "auth_ok"
-            # Drain bob's online presence_update received by alice
-            bob_evt = ws_a.receive_json()
-            assert bob_evt["type"] == "presence_update"
+            # Presence is scoped: strangers (alice, bob) do not receive each other's updates.
+            ws_a.send_json({"type": "ping"})
+            assert ws_a.receive_json()["type"] == "pong"
 
             # Valid in-band reauth returns reauth_ok and updates session_jti
             ws_a.send_json({"type": "reauth", "token": fresh_token})

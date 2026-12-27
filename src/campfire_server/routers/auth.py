@@ -82,6 +82,7 @@ from campfire_server.security.deps import (
     ensure_not_guest,
     get_current_auth,
     get_db,
+    invalidate_auth_cache,
 )
 from campfire_server.security.rate_limit import (
     SlidingWindowRateLimiter,
@@ -641,6 +642,37 @@ async def _validate_and_verify_device_bundle(
     return label_ct, ik_sig_pub, dk_kem_pub, device_self_sig, fp_hex
 
 
+async def _seed_public_channel_read_states(
+    db: AsyncSession,
+    user_id: UUID,
+    now: datetime,
+) -> None:
+    """Seed ``last_read_seq = channels.last_message_seq`` so new users skip historical unreads."""
+    pub_channels = (
+        await db.execute(
+            select(Channel.id, Channel.last_message_seq).where(
+                Channel.type != "dm",
+                Channel.is_private.is_(False),
+                Channel.last_message_seq > 0,
+            )
+        )
+    ).all()
+    if not pub_channels:
+        return
+    for ch_id, last_seq in pub_channels:
+        db.add(
+            ChannelReadState(
+                user_id=user_id,
+                channel_id=ch_id,
+                last_read_message_id=None,
+                unread_count=0,
+                last_read_seq=int(last_seq),
+                muted=False,
+                updated_at=now,
+            )
+        )
+
+
 async def _issue_session_bundle(
     *,
     db: AsyncSession,
@@ -857,6 +889,7 @@ async def register(
     db.add(key_backup)
     try:
         await db.flush()
+        await _seed_public_channel_read_states(db, user.id, now)
         logger.info("user registered", extra={"user_id": str(user.id), "role": user.role})
         return await _issue_session_bundle(
             db=db,
@@ -1165,6 +1198,7 @@ async def refresh_session(
             .values(revoked_at=now)
         )
         await db.commit()
+        invalidate_auth_cache(request, user_id=user.id)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Refresh token reuse detected; session family revoked",
@@ -1244,6 +1278,10 @@ async def logout(
             .values(revoked_at=now)
         )
     await db.commit()
+    if disconnect_all:
+        invalidate_auth_cache(request, user_id=auth.user.id)
+    else:
+        invalidate_auth_cache(request, user_id=auth.user.id, device_id=auth.device_id)
 
     ws_hub = getattr(request.app.state, "ws_hub", None)
     if ws_hub is not None:
@@ -1678,6 +1716,7 @@ async def delete_me(
                     exclude_user_id=user_id,
                 )
 
+    invalidate_auth_cache(request, user_id=user_id)
     if ws_hub is not None:
         await ws_hub.broadcast_all(
             "user_avatar_updated",
@@ -1908,6 +1947,7 @@ async def recovery_complete(
         )
     )
     await db.commit()
+    invalidate_auth_cache(request, user_id=user.id)
 
     ws_hub = getattr(request.app.state, "ws_hub", None)
     if ws_hub is not None:
@@ -2141,6 +2181,7 @@ async def _complete_token_reset(
             detail="Password reset conflicted with an existing device_id or session",
         ) from exc
 
+    invalidate_auth_cache(request, user_id=target_user_id)
     ws_hub = getattr(request.app.state, "ws_hub", None)
     if ws_hub is not None:
         await ws_hub.disconnect_user(target_user_id, code=4401, reason="password_reset")
@@ -2245,7 +2286,12 @@ async def mfa_confirm(
     _check_mfa_user_rate_limit(request, auth.user.id)
     ensure_not_guest(auth, "Guests cannot enroll MFA on this server")
 
-    user = auth.user
+    user = await db.get(User, auth.user.id)
+    if user is None or user.is_banned or user.status != "active":
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Account is inactive or banned",
+        )
     if user.mfa_enabled:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -2283,6 +2329,7 @@ async def mfa_confirm(
         )
     )
     await db.commit()
+    invalidate_auth_cache(request, user_id=user.id)
     return MfaConfirmResponse(mfa_enabled=True, backup_codes=backup_codes)
 
 
@@ -2295,7 +2342,12 @@ async def mfa_disable(
 ) -> MfaDisableResponse:
     settings: Settings = request.app.state.settings
     ensure_not_guest(auth, "Guests cannot modify MFA settings on this server")
-    user = auth.user
+    user = await db.get(User, auth.user.id)
+    if user is None or user.is_banned or user.status != "active":
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Account is inactive or banned",
+        )
     server_cfg = await db.get(ServerSettings, 1)
     if (
         server_cfg is not None
@@ -2354,6 +2406,7 @@ async def mfa_disable(
         )
     )
     await db.commit()
+    invalidate_auth_cache(request, user_id=user.id)
     return MfaDisableResponse(mfa_enabled=False)
 
 
@@ -2366,7 +2419,12 @@ async def mfa_regenerate_backup_codes(
 ) -> MfaBackupCodesResponse:
     settings: Settings = request.app.state.settings
     ensure_not_guest(auth, "Guests cannot modify MFA settings on this server")
-    user = auth.user
+    user = await db.get(User, auth.user.id)
+    if user is None or user.is_banned or user.status != "active":
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Account is inactive or banned",
+        )
     if not user.mfa_enabled:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -2399,11 +2457,18 @@ async def mfa_status(
             )
         ).scalar_one()
     )
+    email_configured = bool(
+        (
+            await db.execute(
+                select(User.email_lookup_hmac.is_not(None)).where(User.id == auth.user.id)
+            )
+        ).scalar_one_or_none()
+    )
     return MfaStatusResponse(
         mfa_enabled=auth.user.mfa_enabled,
         backup_codes_remaining=remaining,
         mfa_enrollment_required=await _is_mfa_enrollment_required(db, auth.user),
-        email_configured=auth.user.email_lookup_hmac is not None,
+        email_configured=email_configured,
     )
 
 
@@ -2547,6 +2612,7 @@ async def claim_account(
     mfa_enrollment_required = await _is_mfa_enrollment_required(db, user)
     try:
         await db.flush()
+        await _seed_public_channel_read_states(db, user.id, now)
         return await _issue_session_bundle(
             db=db,
             settings=settings,
@@ -2602,7 +2668,13 @@ async def set_recovery_email(
     auth_secret = decode_b64_bytes(
         payload.auth_secret_b64, field_name="auth_secret_b64", exact_len=ARGON2_HASH_LEN
     )
-    stored_hash = auth.user.password_hash or _DUMMY_ARGON2_HASH
+    user = await db.get(User, auth.user.id)
+    if user is None or user.is_banned or user.status != "active":
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Account is inactive or banned",
+        )
+    stored_hash = user.password_hash or _DUMMY_ARGON2_HASH
     if not await verify_auth_secret_async(stored_hash, auth_secret):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -2612,7 +2684,7 @@ async def set_recovery_email(
         db=db,
         settings=settings,
         request=request,
-        user=auth.user,
+        user=user,
         totp_code=payload.totp_code,
         backup_code=payload.backup_code,
     )
@@ -2624,7 +2696,7 @@ async def set_recovery_email(
         await db.execute(
             select(User.id).where(
                 User.email_lookup_hmac == lookup_hmac,
-                User.id != auth.user.id,
+                User.id != user.id,
             )
         )
     ).scalar_one_or_none()
@@ -2634,13 +2706,14 @@ async def set_recovery_email(
             detail="Could not update recovery email",
         )
 
-    auth.user.email_ciphertext = encrypt_email(
+    user.email_ciphertext = encrypt_email(
         settings.secret_key_bytes,
-        auth.user.id,
+        user.id,
         normalized,
     )
-    auth.user.email_lookup_hmac = lookup_hmac
+    user.email_lookup_hmac = lookup_hmac
     await db.commit()
+    invalidate_auth_cache(request, user_id=user.id)
     return EmailUpdateResponse(email_configured=True)
 
 
@@ -2656,7 +2729,13 @@ async def delete_recovery_email(
     auth_secret = decode_b64_bytes(
         payload.auth_secret_b64, field_name="auth_secret_b64", exact_len=ARGON2_HASH_LEN
     )
-    stored_hash = auth.user.password_hash or _DUMMY_ARGON2_HASH
+    user = await db.get(User, auth.user.id)
+    if user is None or user.is_banned or user.status != "active":
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Account is inactive or banned",
+        )
+    stored_hash = user.password_hash or _DUMMY_ARGON2_HASH
     if not await verify_auth_secret_async(stored_hash, auth_secret):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -2666,16 +2745,17 @@ async def delete_recovery_email(
         db=db,
         settings=settings,
         request=request,
-        user=auth.user,
+        user=user,
         totp_code=payload.totp_code,
         backup_code=payload.backup_code,
     )
     if mfa_err is not None:
         return mfa_err  # type: ignore[return-value]
 
-    auth.user.email_ciphertext = None
-    auth.user.email_lookup_hmac = None
+    user.email_ciphertext = None
+    user.email_lookup_hmac = None
     await db.commit()
+    invalidate_auth_cache(request, user_id=user.id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 

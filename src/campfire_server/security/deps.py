@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -146,6 +148,212 @@ async def get_db(request: Request) -> AsyncIterator[AsyncSession]:
         yield session
 
 
+_AUTH_CACHE_TTL_SECONDS: Final[float] = 5.0
+_AUTH_CACHE_MAX_ENTRIES: Final[int] = 8192
+
+
+@dataclass(frozen=True, slots=True)
+class _CachedAuthSnapshot:
+    """Non-secret user/session metadata cached briefly per ``(session_id, device_id)``.
+
+    SECURITY INVARIANT: Never store ``password_hash``, ``totp_secret_enc``,
+    ``recovery_auth_hash``, ``recovery_salt``, ``auth_salt``, ``email_ciphertext``,
+    or ``email_lookup_hmac`` here.
+    """
+
+    user_id: UUID
+    username: str
+    home_domain: str
+    display_name: str
+    role: str
+    status: str
+    is_bot: bool
+    is_remote: bool
+    is_banned: bool
+    mfa_enabled: bool
+    avatar_sha256: str | None
+    default_avatar_preset_id: UUID | None
+    created_at: datetime
+    session_expires_at: datetime
+    cached_at_monotonic: float
+
+    def to_transient_user(self) -> User:
+        """Construct a fresh transient ``User`` instance carrying only non-secret fields."""
+        return User(
+            id=self.user_id,
+            username=self.username,
+            home_domain=self.home_domain,
+            display_name=self.display_name,
+            role=self.role,
+            status=self.status,
+            is_bot=self.is_bot,
+            is_remote=self.is_remote,
+            is_banned=self.is_banned,
+            mfa_enabled=self.mfa_enabled,
+            avatar_sha256=self.avatar_sha256,
+            default_avatar_preset_id=self.default_avatar_preset_id,
+            created_at=self.created_at,
+        )
+
+
+class AuthSessionCache:
+    """Bounded 5-second LRU cache for verified JWT ``(session_id, device_id)`` tuples."""
+
+    def __init__(
+        self,
+        *,
+        ttl_seconds: float = _AUTH_CACHE_TTL_SECONDS,
+        max_entries: int = _AUTH_CACHE_MAX_ENTRIES,
+    ) -> None:
+        self._ttl_seconds = ttl_seconds
+        self._max_entries = max_entries
+        self._entries: OrderedDict[tuple[UUID, UUID], _CachedAuthSnapshot] = OrderedDict()
+        self._by_session: dict[UUID, set[tuple[UUID, UUID]]] = {}
+        self._by_user: dict[UUID, set[tuple[UUID, UUID]]] = {}
+        self._by_device: dict[tuple[UUID, UUID], set[tuple[UUID, UUID]]] = {}
+
+    def _unlink(self, key: tuple[UUID, UUID], entry: _CachedAuthSnapshot) -> None:
+        sess_id, dev_id = key
+        sess_bucket = self._by_session.get(sess_id)
+        if sess_bucket is not None:
+            sess_bucket.discard(key)
+            if not sess_bucket:
+                del self._by_session[sess_id]
+        user_bucket = self._by_user.get(entry.user_id)
+        if user_bucket is not None:
+            user_bucket.discard(key)
+            if not user_bucket:
+                del self._by_user[entry.user_id]
+        dev_key = (entry.user_id, dev_id)
+        dev_bucket = self._by_device.get(dev_key)
+        if dev_bucket is not None:
+            dev_bucket.discard(key)
+            if not dev_bucket:
+                del self._by_device[dev_key]
+
+    def _drop_key(self, key: tuple[UUID, UUID]) -> None:
+        entry = self._entries.pop(key, None)
+        if entry is not None:
+            self._unlink(key, entry)
+
+    def get(
+        self,
+        session_id: UUID,
+        device_id: UUID,
+        user_id: UUID,
+        now: datetime,
+    ) -> _CachedAuthSnapshot | None:
+        key = (session_id, device_id)
+        entry = self._entries.get(key)
+        if entry is None:
+            return None
+        if (
+            entry.user_id != user_id
+            or (time.monotonic() - entry.cached_at_monotonic) >= self._ttl_seconds
+            or ensure_utc(entry.session_expires_at) <= now
+        ):
+            self._drop_key(key)
+            return None
+        self._entries.move_to_end(key)
+        return entry
+
+    def set(
+        self,
+        session_id: UUID,
+        device_id: UUID,
+        user: User,
+        session_expires_at: datetime,
+    ) -> None:
+        key = (session_id, device_id)
+        existing = self._entries.pop(key, None)
+        if existing is not None:
+            self._unlink(key, existing)
+        while len(self._entries) >= self._max_entries:
+            oldest_key, oldest_entry = self._entries.popitem(last=False)
+            self._unlink(oldest_key, oldest_entry)
+        snapshot = _CachedAuthSnapshot(
+            user_id=user.id,
+            username=user.username,
+            home_domain=user.home_domain,
+            display_name=user.display_name,
+            role=user.role,
+            status=user.status,
+            is_bot=bool(user.is_bot),
+            is_remote=bool(user.is_remote),
+            is_banned=bool(user.is_banned),
+            mfa_enabled=bool(user.mfa_enabled),
+            avatar_sha256=user.avatar_sha256,
+            default_avatar_preset_id=user.default_avatar_preset_id,
+            created_at=user.created_at,
+            session_expires_at=ensure_utc(session_expires_at),
+            cached_at_monotonic=time.monotonic(),
+        )
+        self._entries[key] = snapshot
+        self._by_session.setdefault(session_id, set()).add(key)
+        self._by_user.setdefault(user.id, set()).add(key)
+        self._by_device.setdefault((user.id, device_id), set()).add(key)
+
+    def invalidate_session(self, session_id: UUID) -> None:
+        keys = self._by_session.pop(session_id, None)
+        if not keys:
+            return
+        for key in list(keys):
+            self._drop_key(key)
+
+    def invalidate_device(self, user_id: UUID, device_id: UUID) -> None:
+        keys = self._by_device.pop((user_id, device_id), None)
+        if not keys:
+            return
+        for key in list(keys):
+            self._drop_key(key)
+
+    def invalidate_user(self, user_id: UUID) -> None:
+        keys = self._by_user.pop(user_id, None)
+        if not keys:
+            return
+        for key in list(keys):
+            self._drop_key(key)
+
+    def clear(self) -> None:
+        self._entries.clear()
+        self._by_session.clear()
+        self._by_user.clear()
+        self._by_device.clear()
+
+
+def get_auth_cache(app_or_request: object) -> AuthSessionCache | None:
+    """Resolve ``AuthSessionCache`` from a ``Request``, ``FastAPI`` app, or ``app.state``."""
+    if hasattr(app_or_request, "app"):
+        state = getattr(app_or_request.app, "state", None)
+    elif hasattr(app_or_request, "state"):
+        state = app_or_request.state
+    else:
+        state = app_or_request
+    if state is None:
+        return None
+    cache = getattr(state, "auth_cache", None)
+    return cache if isinstance(cache, AuthSessionCache) else None
+
+
+def invalidate_auth_cache(
+    app_or_request: object,
+    *,
+    user_id: UUID | None = None,
+    device_id: UUID | None = None,
+    session_id: UUID | None = None,
+) -> None:
+    """Immediately evict matching entries from the request/app auth session cache."""
+    cache = get_auth_cache(app_or_request)
+    if cache is None:
+        return
+    if session_id is not None:
+        cache.invalidate_session(session_id)
+    if user_id is not None and device_id is not None:
+        cache.invalidate_device(user_id, device_id)
+    elif user_id is not None:
+        cache.invalidate_user(user_id)
+
+
 _BOT_LAST_USED_THROTTLE_SECONDS = 60.0
 
 
@@ -275,6 +483,19 @@ async def _resolve_auth(
         ) from exc
 
     now = datetime.now(UTC)
+    auth_cache = get_auth_cache(request)
+    if auth_cache is not None:
+        cached = auth_cache.get(session_id, device_id, user_id, now)
+        if cached is not None:
+            return AuthContext(
+                user=cached.to_transient_user(),
+                device_id=device_id,
+                session_id=session_id,
+                role=cached.role,
+                jti=jti,
+                scoped_channel_id=scoped_channel_id,
+            )
+
     row = (
         await db.execute(
             select(
@@ -333,6 +554,9 @@ async def _resolve_auth(
             detail="Device is unregistered or has been revoked",
             headers={"WWW-Authenticate": "Bearer"},
         )
+
+    if auth_cache is not None and sess_expires_at is not None:
+        auth_cache.set(session_id, device_id, user, sess_expires_at)
 
     return AuthContext(
         user=user,

@@ -1309,10 +1309,14 @@ async def execute_guest_eviction_post_commit(
 ) -> None:
     """Execute LiveKit eviction, room_state cleanup, WS revocation & CEK rotation broadcast."""
     from campfire_server.rooms.livekit_service import build_room_name
+    from campfire_server.security.deps import invalidate_auth_cache
 
     room_state = getattr(app_state, "room_state", None)
     lk_service = getattr(app_state, "livekit_service", None)
     ws_hub = getattr(app_state, "ws_hub", None)
+
+    for uid in plan.revoked_user_ids:
+        invalidate_auth_cache(app_state, user_id=uid)
 
     for ch_id, _ in plan.affected_channels:
         ch_users = plan.per_channel_users.get(ch_id, set())

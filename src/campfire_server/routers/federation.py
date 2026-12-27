@@ -34,7 +34,6 @@ from campfire_server.db.models import (
     ChannelKeyEnvelope,
     ChannelKeyEpoch,
     ChannelMember,
-    ChannelReadState,
     DmParticipant,
     DmThread,
     FederatedDomainRule,
@@ -1159,7 +1158,6 @@ async def s2s_deliver_dm(
             validated_attachments.append((att_id, att_size, has_preview))
 
     channel, newly_created_dm = await _ensure_dm_channel()
-    now = datetime.now(UTC)
     if epoch > channel.current_key_epoch:
         channel.current_key_epoch = epoch
     if await db.get(ChannelKeyEpoch, (expected_dm_id, epoch)) is None:
@@ -1223,21 +1221,12 @@ async def s2s_deliver_dm(
             }
         )
 
-    # Increment unread count for local recipient.
-    rs = await db.get(ChannelReadState, (recipient.id, expected_dm_id))
-    if rs is None:
-        db.add(
-            ChannelReadState(
-                user_id=recipient.id,
-                channel_id=expected_dm_id,
-                unread_count=1,
-                muted=False,
-                updated_at=now,
-            )
-        )
-    else:
-        rs.unread_count += 1
-        rs.updated_at = now
+    # Advance channel sequence in O(1) so recipient sees the new unread DM.
+    await db.execute(
+        update(Channel)
+        .where(Channel.id == expected_dm_id)
+        .values(last_message_seq=Channel.last_message_seq + 1)
+    )
 
     try:
         await db.commit()
@@ -2298,6 +2287,9 @@ async def guest_enter_channel(
     await db.commit()
     await db.close()
 
+    from campfire_server.security.deps import invalidate_auth_cache
+
+    invalidate_auth_cache(request, user_id=guest_uid)
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
     if ws_hub is not None:
         # Defer WS channel grant when CEK rotation is pending so the guest cannot
@@ -2377,6 +2369,9 @@ async def guest_leave_channel(
     await db.commit()
     await db.close()
 
+    from campfire_server.security.deps import invalidate_auth_cache
+
+    invalidate_auth_cache(request, user_id=guest_uid)
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
     if ws_hub is not None:
         ws_hub.revoke_guest_channel(guest_uid, ch_id)

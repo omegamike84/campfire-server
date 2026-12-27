@@ -6,6 +6,7 @@ accessible ONLY to current participants (no admin override anywhere).
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import datetime
 from typing import Annotated
 from uuid import UUID, uuid4
@@ -44,6 +45,7 @@ from campfire_server.routers.friends import (
     is_pair_blocked,
     parse_canonical_handle,
 )
+from campfire_server.routers.read_states import compute_unread_count
 from campfire_server.routers.schemas import ChannelDeviceKeyPublic
 from campfire_server.security.deps import (
     AuthContext,
@@ -225,12 +227,17 @@ async def _any_pair_blocked(db: AsyncSession, user_ids: list[UUID]) -> bool:
     return row is not None
 
 
-async def _load_dm_summary_for_user(
+async def _load_dm_summaries_for_users(
     db: AsyncSession,
     dm_id: UUID,
-    caller_id: UUID,
+    user_ids: Sequence[UUID],
     ws_hub: AppWsHub | None,
-) -> DmThreadPublic:
+) -> dict[UUID, DmThreadPublic]:
+    """Load ``DmThreadPublic`` summaries for multiple users in a constant number of SQL queries."""
+    target_ids = list(dict.fromkeys(user_ids))
+    if not target_ids:
+        return {}
+
     channel = await db.get(Channel, dm_id)
     dm_thread = await db.get(DmThread, dm_id)
     assert channel is not None and dm_thread is not None
@@ -243,18 +250,35 @@ async def _load_dm_summary_for_user(
             .order_by(DmParticipant.joined_at.asc(), DmParticipant.user_id.asc())
         )
     ).scalars().all()
-    other_users = [u for u in member_users if u.id != caller_id]
-    blocked_ids = await _load_blocked_peer_ids(db, caller_id, [u.id for u in other_users])
-    participants = [
-        _build_dm_peer(u, ws_hub, hide_presence=(u.id in blocked_ids)) for u in member_users
-    ]
-    peer_summary: DmPeerSummary | None = None
-    if not dm_thread.is_group and other_users:
-        peer_summary = _build_dm_peer(
-            other_users[0], ws_hub, hide_presence=(other_users[0].id in blocked_ids)
-        )
 
-    read_state = await db.get(ChannelReadState, (caller_id, dm_id))
+    all_involved_ids = list(dict.fromkeys([*target_ids, *(u.id for u in member_users)]))
+    blocked_by_user: dict[UUID, set[UUID]] = {uid: set() for uid in all_involved_ids}
+    if len(all_involved_ids) >= 2:
+        block_rows = (
+            await db.execute(
+                select(Friendship.user_id, Friendship.peer_user_id).where(
+                    Friendship.status == "blocked",
+                    Friendship.user_id.in_(all_involved_ids),
+                    Friendship.peer_user_id.in_(all_involved_ids),
+                )
+            )
+        ).all()
+        for uid, pid in block_rows:
+            if pid is None:
+                continue
+            blocked_by_user.setdefault(uid, set()).add(pid)
+            blocked_by_user.setdefault(pid, set()).add(uid)
+
+    rs_rows = (
+        await db.execute(
+            select(ChannelReadState).where(
+                ChannelReadState.channel_id == dm_id,
+                ChannelReadState.user_id.in_(target_ids),
+            )
+        )
+    ).scalars().all()
+    rs_by_user = {rs.user_id: rs for rs in rs_rows}
+
     last_msg_at = (
         await db.execute(
             select(func.max(Message.created_at)).where(
@@ -263,26 +287,58 @@ async def _load_dm_summary_for_user(
             )
         )
     ).scalar_one_or_none()
-    return DmThreadPublic(
-        dm_id=dm_id,
-        channel_id=dm_id,
-        is_group=bool(dm_thread.is_group),
-        owner_id=dm_thread.owner_id,
-        name_ciphertext_b64=(
-            b64_encode(dm_thread.name_ciphertext)
-            if dm_thread.name_ciphertext is not None
-            else None
-        ),
-        name_nonce_b64=(
-            b64_encode(dm_thread.name_nonce) if dm_thread.name_nonce is not None else None
-        ),
-        peer=peer_summary,
-        participants=participants,
-        current_key_epoch=channel.current_key_epoch,
-        unread_count=read_state.unread_count if read_state is not None else 0,
-        muted=read_state.muted if read_state is not None else False,
-        last_message_at=last_msg_at,
+
+    channel_seq = int(channel.last_message_seq)
+    current_epoch = int(channel.current_key_epoch)
+    is_group = bool(dm_thread.is_group)
+    owner_id = dm_thread.owner_id
+    name_ct_b64 = (
+        b64_encode(dm_thread.name_ciphertext) if dm_thread.name_ciphertext is not None else None
     )
+    name_nonce_b64 = (
+        b64_encode(dm_thread.name_nonce) if dm_thread.name_nonce is not None else None
+    )
+
+    summaries: dict[UUID, DmThreadPublic] = {}
+    for uid in target_ids:
+        blocked_ids = blocked_by_user.get(uid, set())
+        participants = [
+            _build_dm_peer(u, ws_hub, hide_presence=(u.id in blocked_ids)) for u in member_users
+        ]
+        other_users = [u for u in member_users if u.id != uid]
+        peer_summary: DmPeerSummary | None = None
+        if not is_group and other_users:
+            peer_summary = _build_dm_peer(
+                other_users[0],
+                ws_hub,
+                hide_presence=(other_users[0].id in blocked_ids),
+            )
+        rs = rs_by_user.get(uid)
+        summaries[uid] = DmThreadPublic(
+            dm_id=dm_id,
+            channel_id=dm_id,
+            is_group=is_group,
+            owner_id=owner_id,
+            name_ciphertext_b64=name_ct_b64,
+            name_nonce_b64=name_nonce_b64,
+            peer=peer_summary,
+            participants=participants,
+            current_key_epoch=current_epoch,
+            unread_count=compute_unread_count(channel_seq, rs),
+            muted=rs.muted if rs is not None else False,
+            last_message_at=last_msg_at,
+        )
+    return summaries
+
+
+async def _load_dm_summary_for_user(
+    db: AsyncSession,
+    dm_id: UUID,
+    caller_id: UUID,
+    ws_hub: AppWsHub | None,
+) -> DmThreadPublic:
+    summaries = await _load_dm_summaries_for_users(db, dm_id, [caller_id], ws_hub)
+    return summaries[caller_id]
 
 
 @router.get("", response_model=list[DmThreadPublic])
@@ -303,6 +359,7 @@ async def list_dms(
                 DmThread.name_ciphertext,
                 DmThread.name_nonce,
                 Channel.current_key_epoch,
+                Channel.last_message_seq,
                 Channel.created_at,
             )
             .join(DmParticipant, DmParticipant.dm_thread_id == DmThread.id)
@@ -361,7 +418,7 @@ async def list_dms(
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
     items: list[tuple[datetime, DmThreadPublic]] = []
     for dm_id in dm_ids:
-        _, is_group, owner_id, name_ct, name_nonce, epoch, created_at = meta_by_dm[dm_id]
+        _, is_group, owner_id, name_ct, name_nonce, epoch, last_seq, created_at = meta_by_dm[dm_id]
         member_users = members_by_dm.get(dm_id, [])
         other_users = [u for u in member_users if u.id != auth.user.id]
         if not is_group and not other_users:
@@ -388,7 +445,7 @@ async def list_dms(
             peer=peer_summary,
             participants=participants,
             current_key_epoch=int(epoch),
-            unread_count=rs.unread_count if rs is not None else 0,
+            unread_count=compute_unread_count(int(last_seq), rs),
             muted=rs.muted if rs is not None else False,
             last_message_at=last_msg_at,
         )
@@ -679,9 +736,7 @@ async def create_group_dm(
     await db.commit()
 
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
-    summaries: dict[UUID, DmThreadPublic] = {}
-    for uid in all_ids:
-        summaries[uid] = await _load_dm_summary_for_user(db, dm_id, uid, ws_hub)
+    summaries = await _load_dm_summaries_for_users(db, dm_id, all_ids, ws_hub)
     await db.close()
 
     if ws_hub is not None:
@@ -773,9 +828,7 @@ async def add_group_dm_member(
 
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
     all_member_ids = [*existing_ids, target.id]
-    summaries: dict[UUID, DmThreadPublic] = {}
-    for uid in all_member_ids:
-        summaries[uid] = await _load_dm_summary_for_user(db, dm_id, uid, ws_hub)
+    summaries = await _load_dm_summaries_for_users(db, dm_id, all_member_ids, ws_hub)
     await db.close()
 
     if ws_hub is not None:
@@ -892,9 +945,7 @@ async def remove_group_dm_member(
     current_epoch = int(channel.current_key_epoch)
     await db.commit()
 
-    summaries: dict[UUID, DmThreadPublic] = {}
-    for uid in remaining_ids:
-        summaries[uid] = await _load_dm_summary_for_user(db, dm_id, uid, ws_hub)
+    summaries = await _load_dm_summaries_for_users(db, dm_id, remaining_ids, ws_hub)
     await db.close()
 
     dm_calls_mgr = getattr(request.app.state, "dm_calls", None)
@@ -1017,9 +1068,7 @@ async def update_group_dm(
         )
     ).scalars().all()
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
-    summaries: dict[UUID, DmThreadPublic] = {}
-    for uid in member_ids:
-        summaries[uid] = await _load_dm_summary_for_user(db, dm_id, uid, ws_hub)
+    summaries = await _load_dm_summaries_for_users(db, dm_id, member_ids, ws_hub)
     await db.close()
 
     if ws_hub is not None:

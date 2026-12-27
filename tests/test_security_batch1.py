@@ -996,6 +996,7 @@ def test_m8_device_cap_and_rate_limits() -> None:
 
             # Rate limit on join_channel: 30/min -> 31st returns 429
             _set_role(db, alice["user_id"], "owner")
+            app.state.auth_cache.clear()
             ch_id = _create_public_channel(db, alice["device_id"])
             app.state.rate_limiter = SlidingWindowRateLimiter()
             for _ in range(30):

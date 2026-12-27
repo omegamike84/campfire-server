@@ -26,8 +26,12 @@ from campfire_server.db.models import (
     AccountClaimToken,
     AiAgentConfig,
     AiMemoryRequest,
+    Attachment,
     Channel,
     ChannelMember,
+    CustomAvatarAsset,
+    CustomJukeboxTrack,
+    CustomRoom,
     ModerationLog,
     PasswordResetToken,
     ServerSettings,
@@ -56,6 +60,7 @@ from campfire_server.security.deps import (
     check_moderation_hierarchy,
     check_role_assignment_allowed,
     get_db,
+    invalidate_auth_cache,
     require_role,
 )
 from campfire_server.security.images import validate_image_bytes
@@ -547,6 +552,7 @@ async def update_user_role(
     )
     await db.commit()
     await db.refresh(target)
+    invalidate_auth_cache(request, user_id=target.id)
 
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
     await _broadcast_member_updated(ws_hub, target, action="role_changed")
@@ -838,6 +844,7 @@ async def ban_user(
                 exclude_user_id=target_id,
             )
 
+    invalidate_auth_cache(request, user_id=target_id)
     if ws_hub is not None:
         if target_is_guest:
             ws_hub.clear_guest_channels(target_id)
@@ -914,6 +921,7 @@ async def unban_user(
     )
     await db.commit()
     await db.refresh(target)
+    invalidate_auth_cache(request, user_id=target.id)
 
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
     await _broadcast_member_updated(ws_hub, target, action="unban")
@@ -1147,6 +1155,7 @@ async def reset_user_mfa(
     )
     await db.commit()
     await db.refresh(target)
+    invalidate_auth_cache(request, user_id=target.id)
 
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
     if ws_hub is not None:
@@ -1389,6 +1398,8 @@ async def update_admin_settings(
     await db.commit()
     await db.refresh(row)
 
+    for ai_bot_id in ai_agent_ids_to_disconnect:
+        invalidate_auth_cache(request, user_id=ai_bot_id)
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
     if ws_hub is not None and ai_agent_ids_to_disconnect:
         for ai_bot_id in ai_agent_ids_to_disconnect:
@@ -1521,49 +1532,18 @@ def _resolve_server_version(cfg: Settings) -> str:
         return cfg.server_version
 
 
-def _collect_storage_stats(uploads_dir: Path) -> AdminHealthStorage:
-    """Walk ``uploads_dir`` off the event loop without following symlinks."""
-    uploads_bytes = 0
-    uploads_file_count = 0
-
-    if uploads_dir.exists() and not uploads_dir.is_symlink() and uploads_dir.is_dir():
-        stack: list[Path] = [uploads_dir]
-        while stack:
-            current = stack.pop()
-            try:
-                with os.scandir(current) as entries:
-                    for entry in entries:
-                        try:
-                            if entry.is_symlink():
-                                continue
-                            if entry.is_file(follow_symlinks=False):
-                                uploads_bytes += entry.stat(follow_symlinks=False).st_size
-                                uploads_file_count += 1
-                            elif entry.is_dir(follow_symlinks=False):
-                                stack.append(Path(entry.path))
-                        except OSError:
-                            continue
-            except OSError:
-                continue
-
-    disk_free_bytes = 0
-    disk_total_bytes = 0
+def _collect_disk_usage(uploads_dir: Path) -> tuple[int, int]:
+    """Read filesystem free/total bytes off the event loop without following symlinks."""
+    if uploads_dir.is_symlink():
+        return 0, 0
     probe_path = uploads_dir
     while not probe_path.exists() and probe_path.parent != probe_path:
         probe_path = probe_path.parent
     try:
         usage = shutil.disk_usage(probe_path)
-        disk_free_bytes = int(usage.free)
-        disk_total_bytes = int(usage.total)
+        return int(usage.free), int(usage.total)
     except OSError:
-        pass
-
-    return AdminHealthStorage(
-        uploads_bytes=uploads_bytes,
-        uploads_file_count=uploads_file_count,
-        disk_free_bytes=disk_free_bytes,
-        disk_total_bytes=disk_total_bytes,
-    )
+        return 0, 0
 
 
 async def _probe_admin_livekit(
@@ -1661,9 +1641,53 @@ async def get_admin_health(
         db_ok = False
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
-    livekit_status, storage_stats = await asyncio.gather(
+    uploads_bytes = 0
+    uploads_file_count = 0
+    if db_ok and not cfg.uploads_dir.is_symlink():
+        att_bytes, att_count = (
+            await db.execute(
+                select(
+                    func.coalesce(func.sum(Attachment.ciphertext_byte_size), 0),
+                    func.count(Attachment.id),
+                )
+            )
+        ).one()
+        rm_bytes, rm_count = (
+            await db.execute(
+                select(
+                    func.coalesce(func.sum(CustomRoom.ciphertext_byte_size), 0),
+                    func.count(CustomRoom.id),
+                ).where(CustomRoom.ciphertext_byte_size > 0)
+            )
+        ).one()
+        jb_bytes, jb_count = (
+            await db.execute(
+                select(
+                    func.coalesce(func.sum(CustomJukeboxTrack.ciphertext_byte_size), 0),
+                    func.count(CustomJukeboxTrack.id),
+                ).where(CustomJukeboxTrack.ciphertext_byte_size > 0)
+            )
+        ).one()
+        av_bytes, av_count = (
+            await db.execute(
+                select(
+                    func.coalesce(func.sum(CustomAvatarAsset.ciphertext_byte_size), 0),
+                    func.count(CustomAvatarAsset.id),
+                ).where(CustomAvatarAsset.ciphertext_byte_size > 0)
+            )
+        ).one()
+        uploads_bytes = int(att_bytes) + int(rm_bytes) + int(jb_bytes) + int(av_bytes)
+        uploads_file_count = int(att_count) + int(rm_count) + int(jb_count) + int(av_count)
+
+    livekit_status, (disk_free_bytes, disk_total_bytes) = await asyncio.gather(
         _probe_admin_livekit(request, cfg),
-        asyncio.to_thread(_collect_storage_stats, cfg.uploads_dir),
+        asyncio.to_thread(_collect_disk_usage, cfg.uploads_dir),
+    )
+    storage_stats = AdminHealthStorage(
+        uploads_bytes=uploads_bytes,
+        uploads_file_count=uploads_file_count,
+        disk_free_bytes=disk_free_bytes,
+        disk_total_bytes=disk_total_bytes,
     )
 
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
