@@ -1,10 +1,10 @@
-# Campfire Protocol Specification — v0.15 (Phase 12 — Bard Mode, Co-Watch Sync, Mini-Overlay & Ephemeral Activity)
+# Campfire Protocol Specification — v0.16 (Phase 13 — Capability-Safe Tabletop OS & WASM Cartridges)
 
-> **Status:** Draft v0.15 (Phase 12: Synchronized "Pass the Aux" Bard Mode, Co-Watch Screenings, Anti-Cheat-Safe Mini-Overlay, Opt-In Local Steam Activity, and Wave 5 Audit Remediation)  
+> **Status:** Draft v0.16 (Phase 13: Capability-Safe "Tabletop OS" `.cfcart` WASM Cartridges, 5 First-Party Tavern Table Games, and Wave 5 Audit Remediation)  
 > **Suite Version:** `mlkem768-mldsa65-aes256gcm-v1`  
 > **Transport Baseline:** TLS 1.3 with Post-Quantum Hybrid Key Exchange (`X25519MLKEM768`)
 
-This document defines the public wire contract between `campfire-server` and native clients (`campfire-client` or compatible third-party clients/bots) for Phase 0, Phase 1, Phase 2, Phase 3 Wave 1, Phase 5, Phase 5.1, Phase 5.5, Phase 6 Wave 1, Phase 7 Wave 1, Phase 8, Phase 9, Phase 9.1, Phase 9.8, Phase 10, Phase 11, and Phase 12. All byte layouts, domain-separation labels, and HTTP/WebSocket schemas in this spec are normative and verified by cross-language test vectors in `tests/vectors/pqc_v1_vectors.json`.
+This document defines the public wire contract between `campfire-server` and native clients (`campfire-client` or compatible third-party clients/bots) for Phase 0, Phase 1, Phase 2, Phase 3 Wave 1, Phase 5, Phase 5.1, Phase 5.5, Phase 6 Wave 1, Phase 7 Wave 1, Phase 8, Phase 9, Phase 9.1, Phase 9.8, Phase 10, Phase 11, Phase 12, and Phase 13. All byte layouts, domain-separation labels, and HTTP/WebSocket schemas in this spec are normative and verified by cross-language test vectors in `tests/vectors/pqc_v1_vectors.json`.
 
 ---
 
@@ -1623,3 +1623,59 @@ All request bodies use `extra="forbid"`. Bots are rejected (`403`).
   * `all_communities`: scoped to related/channel/room peers minus bidirectional blocks and bots (guests only if co-occupants).
   * Visibility downgrades (`all_communities` -> `friends_only`), `block_user()`, last-tab WS disconnect, and forced `disconnect_user()` (kick/ban/delete/revoke) immediately send `activity: null` to peers who lost visibility and clear `_activity_audience`.
 * Hydrated on `GET /api/v1/friends` (accepted non-blocked friends) and `room_snapshot` occupants (explicitly setting `activity: null` when absent or not visible so stale badges clear).
+
+---
+
+## 17. Phase 13 — Capability-Safe Tabletop OS (`.cfcart` `WASM` Cartridges) & Tavern Table Games
+
+### 17.1 Capabilities, Zero Persistence & Canonical `cartridge_sha384`
+
+* `GET /api/v1/info` advertises `"tabletop_wasm"` in `capabilities`.
+* **Zero PostgreSQL Persistence:** Table sessions, PQ-signed state envelopes, and per-seat `ML-KEM-768` private slices live **strictly in RAM** (zero new tables, columns, or Alembic migrations).
+* Scene manifests (`tables[]`) declare optional `Table_<id>` markers (default `"Table_hearth_01"` on all 3 built-in scenes; `"Table_bar_01"` also on `medieval_tavern_2d_v1`). Custom rooms without `tables` remain backwards-compatible and allow `"Table_hearth_01"`.
+* **Canonical `cartridge_sha384`:** Lowercase 96-hex SHA-384 digest of the **`.cfcart` ZIP archive bytes** (`archive_sha384`).
+
+### 17.2 `.cfcart` Package Format & `"campfire"` WASM Host ABI
+
+* **Package Constraints:** ZIP archive `<= 2 MiB` (`2,097,152` B), strictly 3 unique entries (`manifest.json` `<= 16 KiB`, `cartridge.wasm` `<= 2 MiB`, `signature.json` `<= 16 KiB`), zero traversal/symlinks/encryption/ZIP64/multi-disk, CRC-32 verified. Loaders fail closed when `trusted_signer_fp_sha384` is empty unless an explicit untrusted-probe flag is set.
+* **Hybrid PQ Signature:** `signature.json` (`suite="mlkem768-mldsa65-aes256gcm-v1"`, `1984` B pubkey, `3373` B signature) verifies over:
+  * `CARTRIDGE_PACK_SIG_DOMAIN = b"campfire-cartridge-pack-sig-v1|"`
+  * `CARTRIDGE_PACK_SIG_DOMAIN + cartridge_id + "|" + version + "|" + lower(wasm_sha384) + "|" + lower(manifest_sha384)`
+* **Hard Sandbox Caps (Both Native `CampfireWasm` C++20 GDExtension & Web `WasmCartridgeHost`):**
+  * WebAssembly 1.0 MVP binary only: zero WASI/fs/net/clock/threads; `SEC_START` (`8`), `0xFC` bulk memory (`>= 8`), `0xFD` SIMD, and `0xFE` atomics rejected; `memory` max explicitly declared and `<= 256` pages (`16 MiB`).
+  * Per-tick fuel budget: `250,000` ops + `< 4 ms` wall-clock abort (`global.get`/`global.set` targeting reserved `__cf_fuel` rejected in Web instrumentor).
+  * Call stack `128`, operand stack `1024`, draw commands `2048`/tick, SFX cues `8`/tick (`0..5`), `emit_state <= 16,384` B, `draw_text <= 128` B (ASCII/C1 control chars stripped).
+  * Runtime `unload()` / reload securely zeroes and clears `private_slice`, `rng_seed`, and resets `local_seat = -1`.
+* **Exact 10 Host Imports (module `"campfire"` ONLY):** `clear`, `draw_rect`, `draw_circle`, `draw_line`, `draw_text`, `draw_pixel`, `play_sfx`, `emit_state`, `get_private_slice(seat_index, dst_ptr, max_len) -> i32` (returns `0` when `local_seat < 0` or `seat_index != local_seat`), `get_rng_u32(index) -> i32`.
+* **Required Exports:** `memory`, `cf_io_buf`, `cf_io_cap`, `cf_init`, `cf_on_input`, `cf_on_state_sync`, `cf_render`.
+* **First-Party Input Convention:** All 5 signed first-party cartridges (`deck_52`, `liars_dice`, `tavern_chess`, `hearth_battlemap`, `pixel_coaster`) accept `{"action": "click", "type": "click", "x", "y", "seat"}`.
+
+### 17.3 PQ Table Domains & Commit-Reveal RNG (`pqc_tabletop_v1_vectors.json`)
+
+Exact `table_id` case is preserved; UUIDs are lowercased; `|` and control chars are rejected.
+
+* `TABLE_STATE_AAD_PREFIX = b"campfire-table-state-v1|"`
+  * `aad = prefix + lower(channel_id) + "|" + table_id + "|" + cartridge_id + "|" + str(table_epoch) + "|" + str(seq) + "|" + lower(sender_device_id)`
+* `TABLE_STATE_SIG_DOMAIN = b"campfire-table-sig-v1|"` — signs `aad + b"|" + nonce + ciphertext`.
+* `TABLE_SLICE_AAD_PREFIX = b"campfire-table-slice-v1|"`
+  * `aad = prefix + lower(channel_id) + "|" + table_id + "|" + str(table_epoch) + "|" + str(seat_index) + "|" + lower(sender_device_id) + "|" + lower(recipient_device_id)`
+* `TABLE_SLICE_SIG_DOMAIN = b"campfire-table-slice-sig-v1|"` — signs `aad + b"|" + kem_ciphertext + wrapped_slice` (`wrapped_slice = nonce_12B || ciphertext_and_tag`).
+* **Commit-Reveal RNG (`HMAC-SHA384`):**
+  * `RNG_COMMIT_PREFIX = b"campfire-table-rng-commit-v1|"`
+    * `commit_i = HMAC-SHA384(key=salt_32b, msg=prefix + lower(channel_id) + "|" + table_id + "|" + str(round_id) + "|" + str(seat_index) + "|" + seed_32b)`
+  * `RNG_SEED_PREFIX = b"campfire-table-rng-seed-v1|"`
+    * `round_seed = HMAC-SHA384(key=prefix + lower(channel_id) + "|" + table_id + "|" + str(round_id), msg=concat(u8(seat_index) || seed_32b for seat_index asc))`
+  * `derive_rng_u32(round_seed, index)`: big-endian first 4 bytes of `SHA-384(round_seed || u32_be(index))`.
+
+### 17.4 Ephemeral Table Arbitration REST & WS (`/api/v1/channels/{channel_id}/tables`)
+
+All request bodies use `extra="forbid"`. Bots are rejected (`403`).
+
+* `GET /tables`: Returns `{ "channel_id", "tables": list[TableSummaryDict] }` (also hydrated inside `room_snapshot`).
+* `POST /tables/{table_id}/open`: Body `{ "cartridge_id", "cartridge_sha384", "max_seats" (1..8) }` -> seats opener at `0`, monotonic `table_epoch`, initial `seq = -1` (so first envelope uses `seq = 0`). Returns `{ "channel_id", "table" }`. Broadcasts WS `table_session_updated`.
+* `POST /tables/{table_id}/seat`: Body `{ "action": "join"|"leave", "seat_index": 0..7|null }`. Returns `{ "channel_id", "table" }`. On partial leave (table stays open), increments `table_epoch`, clears `latest_envelope` and `slices`, and updates monotonic epoch floor. Broadcasts WS `table_session_updated`.
+* `POST /tables/{table_id}/close`: Host/seated member/staff; purges RAM envelopes & slices. Returns `{ "channel_id", "table" }`. Broadcasts WS `table_session_updated`.
+* `POST /tables/{table_id}/envelope`: Body `{ "table_epoch", "seq", "envelope_kind": "state"|"rng_commit"|"rng_reveal", "nonce_b64" (12B), "ciphertext_b64" (<=32 KiB), "sender_device_id", "sender_sig_b64" (3373B) }`. Verifies active unrevoked device ownership + `TABLE_STATE_SIG_DOMAIN` signature + strict monotonic `seq > table.seq`. Broadcasts WS `table_state_updated`.
+* `POST /tables/{table_id}/slices`: Body `{ "table_epoch", "seat_index" (0..7), "sender_device_id", "envelopes": [{ "recipient_user_id", "recipient_device_id", "kem_ciphertext_b64" (1120B), "wrapped_slice_b64" (<=8 KiB), "sender_sig_b64" (3373B) }] }`. Verifies seated sender/recipient, active unrevoked recipient device, and `TABLE_SLICE_SIG_DOMAIN`. Delivers **strictly** to target `recipient_device_id` via WS `table_private_slice` (never broadcast).
+* `GET /tables/{table_id}/slices?epoch=<n>&device_id=<uuid>`: Returns strictly slices addressed to caller's own active unrevoked `device_id` and currently held seat.
+* Room leave, kick, ban, flip-to-private eviction, `room_finished`, and expired-reservation pruning unseat departed users (bumping `table_epoch` & purging slices if remaining seated, or closing & purging if empty) and broadcast `table_session_updated`.

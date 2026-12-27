@@ -709,6 +709,18 @@ class RoomStateManager:
             occ.booth_id = ""
         return exited
 
+    def _bump_table_epoch_and_purge_slices(
+        self,
+        channel_key: str,
+        table: TableSessionState,
+    ) -> None:
+        table.table_epoch += 1
+        table.slices.clear()
+        table.latest_envelope = None
+        floor_key = (channel_key, table.table_id)
+        if table.table_epoch > self._table_epoch_floors.get(floor_key, 0):
+            self._table_epoch_floors[floor_key] = table.table_epoch
+
     def _remove_user_from_tables(
         self,
         channel_key: str,
@@ -731,8 +743,10 @@ class RoomStateManager:
                 floor_key = (channel_key, table.table_id)
                 if table.table_epoch > self._table_epoch_floors.get(floor_key, 0):
                     self._table_epoch_floors[floor_key] = table.table_epoch
-            elif table.host_user_id == user_key:
-                table.host_user_id = table.seats[min(table.seats.keys())]
+            else:
+                self._bump_table_epoch_and_purge_slices(channel_key, table)
+                if table.host_user_id == user_key:
+                    table.host_user_id = table.seats[min(table.seats.keys())]
             updated.append(table.to_summary_dict())
         return updated
 
@@ -768,8 +782,10 @@ class RoomStateManager:
                     floor_key = (room.channel_id, table.table_id)
                     if table.table_epoch > self._table_epoch_floors.get(floor_key, 0):
                         self._table_epoch_floors[floor_key] = table.table_epoch
-                elif table.host_user_id not in table.seats.values():
-                    table.host_user_id = table.seats[min(table.seats.keys())]
+                else:
+                    self._bump_table_epoch_and_purge_slices(room.channel_id, table)
+                    if table.host_user_id not in table.seats.values():
+                        table.host_user_id = table.seats[min(table.seats.keys())]
                 room.pending_table_updates.append(table.to_summary_dict())
         for uid in list(room.pending_postures.keys()):
             if uid not in room.occupants and uid not in room.reservations:
@@ -2463,8 +2479,10 @@ class RoomStateManager:
                     floor_key = (ckey, table.table_id)
                     if table.table_epoch > self._table_epoch_floors.get(floor_key, 0):
                         self._table_epoch_floors[floor_key] = table.table_epoch
-                elif table.host_user_id == ukey:
-                    table.host_user_id = table.seats[min(table.seats.keys())]
+                else:
+                    self._bump_table_epoch_and_purge_slices(ckey, table)
+                    if table.host_user_id == ukey:
+                        table.host_user_id = table.seats[min(table.seats.keys())]
             return table.to_summary_dict()
 
     async def close_table(

@@ -8,6 +8,7 @@ import hmac
 import json
 import os
 import secrets
+import struct
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -561,7 +562,7 @@ def test_pqc_tabletop_domain_builders_and_rng_vectors() -> None:
     with pytest.raises(ValueError):
         build_table_slice_aad(ch_id, "Table_1", 1, -1, s_dev, r_dev)
 
-    # Commit-reveal RNG canonical HMAC-SHA384 & SHA-384 round seed.
+    # Commit-reveal RNG canonical HMAC-SHA384 commitment & round seed.
     salt = b"\x11" * 32
     seed0 = b"\x22" * 32
     seed1 = b"\x33" * 32
@@ -577,11 +578,10 @@ def test_pqc_tabletop_domain_builders_and_rng_vectors() -> None:
 
     rs_dict = derive_rng_round_seed(ch_id, "Table_Hearth_01", 7, {2: seed1, 0: seed0})
     rs_list = derive_rng_round_seed(ch_id, "Table_Hearth_01", 7, [(0, seed0), (2, seed1)])
-    expected_seed = hashlib.sha384(
-        RNG_SEED_PREFIX
-        + f"{str(ch_id).lower()}|Table_Hearth_01|7|".encode()
-        + seed0
-        + seed1
+    expected_seed = hmac.new(
+        RNG_SEED_PREFIX + f"{str(ch_id).lower()}|Table_Hearth_01|7".encode(),
+        bytes([0]) + seed0 + bytes([2]) + seed1,
+        hashlib.sha384,
     ).digest()
     assert rs_dict == expected_seed
     assert rs_list == expected_seed
@@ -592,6 +592,93 @@ def test_pqc_tabletop_domain_builders_and_rng_vectors() -> None:
         derive_rng_round_seed(ch_id, "Table_Hearth_01", 0, {})
     with pytest.raises(ValueError):
         derive_rng_round_seed(ch_id, "Table_Hearth_01", 0, [(0, seed0), (0, seed1)])
+
+
+def test_pqc_tabletop_v1_vectors_parity() -> None:
+    vec_path = (
+        Path(__file__).resolve().parents[2]
+        / "campfire-sdk"
+        / "vectors"
+        / "pqc_tabletop_v1_vectors.json"
+    )
+    if not vec_path.is_file():
+        pytest.skip(f"Shared SDK vector file not present: {vec_path}")
+
+    vec = json.loads(vec_path.read_text(encoding="utf-8"))
+
+    consts = vec["constants"]
+    assert consts["cartridge_pack_sig_domain_utf8"].encode() == CARTRIDGE_PACK_SIG_DOMAIN
+    assert consts["table_state_aad_prefix_utf8"].encode() == TABLE_STATE_AAD_PREFIX
+    assert consts["table_state_sig_domain_utf8"].encode() == TABLE_STATE_SIG_DOMAIN
+    assert consts["table_slice_aad_prefix_utf8"].encode() == TABLE_SLICE_AAD_PREFIX
+    assert consts["table_slice_sig_domain_utf8"].encode() == TABLE_SLICE_SIG_DOMAIN
+    assert consts["rng_commit_prefix_utf8"].encode() == RNG_COMMIT_PREFIX
+    assert consts["rng_seed_prefix_utf8"].encode() == RNG_SEED_PREFIX
+
+    pack = vec["cartridge_pack_sig_payload"]
+    got_pack = build_cartridge_pack_sig_payload(
+        pack["cartridge_id"],
+        pack["version"],
+        pack["wasm_sha384"],
+        pack["manifest_sha384"],
+    )
+    assert got_pack.decode("utf-8") == pack["expected_utf8"]
+    assert got_pack.hex() == pack["expected_hex"]
+
+    state = vec["table_state_aad"]
+    got_state = build_table_state_aad(
+        state["channel_id"],
+        state["table_id"],
+        state["cartridge_id"],
+        state["table_epoch"],
+        state["seq"],
+        state["sender_device_id"],
+    )
+    assert got_state.decode("utf-8") == state["expected_utf8"]
+    assert got_state.hex() == state["expected_hex"]
+
+    slc = vec["table_slice_aad"]
+    got_slice = build_table_slice_aad(
+        slc["channel_id"],
+        slc["table_id"],
+        slc["table_epoch"],
+        slc["seat_index"],
+        slc["sender_device_id"],
+        slc["recipient_device_id"],
+    )
+    assert got_slice.decode("utf-8") == slc["expected_utf8"]
+    assert got_slice.hex() == slc["expected_hex"]
+
+    rc = vec["rng_commit"]
+    got_commit = compute_rng_commit(
+        rc["channel_id"],
+        rc["table_id"],
+        rc["round_id"],
+        rc["seat_index"],
+        bytes.fromhex(rc["salt_32b_hex"]),
+        bytes.fromhex(rc["seed_32b_hex"]),
+    )
+    assert got_commit.hex() == rc["expected_hex"]
+
+    rs = vec["rng_round_seed"]
+    unordered = [
+        (entry["seat_index"], bytes.fromhex(entry["seed_32b_hex"]))
+        for entry in rs["seat_seeds_unordered"]
+    ]
+    got_seed = derive_rng_round_seed(
+        rs["channel_id"],
+        rs["table_id"],
+        rs["round_id"],
+        unordered,
+    )
+    assert got_seed.hex() == rs["expected_hex"]
+
+    for idx_str, expected_u32 in rs["expected_u32"].items():
+        idx = int(idx_str)
+        got_u32 = struct.unpack(
+            ">I", hashlib.sha384(got_seed + struct.pack(">I", idx)).digest()[:4]
+        )[0]
+        assert got_u32 == expected_u32
 
 
 # ---------------------------------------------------------------------------
@@ -1213,3 +1300,173 @@ def test_table_cleanup_on_leave_kick_flip_private_and_expiry(tmp_path: Path) -> 
             headers=_bearer(owner["token"]),
         ).json()["table"]
         assert t7["table_epoch"] > t6["table_epoch"]
+
+
+def test_table_epoch_bumped_and_slices_purged_on_partial_leave_and_kick(
+    tmp_path: Path,
+) -> None:
+    app, engine, ws_hub, _lk, room_state, _reg = _make_test_env(tmp_path)
+
+    def _upload_slice(
+        client: TestClient,
+        ch_id: str,
+        sender: dict[str, Any],
+        recipient: dict[str, Any],
+        epoch: int,
+        seat_index: int,
+        payload: bytes,
+    ) -> Any:
+        kem_ct, _ss = kem_encapsulate(recipient["kem_kp"].public_key)
+        sig = _sign_table_slice(
+            sender,
+            ch_id,
+            "Table_hearth_01",
+            epoch,
+            seat_index,
+            recipient["device_id"],
+            kem_ct,
+            payload,
+        )
+        return client.post(
+            f"/api/v1/channels/{ch_id}/tables/Table_hearth_01/slices",
+            json={
+                "table_epoch": epoch,
+                "seat_index": seat_index,
+                "sender_device_id": str(sender["device_id"]),
+                "envelopes": [
+                    {
+                        "recipient_user_id": recipient["user_id"],
+                        "recipient_device_id": str(recipient["device_id"]),
+                        "kem_ciphertext_b64": _b64(kem_ct),
+                        "wrapped_slice_b64": _b64(payload),
+                        "sender_sig_b64": _b64(sig),
+                    }
+                ],
+            },
+            headers=_bearer(sender["token"]),
+        )
+
+    with TestClient(app) as client:
+        alice = _register_user(client, "alice")
+        bob = _register_user(client, "bob")
+        _promote_role(engine, alice["user_id"], "owner")
+        ch_id = _create_campfire(client, alice["token"])
+
+        assert client.post(
+            f"/api/v1/channels/{ch_id}/join", headers=_bearer(alice["token"])
+        ).status_code == 200
+        assert client.post(
+            f"/api/v1/channels/{ch_id}/join", headers=_bearer(bob["token"])
+        ).status_code == 200
+
+        opened = client.post(
+            f"/api/v1/channels/{ch_id}/tables/Table_hearth_01/open",
+            json={"cartridge_id": "poker_v1", "cartridge_sha384": "e" * 96, "max_seats": 4},
+            headers=_bearer(alice["token"]),
+        ).json()["table"]
+        ep1 = opened["table_epoch"]
+        assert (
+            client.post(
+                f"/api/v1/channels/{ch_id}/tables/Table_hearth_01/seat",
+                json={"action": "join", "seat_index": 1},
+                headers=_bearer(bob["token"]),
+            ).status_code
+            == 200
+        )
+
+        # Upload slices for both A (seat 0) and B (seat 1).
+        assert _upload_slice(client, ch_id, alice, alice, ep1, 0, b"alice-ep1").status_code == 201
+        assert _upload_slice(client, ch_id, alice, bob, ep1, 1, b"bob-ep1").status_code == 201
+        table_obj = room_state._rooms[ch_id.lower()].tables["Table_hearth_01"]
+        assert len(table_obj.slices) == 2
+
+        # B leaves seat -> table stays open with A, epoch increments, slices purged.
+        leave_res = client.post(
+            f"/api/v1/channels/{ch_id}/tables/Table_hearth_01/seat",
+            json={"action": "leave", "seat_index": 1},
+            headers=_bearer(bob["token"]),
+        )
+        assert leave_res.status_code == 200
+        ep2 = leave_res.json()["table"]["table_epoch"]
+        assert leave_res.json()["table"]["open"] is True
+        assert ep2 > ep1
+        assert table_obj.slices == {}
+        assert room_state._table_epoch_floors[(ch_id.lower(), "Table_hearth_01")] == ep2
+
+        # Stale epoch upload rejected 409 & stale slice read returns empty.
+        assert _upload_slice(client, ch_id, alice, alice, ep1, 0, b"stale-ep1").status_code == 409
+        assert (
+            client.get(
+                f"/api/v1/channels/{ch_id}/tables/Table_hearth_01/slices",
+                params={"epoch": ep1, "device_id": str(alice["device_id"])},
+                headers=_bearer(alice["token"]),
+            ).json()
+            == []
+        )
+
+        # Re-seat B, upload slices for both A and B at ep2.
+        assert (
+            client.post(
+                f"/api/v1/channels/{ch_id}/tables/Table_hearth_01/seat",
+                json={"action": "join", "seat_index": 1},
+                headers=_bearer(bob["token"]),
+            ).status_code
+            == 200
+        )
+        assert _upload_slice(client, ch_id, alice, alice, ep2, 0, b"alice-ep2").status_code == 201
+        assert _upload_slice(client, ch_id, alice, bob, ep2, 1, b"bob-ep2").status_code == 201
+        assert len(table_obj.slices) == 2
+
+        # Kick B from room -> table stays open with A, epoch increments again, slices purged.
+        ws_hub.events.clear()
+        kick_res = client.post(
+            f"/api/v1/channels/{ch_id}/moderation/kick",
+            json={"target_user_id": bob["user_id"], "ban": False},
+            headers=_bearer(alice["token"]),
+        )
+        assert kick_res.status_code == 200
+        ep3 = table_obj.table_epoch
+        assert ep3 > ep2
+        assert table_obj.open is True
+        assert table_obj.seats == {0: alice["user_id"].lower()}
+        assert table_obj.slices == {}
+        assert room_state._table_epoch_floors[(ch_id.lower(), "Table_hearth_01")] == ep3
+        assert any(
+            e[1] == "table_session_updated"
+            and e[2]["table"]["open"] is True
+            and e[2]["table"]["table_epoch"] == ep3
+            for e in ws_hub.events
+        )
+
+        # Stale ep2 upload rejected 409.
+        assert _upload_slice(client, ch_id, alice, alice, ep2, 0, b"stale-ep2").status_code == 409
+
+        # B banned from room while seated -> epoch increments again & slices purged.
+        carol = _register_user(client, "carol")
+        assert client.post(
+            f"/api/v1/channels/{ch_id}/join", headers=_bearer(carol["token"])
+        ).status_code == 200
+        assert (
+            client.post(
+                f"/api/v1/channels/{ch_id}/tables/Table_hearth_01/seat",
+                json={"action": "join", "seat_index": 1},
+                headers=_bearer(carol["token"]),
+            ).status_code
+            == 200
+        )
+        assert _upload_slice(client, ch_id, alice, alice, ep3, 0, b"alice-ep3").status_code == 201
+        assert _upload_slice(client, ch_id, alice, carol, ep3, 1, b"carol-ep3").status_code == 201
+        assert len(table_obj.slices) == 2
+
+        ban_res = client.post(
+            f"/api/v1/channels/{ch_id}/moderation/kick",
+            json={"target_user_id": carol["user_id"], "ban": True},
+            headers=_bearer(alice["token"]),
+        )
+        assert ban_res.status_code == 200
+        ep4 = table_obj.table_epoch
+        assert ep4 > ep3
+        assert table_obj.open is True
+        assert table_obj.seats == {0: alice["user_id"].lower()}
+        assert table_obj.slices == {}
+        assert room_state._table_epoch_floors[(ch_id.lower(), "Table_hearth_01")] == ep4

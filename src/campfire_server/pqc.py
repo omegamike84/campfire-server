@@ -1752,7 +1752,11 @@ def derive_rng_round_seed(
     round_id: int,
     seat_seeds: dict[int, bytes] | list[tuple[int, bytes]],
 ) -> bytes:
-    """Derive canonical SHA-384 round seed from revealed seat seeds sorted by ``seat_index``."""
+    """Derive canonical HMAC-SHA384 round seed from revealed seat seeds sorted by ``seat_index``.
+
+    ``HMAC-SHA384(key=RNG_SEED_PREFIX + lower(channel_id)|table_id|round_id,
+    msg=concat(u8(seat_index) + seed_32b for seat_index asc))``
+    """
     if isinstance(round_id, bool) or not isinstance(round_id, int) or round_id < 0:
         raise ValueError(f"round_id must be >= 0, got {round_id}")
     cid = _validate_table_field(str(channel_id), "channel_id", lowercase=True)
@@ -1772,12 +1776,9 @@ def derive_rng_round_seed(
         seen_seats.add(seat_idx)
         validated.append((seat_idx, bytes(seed)))
     validated.sort(key=lambda pair: pair[0])
-    hasher = hashlib.sha384()
-    hasher.update(RNG_SEED_PREFIX)
-    hasher.update(f"{cid}|{tid}|{round_id}|".encode())
-    for _, seed_bytes in validated:
-        hasher.update(seed_bytes)
-    return hasher.digest()
+    key = RNG_SEED_PREFIX + f"{cid}|{tid}|{round_id}".encode()
+    msg = b"".join(bytes([seat_idx]) + seed_bytes for seat_idx, seed_bytes in validated)
+    return hmac.new(key, msg, hashlib.sha384).digest()
 
 
 # ---------------------------------------------------------------------------
