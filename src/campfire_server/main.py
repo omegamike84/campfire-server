@@ -906,6 +906,7 @@ def create_app(
             "webpush_wakeup",
             "hearth_traces",
             "archive_import",
+            "sidecar_bridges",
         ):
             if cap not in caps:
                 caps.append(cap)

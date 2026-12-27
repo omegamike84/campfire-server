@@ -45,8 +45,9 @@ from campfire_server.routers.channels import (
     _channel_to_public,
     _load_channel_ai_agents_map,
     _load_channel_bots_map,
+    _load_channel_bridges_map,
 )
-from campfire_server.routers.schemas import AiAgentBadgePublic
+from campfire_server.routers.schemas import AiAgentBadgePublic, BridgeBadgePublic
 from campfire_server.security.deps import (
     AuthContext,
     ensure_not_bot,
@@ -1004,7 +1005,13 @@ async def update_ai_agent(
     agent_public = _agent_to_admin_public(bot, ai_cfg, granted_channel_ids)
 
     channel_broadcasts: list[
-        tuple[Channel, set[str] | None, list[str], list[AiAgentBadgePublic]]
+        tuple[
+            Channel,
+            set[str] | None,
+            list[str],
+            list[AiAgentBadgePublic],
+            list[BridgeBadgePublic],
+        ]
     ] = []
     if granted_channel_ids:
         channels = list(
@@ -1014,20 +1021,30 @@ async def update_ai_agent(
         )
         bots_map = await _load_channel_bots_map(db, granted_channel_ids)
         ai_map = await _load_channel_ai_agents_map(db, granted_channel_ids)
+        bridges_map = await _load_channel_bridges_map(db, granted_channel_ids)
         for ch in channels:
             members = await _channel_target_members(db, ch)
-            channel_broadcasts.append((ch, members, bots_map.get(ch.id, []), ai_map.get(ch.id, [])))
+            channel_broadcasts.append(
+                (
+                    ch,
+                    members,
+                    bots_map.get(ch.id, []),
+                    ai_map.get(ch.id, []),
+                    bridges_map.get(ch.id, []),
+                )
+            )
     await db.close()
 
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
     room_state = getattr(request.app.state, "room_state", None)
     if ws_hub is not None and channel_broadcasts:
-        for ch, target_members, bot_names, ai_badges in channel_broadcasts:
+        for ch, target_members, bot_names, ai_badges, bridges in channel_broadcasts:
             ch_public = _channel_to_public(
                 ch,
                 occupant_count=room_state.occupancy_count(ch.id) if room_state is not None else 0,
                 bot_names=bot_names,
                 ai_agents=ai_badges,
+                active_bridges=bridges,
             )
             await ws_hub.broadcast_channel(
                 ch.id,
@@ -1128,15 +1145,30 @@ async def delete_ai_agent(
     await db.commit()
 
     channel_broadcasts: list[
-        tuple[Channel, set[str] | None, list[str], list[AiAgentBadgePublic]]
+        tuple[
+            Channel,
+            set[str] | None,
+            list[str],
+            list[AiAgentBadgePublic],
+            list[BridgeBadgePublic],
+        ]
     ] = []
     affected_ids = [ch.id for ch in affected_channels]
     bots_map = await _load_channel_bots_map(db, affected_ids)
     ai_map = await _load_channel_ai_agents_map(db, affected_ids)
+    bridges_map = await _load_channel_bridges_map(db, affected_ids)
     for ch in affected_channels:
         ch.cek_rotation_pending = True
         members = await _channel_target_members(db, ch)
-        channel_broadcasts.append((ch, members, bots_map.get(ch.id, []), ai_map.get(ch.id, [])))
+        channel_broadcasts.append(
+            (
+                ch,
+                members,
+                bots_map.get(ch.id, []),
+                ai_map.get(ch.id, []),
+                bridges_map.get(ch.id, []),
+            )
+        )
     await db.close()
 
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
@@ -1144,12 +1176,13 @@ async def delete_ai_agent(
     if ws_hub is not None:
         ws_hub.clear_bot_channels(bot_id)
         await ws_hub.disconnect_user(bot_id, code=4401, reason="ai_agent_deleted")
-        for ch, target_members, bot_names, ai_badges in channel_broadcasts:
+        for ch, target_members, bot_names, ai_badges, bridges in channel_broadcasts:
             ch_public = _channel_to_public(
                 ch,
                 occupant_count=room_state.occupancy_count(ch.id) if room_state is not None else 0,
                 bot_names=bot_names,
                 ai_agents=ai_badges,
+                active_bridges=bridges,
             )
             await ws_hub.broadcast_channel(
                 ch.id,

@@ -20,6 +20,7 @@ from campfire_server.db.models import (
     AiAgentConfig,
     Attachment,
     BotChannelGrant,
+    BridgeBotConfig,
     Channel,
     ChannelFederationPeer,
     ChannelKeyEnvelope,
@@ -61,6 +62,7 @@ from campfire_server.rooms.state import RoomStateManager
 from campfire_server.routers.friends import ensure_dm_not_blocked
 from campfire_server.routers.schemas import (
     AiAgentBadgePublic,
+    BridgeBadgePublic,
     ChannelType,
     FederationAccessType,
     RoleType,
@@ -115,6 +117,7 @@ class ChannelPublic(BaseModel):
     bot_count: int = 0
     bot_names: list[str] = Field(default_factory=list)
     ai_agents: list[AiAgentBadgePublic] = Field(default_factory=list)
+    active_bridges: list[BridgeBadgePublic] = Field(default_factory=list)
     ember_warmth: float = 0.0
     ember_tier: str = "cold"
     created_at: datetime
@@ -321,15 +324,59 @@ async def _load_channel_ai_agents_map(
     return mapping
 
 
+async def _load_channel_bridges_map(
+    db: AsyncSession,
+    channel_ids: list[UUID],
+) -> dict[UUID, list[BridgeBadgePublic]]:
+    """Return active, non-banned bridge bot badge metadata granted to each channel."""
+    if not channel_ids:
+        return {}
+    rows = (
+        await db.execute(
+            select(
+                BotChannelGrant.channel_id,
+                User.id,
+                User.username,
+                User.display_name,
+                BridgeBotConfig.network,
+                BridgeBotConfig.network_label,
+            )
+            .join(User, User.id == BotChannelGrant.bot_user_id)
+            .join(BridgeBotConfig, BridgeBotConfig.bot_user_id == User.id)
+            .where(
+                BotChannelGrant.channel_id.in_(channel_ids),
+                User.is_bot.is_(True),
+                User.status == "active",
+                User.is_banned.is_(False),
+            )
+            .order_by(User.display_name.asc(), User.username.asc())
+        )
+    ).all()
+    mapping: dict[UUID, list[BridgeBadgePublic]] = {}
+    for ch_id, bot_uid, username, display_name, network, network_label in rows:
+        mapping.setdefault(ch_id, []).append(
+            BridgeBadgePublic(
+                bot_user_id=bot_uid,
+                username=username,
+                display_name=display_name,
+                network=network,  # type: ignore[arg-type]
+                network_label=network_label,
+            )
+        )
+    return mapping
+
+
 def _channel_to_public(
     row: Channel,
     *,
     occupant_count: int = 0,
     bot_names: list[str] | None = None,
     ai_agents: list[AiAgentBadgePublic] | None = None,
+    active_bridges: list[BridgeBadgePublic] | None = None,
 ) -> ChannelPublic:
     names = list(bot_names) if bot_names else []
     badges = list(ai_agents) if ai_agents else []
+    bridges = list(active_bridges) if active_bridges else []
     from campfire_server.routers.traces import compute_decayed_ember_warmth
 
     warmth, tier = compute_decayed_ember_warmth(
@@ -360,6 +407,7 @@ def _channel_to_public(
         bot_count=len(names),
         bot_names=names,
         ai_agents=badges,
+        active_bridges=bridges,
         ember_warmth=warmth,
         ember_tier=tier,
         created_at=row.created_at,
@@ -483,6 +531,7 @@ async def list_channels(
     row_ids = [row.id for row in rows]
     bots_by_channel = await _load_channel_bots_map(db, row_ids)
     ai_agents_by_channel = await _load_channel_ai_agents_map(db, row_ids)
+    bridges_by_channel = await _load_channel_bridges_map(db, row_ids)
     room_state = getattr(request.app.state, "room_state", None)
     return [
         _channel_to_public(
@@ -490,6 +539,7 @@ async def list_channels(
             occupant_count=room_state.occupancy_count(row.id) if room_state is not None else 0,
             bot_names=bots_by_channel.get(row.id),
             ai_agents=ai_agents_by_channel.get(row.id),
+            active_bridges=bridges_by_channel.get(row.id),
         )
         for row in rows
     ]
@@ -526,12 +576,14 @@ async def get_channel(
     )
     bots_by_channel = await _load_channel_bots_map(db, [channel.id])
     ai_agents_by_channel = await _load_channel_ai_agents_map(db, [channel.id])
+    bridges_by_channel = await _load_channel_bridges_map(db, [channel.id])
     room_state = getattr(request.app.state, "room_state", None)
     return _channel_to_public(
         channel,
         occupant_count=room_state.occupancy_count(channel.id) if room_state is not None else 0,
         bot_names=bots_by_channel.get(channel.id),
         ai_agents=ai_agents_by_channel.get(channel.id),
+        active_bridges=bridges_by_channel.get(channel.id),
     )
 
 
@@ -838,11 +890,13 @@ async def update_channel(
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
     bots_by_channel = await _load_channel_bots_map(db, [ch_id])
     ai_agents_by_channel = await _load_channel_ai_agents_map(db, [ch_id])
+    bridges_by_channel = await _load_channel_bridges_map(db, [ch_id])
     ch_public = _channel_to_public(
         channel,
         occupant_count=room_state.occupancy_count(ch_id) if room_state is not None else 0,
         bot_names=bots_by_channel.get(ch_id),
         ai_agents=ai_agents_by_channel.get(ch_id),
+        active_bridges=bridges_by_channel.get(ch_id),
     )
     # Release DB connection before LiveKit RPCs and WS broadcasts.
     await db.close()

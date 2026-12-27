@@ -1224,6 +1224,37 @@ class AiAgentConfig(Base):
     )
 
 
+class BridgeBotConfig(Base):
+    """Opt-in external bridge metadata bound 1:1 to a ``users(is_bot=true)`` row."""
+
+    __tablename__ = "bridge_bot_configs"
+    __table_args__ = (
+        CheckConstraint(
+            "network IN ('matrix','xmpp','discord','irc')",
+            name="bridge_network_valid",
+        ),
+    )
+
+    bot_user_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    network: Mapped[str] = mapped_column(String(24), nullable=False)
+    network_label: Mapped[str] = mapped_column(String(48), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=_utcnow,
+        server_default=func.now(),
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=_utcnow,
+        onupdate=_utcnow,
+        server_default=func.now(),
+    )
+
+
 class AiMemoryRequest(Base):
     """Per-user AI memory view/forget requests and automated ban-purge queue."""
 

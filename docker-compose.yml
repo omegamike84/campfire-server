@@ -194,6 +194,47 @@ services:
     networks:
       - edge_net
 
+  bridge:
+    # Opt-in Phase 10 Wave 5 sidecar bridge (disabled by default; enable with --profile bridge)
+    profiles: ["bridge"]
+    image: ${CAMPFIRE_BRIDGE_IMAGE:-ghcr.io/campfire/campfire-bridge:latest}
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:noexec,nosuid,nodev
+    mem_limit: 512m
+    cpus: 1.0
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    environment:
+      CAMPFIRE_SERVER_URL: ${CAMPFIRE_BRIDGE_SERVER_URL:-https://${CAMPFIRE_DOMAIN}}
+      CAMPFIRE_BRIDGE_CONFIG: /config/bridge.json
+      CAMPFIRE_BRIDGE_DATA_DIR: /data
+      CAMPFIRE_BRIDGE_MATRIX_BOT_TOKEN: ${CAMPFIRE_BRIDGE_MATRIX_BOT_TOKEN:-}
+      CAMPFIRE_BRIDGE_XMPP_BOT_TOKEN: ${CAMPFIRE_BRIDGE_XMPP_BOT_TOKEN:-}
+      CAMPFIRE_BRIDGE_DISCORD_BOT_TOKEN: ${CAMPFIRE_BRIDGE_DISCORD_BOT_TOKEN:-}
+      CAMPFIRE_BRIDGE_IRC_BOT_TOKEN: ${CAMPFIRE_BRIDGE_IRC_BOT_TOKEN:-}
+      MATRIX_ACCESS_TOKEN: ${MATRIX_ACCESS_TOKEN:-}
+      XMPP_PASSWORD: ${XMPP_PASSWORD:-}
+      DISCORD_BOT_TOKEN: ${DISCORD_BOT_TOKEN:-}
+      IRC_SASL_PASSWORD: ${IRC_SASL_PASSWORD:-}
+      CAMPFIRE_LOG_LEVEL: ${CAMPFIRE_LOG_LEVEL:-INFO}
+    volumes:
+      - campfire_bridge_data:/data
+      - ${CAMPFIRE_BRIDGE_CONFIG_FILE:-./bridge.config.example.json}:/config/bridge.json:ro
+    depends_on:
+      caddy:
+        condition: service_started
+      api:
+        condition: service_healthy
+    networks:
+      - edge_net
+
 networks:
   edge_net:
     driver: bridge
@@ -210,3 +251,4 @@ volumes:
   campfire_api_data:
   campfire_pg_data:
   campfire_companion_data:
+  campfire_bridge_data:

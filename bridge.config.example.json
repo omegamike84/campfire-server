@@ -1,0 +1,64 @@
+{
+  "server_url": "https://camp.example.com",
+  "state_dir": "/data",
+  "bridges": [
+    {
+      "network": "matrix",
+      "label": "Matrix",
+      "enabled": false,
+      "campfire_bot_token_env": "CAMPFIRE_BRIDGE_MATRIX_BOT_TOKEN",
+      "homeserver_url": "https://matrix.example.com",
+      "access_token_env": "MATRIX_ACCESS_TOKEN",
+      "mappings": [
+        {
+          "campfire_channel_id": "00000000-0000-0000-0000-000000000000",
+          "remote_room_id": "!example:matrix.example.com"
+        }
+      ]
+    },
+    {
+      "network": "xmpp",
+      "label": "XMPP",
+      "enabled": false,
+      "campfire_bot_token_env": "CAMPFIRE_BRIDGE_XMPP_BOT_TOKEN",
+      "jid": "campfire-bridge@xmpp.example.com",
+      "password_env": "XMPP_PASSWORD",
+      "mappings": [
+        {
+          "campfire_channel_id": "00000000-0000-0000-0000-000000000000",
+          "remote_room_jid": "campfire@conference.xmpp.example.com"
+        }
+      ]
+    },
+    {
+      "network": "discord",
+      "label": "Discord",
+      "enabled": false,
+      "campfire_bot_token_env": "CAMPFIRE_BRIDGE_DISCORD_BOT_TOKEN",
+      "discord_token_env": "DISCORD_BOT_TOKEN",
+      "mappings": [
+        {
+          "campfire_channel_id": "00000000-0000-0000-0000-000000000000",
+          "remote_channel_id": "000000000000000000"
+        }
+      ]
+    },
+    {
+      "network": "irc",
+      "label": "IRC",
+      "enabled": false,
+      "campfire_bot_token_env": "CAMPFIRE_BRIDGE_IRC_BOT_TOKEN",
+      "host": "irc.example.com",
+      "port": 6697,
+      "tls": true,
+      "nick": "campfire-bridge",
+      "sasl_password_env": "IRC_SASL_PASSWORD",
+      "mappings": [
+        {
+          "campfire_channel_id": "00000000-0000-0000-0000-000000000000",
+          "remote_channel": "#campfire"
+        }
+      ]
+    }
+  ]
+}

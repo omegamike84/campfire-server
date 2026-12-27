@@ -24,6 +24,19 @@ class AiAgentBadgePublic(BaseModel):
     provider_label: str
 
 
+BridgeNetworkType = Literal["matrix", "xmpp", "discord", "irc"]
+
+
+class BridgeBadgePublic(BaseModel):
+    """Non-secret badge metadata identifying a sidecar bridge bot in UI surfaces."""
+
+    bot_user_id: UUID
+    username: str
+    display_name: str
+    network: BridgeNetworkType
+    network_label: str
+
+
 class UserPublic(BaseModel):
     """Non-secret user profile returned on auth endpoints."""
 
