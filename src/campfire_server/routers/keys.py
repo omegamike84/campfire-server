@@ -8,7 +8,7 @@ from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import func, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -19,6 +19,7 @@ from campfire_server.db.models import (
     ChannelMember,
     FederatedGuestGrant,
     ModerationLog,
+    PushSubscription,
     Session,
     User,
     UserIdentityKey,
@@ -267,6 +268,12 @@ async def _revoke_device_row(
         .values(revoked_at=now)
     )
     sessions_revoked = int(sess_res.rowcount or 0)
+    await db.execute(
+        delete(PushSubscription).where(
+            PushSubscription.user_id == target_user_id,
+            PushSubscription.device_id == device_id,
+        )
+    )
 
     cfg: Settings = request.app.state.settings
     notes_enc = (

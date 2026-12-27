@@ -614,6 +614,19 @@ async def ring_dm_call(
             "dm_call_ring",
             DmCallManager.to_public_dict(call),
         )
+    session_factory = getattr(request.app.state, "db_session_factory", None)
+    callee_ids = [uid for uid in local_member_ids if uid != auth.user.id]
+    if session_factory is not None and callee_ids:
+        from campfire_server.security.webpush import dispatch_push_wakeups
+
+        await dispatch_push_wakeups(
+            request.app.state,
+            session_factory,
+            target_user_ids=callee_ids,
+            channel_id=dm_id,
+            trigger_kind="dm_call",
+            actor_user_id=auth.user.id,
+        )
     return _to_state_public(call)
 
 

@@ -49,6 +49,7 @@ from campfire_server.db.models import (
     FederationDirectoryCard,
     FederationDmOutbox,
     FederationReplayNonce,
+    HearthSpark,
     PasswordResetToken,
     RecoveryResetChallenge,
     ServerSettings,
@@ -103,6 +104,7 @@ from campfire_server.routers import (
     emojis,
     federation,
     friends,
+    hearth,
     invites,
     jukebox,
     keys,
@@ -297,6 +299,7 @@ async def run_maintenance_sweep(
     federation_nonces_deleted = 0
     federation_outbox_deleted = 0
     directory_cards_deleted = 0
+    expired_sparks_deleted = 0
     orphan_attachments_deleted = 0
     outbox_delivered_cutoff = now - timedelta(days=7)
     outbox_failed_cutoff = now - timedelta(days=30)
@@ -350,6 +353,11 @@ async def run_maintenance_sweep(
             )
             await db.commit()
             directory_cards_deleted = int(dir_res.rowcount or 0)
+            spark_res = await db.execute(
+                delete(HearthSpark).where(HearthSpark.expires_at <= now)
+            )
+            await db.commit()
+            expired_sparks_deleted = int(spark_res.rowcount or 0)
         federation_outbox_deleted = await _batch_delete_by_pk(
             session_factory,
             FederationDmOutbox,
@@ -409,6 +417,7 @@ async def run_maintenance_sweep(
         "federation_nonces_deleted": federation_nonces_deleted,
         "federation_outbox_deleted": federation_outbox_deleted,
         "directory_cards_deleted": directory_cards_deleted,
+        "expired_sparks_deleted": expired_sparks_deleted,
         "orphan_attachments_deleted": orphan_attachments_deleted,
         "rooms_pruned": rooms_pruned,
     }
@@ -818,6 +827,7 @@ def create_app(
     app.state.room_manifests = room_manifests or RoomManifestRegistry(cfg.room_manifests_dir)
     app.state.room_state = room_state or RoomStateManager()
     app.state.dm_calls = dm_calls_manager or DmCallManager()
+    app.state.campfire_lit_state = hearth.CampfireLitTracker()
     app.state.ws_hub = ws_hub or AppWsHub()
     app.state.livekit_service = livekit_service or LiveKitService(cfg)
     app.state.federation_client = federation_client or HttpFederationClient()
@@ -860,6 +870,8 @@ def create_app(
             "group_dms_e2ee",
             "room_toys",
             "ai_agents_opt_in",
+            "hearth_rituals",
+            "webpush_wakeup",
         ):
             if cap not in caps:
                 caps.append(cap)
@@ -1074,6 +1086,7 @@ def create_app(
     app.include_router(admin.router)
     app.include_router(federation.router)
     app.include_router(discovery.router)
+    app.include_router(hearth.router)
 
     if cfg.dev_mode:
 

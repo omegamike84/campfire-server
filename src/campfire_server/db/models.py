@@ -1450,3 +1450,127 @@ class FederationDirectoryCard(Base):
     fetched_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
     )
+
+
+# ---------------------------------------------------------------------------
+# Phase 10 Wave 2: Hearth Gathering Rituals & Zero-Metadata WebPush/UnifiedPush
+# ---------------------------------------------------------------------------
+
+
+class HearthSpark(Base):
+    """Ephemeral 'heading to the fire' signal with optional E2EE note bundle."""
+
+    __tablename__ = "hearth_sparks"
+    __table_args__ = (
+        CheckConstraint("eta_minutes BETWEEN 0 AND 120", name="eta_minutes_bounds"),
+        CheckConstraint("epoch IS NULL OR epoch >= 1", name="epoch_positive"),
+        UniqueConstraint("user_id", name="uq_hearth_sparks_user_id"),
+        Index("ix_hearth_sparks_expires_at", "expires_at"),
+        Index("ix_hearth_sparks_channel_id", "channel_id"),
+    )
+
+    id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
+    user_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    channel_id: Mapped[UUID | None] = mapped_column(
+        _UUID, ForeignKey("channels.id", ondelete="CASCADE"), nullable=True
+    )
+    eta_minutes: Mapped[int] = mapped_column(Integer, nullable=False)
+    epoch: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    sender_device_id: Mapped[UUID | None] = mapped_column(_UUID, nullable=True)
+    note_nonce: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    note_ciphertext: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    sender_sig: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class PushSubscription(Base):
+    """WebPush (RFC 8291/8292) or plain UnifiedPush opaque-wakeup endpoint."""
+
+    __tablename__ = "push_subscriptions"
+    __table_args__ = (
+        CheckConstraint("kind IN ('webpush','unifiedpush')", name="kind_valid"),
+        UniqueConstraint(
+            "user_id",
+            "endpoint_url",
+            name="uq_push_subscriptions_user_id_endpoint_url",
+        ),
+        Index("ix_push_subscriptions_user_id", "user_id"),
+        Index("ix_push_subscriptions_user_id_device_id", "user_id", "device_id"),
+    )
+
+    id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
+    user_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    device_id: Mapped[UUID | None] = mapped_column(_UUID, nullable=True)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    endpoint_url: Mapped[str] = mapped_column(String(1024), nullable=False)
+    p256dh_b64: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    auth_b64: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class UserNotificationPreferences(Base):
+    """Opt-in per-user push wakeup preferences and quiet-hours window (UTC minutes)."""
+
+    __tablename__ = "user_notification_preferences"
+    __table_args__ = (
+        CheckConstraint(
+            "campfire_lit_threshold BETWEEN 2 AND 16",
+            name="campfire_lit_threshold_bounds",
+        ),
+        CheckConstraint(
+            "quiet_hours_start_min BETWEEN 0 AND 1439",
+            name="quiet_hours_start_min_bounds",
+        ),
+        CheckConstraint(
+            "quiet_hours_end_min BETWEEN 0 AND 1439",
+            name="quiet_hours_end_min_bounds",
+        ),
+    )
+
+    user_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    push_enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    notify_sparks: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=text("true")
+    )
+    notify_campfire_lit: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=text("true")
+    )
+    notify_dm_messages: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=text("true")
+    )
+    notify_dm_calls: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=text("true")
+    )
+    campfire_lit_threshold: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=2, server_default=text("2")
+    )
+    quiet_hours_enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    quiet_hours_start_min: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1380, server_default=text("1380")
+    )
+    quiet_hours_end_min: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=420, server_default=text("420")
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=_utcnow,
+        onupdate=_utcnow,
+        server_default=func.now(),
+    )

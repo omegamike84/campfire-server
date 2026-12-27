@@ -32,8 +32,10 @@ from campfire_server.db.models import (
     CustomAvatarAsset,
     CustomJukeboxTrack,
     CustomRoom,
+    HearthSpark,
     ModerationLog,
     PasswordResetToken,
+    PushSubscription,
     ServerSettings,
     Session,
     User,
@@ -708,6 +710,8 @@ async def ban_user(
         )
 
     await db.execute(delete(ChannelMember).where(ChannelMember.user_id == target.id))
+    await db.execute(delete(HearthSpark).where(HearthSpark.user_id == target.id))
+    await db.execute(delete(PushSubscription).where(PushSubscription.user_id == target.id))
     await db.flush()
 
     private_ch_ids = [cid for cid, is_priv, _ in accessible_channels if is_priv]

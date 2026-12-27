@@ -22,6 +22,7 @@ from campfire_server.db.models import (
     DmParticipant,
     DmThread,
     Friendship,
+    HearthSpark,
     Invite,
     Message,
     MessageReaction,
@@ -30,6 +31,7 @@ from campfire_server.db.models import (
     Poll,
     PollOption,
     PollVote,
+    PushSubscription,
     RecoveryResetChallenge,
     ServerSettings,
     Session,
@@ -38,6 +40,7 @@ from campfire_server.db.models import (
     UserIdentityKey,
     UserKeyBackup,
     UserMfaBackupCode,
+    UserNotificationPreferences,
 )
 from campfire_server.db.session import create_engine_and_sessionmaker, get_db_session
 
@@ -63,6 +66,7 @@ __all__ = [
     "DmParticipant",
     "DmThread",
     "Friendship",
+    "HearthSpark",
     "Invite",
     "Message",
     "MessageReaction",
@@ -71,6 +75,7 @@ __all__ = [
     "Poll",
     "PollOption",
     "PollVote",
+    "PushSubscription",
     "RecoveryResetChallenge",
     "ServerSettings",
     "Session",
@@ -79,6 +84,7 @@ __all__ = [
     "UserIdentityKey",
     "UserKeyBackup",
     "UserMfaBackupCode",
+    "UserNotificationPreferences",
     "create_engine_and_sessionmaker",
     "get_db_session",
 ]

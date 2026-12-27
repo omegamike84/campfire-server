@@ -454,7 +454,22 @@ async def post_message(
         now=now,
     )
     fed_outbox_id: UUID | None = None
-    if channel.type == "dm":
+    is_dm_channel = channel.type == "dm"
+    dm_push_target_ids: list[UUID] = []
+    if is_dm_channel:
+        dm_local_rows = (
+            await db.execute(
+                select(User.id)
+                .join(DmParticipant, DmParticipant.user_id == User.id)
+                .where(
+                    DmParticipant.dm_thread_id == channel.id,
+                    User.id != auth.user.id,
+                    User.is_remote.is_(False),
+                    User.is_bot.is_(False),
+                )
+            )
+        ).scalars().all()
+        dm_push_target_ids = list(dm_local_rows)
         remote_peer = (
             await db.execute(
                 select(User)
@@ -576,6 +591,19 @@ async def post_message(
                 ],
             },
         )
+    if is_dm_channel and dm_push_target_ids:
+        session_factory = getattr(request.app.state, "db_session_factory", None)
+        if session_factory is not None:
+            from campfire_server.security.webpush import dispatch_push_wakeups
+
+            await dispatch_push_wakeups(
+                request.app.state,
+                session_factory,
+                target_user_ids=dm_push_target_ids,
+                channel_id=public_msg.channel_id,
+                trigger_kind="dm_message",
+                actor_user_id=public_msg.author_id,
+            )
     return public_msg
 
 

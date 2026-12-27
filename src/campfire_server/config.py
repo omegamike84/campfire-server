@@ -35,6 +35,8 @@ DEFAULT_CAPABILITIES: Final[list[str]] = [
     "dm_calling_v1",
     "federated_dm_attachments_v1",
     "p2p_file_transfer_v1",
+    "hearth_rituals",
+    "webpush_wakeup",
 ]
 
 # Known .env.example / development placeholders rejected when CAMPFIRE_DEV_MODE=false

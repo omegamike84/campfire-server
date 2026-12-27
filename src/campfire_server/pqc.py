@@ -131,6 +131,8 @@ FED_S2S_SIG_DOMAIN: Final[bytes] = b"campfire-fed-s2s-v1|"
 GUEST_PASSPORT_SIG_DOMAIN: Final[bytes] = b"campfire-guest-passport-v1|"
 SERVER_CARD_SIG_DOMAIN: Final[bytes] = b"campfire-server-card-v1|"
 P2P_SIG_DOMAIN: Final[bytes] = b"campfire-p2p-sig-v1|"
+SPARK_NOTE_AAD_PREFIX: Final[bytes] = b"campfire-spark-note-v1|"
+SPARK_SIG_DOMAIN: Final[bytes] = b"campfire-spark-sig-v1|"
 FEDERATED_DM_NAMESPACE_UUID: Final[UUID] = UUID("6f4e6a9c-3b2a-4c11-9d8e-7a5b2c1d0e8f")
 
 
@@ -978,6 +980,32 @@ def build_p2p_signal_aad(
         + tx
         + b"|"
         + sender
+        + b"|"
+        + str(epoch).encode("ascii")
+    )
+
+
+def build_spark_note_aad(
+    channel_id: str | bytes,
+    spark_id: str | bytes,
+    user_id: str | bytes,
+    epoch: int,
+) -> bytes:
+    """Build canonical AES-256-GCM AAD for an E2EE Hearth Spark note bundle."""
+    if isinstance(epoch, bool) or epoch < 1:
+        raise ValueError(f"epoch must be >= 1, got {epoch}")
+    ch = _to_utf8_no_pipe(channel_id, "channel_id").lower()
+    sid = _to_utf8_no_pipe(spark_id, "spark_id").lower()
+    uid = _to_utf8_no_pipe(user_id, "user_id").lower()
+    if not ch or not sid or not uid:
+        raise ValueError("channel_id, spark_id, and user_id must be non-empty")
+    return (
+        SPARK_NOTE_AAD_PREFIX
+        + ch
+        + b"|"
+        + sid
+        + b"|"
+        + uid
         + b"|"
         + str(epoch).encode("ascii")
     )

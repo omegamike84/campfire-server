@@ -146,6 +146,21 @@ async def receive_livekit_webhook(request: Request) -> dict[str, str]:
                 "max_occupants": max_occupants,
             },
         )
+        session_factory = getattr(request.app.state, "db_session_factory", None)
+        if session_factory is not None:
+            from campfire_server.routers.hearth import evaluate_campfire_lit_trigger
+
+            try:
+                actor_uuid = UUID(str(identity))
+            except ValueError:
+                actor_uuid = None
+            await evaluate_campfire_lit_trigger(
+                request.app.state,
+                session_factory,
+                channel_id=channel_id,
+                occupant_count=occupant_count,
+                actor_user_id=actor_uuid,
+            )
         return {"status": "ok", "event": event_name}
 
     if event_name == "participant_left":
@@ -211,6 +226,9 @@ async def receive_livekit_webhook(request: Request) -> dict[str, str]:
             },
         )
         if result.occupant_count == 0:
+            from campfire_server.routers.hearth import get_campfire_lit_tracker
+
+            await get_campfire_lit_tracker(request.app.state).reset_channel(channel_id)
             dm_calls_mgr = getattr(request.app.state, "dm_calls", None)
             if dm_calls_mgr is not None:
                 active_call = dm_calls_mgr.get_call(channel_id)
@@ -290,6 +308,9 @@ async def receive_livekit_webhook(request: Request) -> dict[str, str]:
                 "max_occupants": max_occupants,
             },
         )
+        from campfire_server.routers.hearth import get_campfire_lit_tracker
+
+        await get_campfire_lit_tracker(request.app.state).reset_channel(channel_id)
         return {"status": "ok", "event": event_name}
 
     return {"status": "ignored", "event": str(event_name)}

@@ -37,9 +37,11 @@ from campfire_server.db.models import (
     DmParticipant,
     DmThread,
     Friendship,
+    HearthSpark,
     Invite,
     ModerationLog,
     PasswordResetToken,
+    PushSubscription,
     RecoveryResetChallenge,
     ServerSettings,
     Session,
@@ -48,6 +50,7 @@ from campfire_server.db.models import (
     UserIdentityKey,
     UserKeyBackup,
     UserMfaBackupCode,
+    UserNotificationPreferences,
     effective_username,
     format_user_handle,
 )
@@ -1453,6 +1456,11 @@ async def delete_me(
         delete(RecoveryResetChallenge).where(RecoveryResetChallenge.user_id == user_id)
     )
     await db.execute(delete(ChannelReadState).where(ChannelReadState.user_id == user_id))
+    await db.execute(delete(HearthSpark).where(HearthSpark.user_id == user_id))
+    await db.execute(delete(PushSubscription).where(PushSubscription.user_id == user_id))
+    await db.execute(
+        delete(UserNotificationPreferences).where(UserNotificationPreferences.user_id == user_id)
+    )
     await db.execute(delete(UserCampfireAvatar).where(UserCampfireAvatar.user_id == user_id))
     await db.execute(delete(AvatarPreset).where(AvatarPreset.user_id == user_id))
     avatar_asset_paths = [

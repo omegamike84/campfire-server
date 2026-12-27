@@ -393,6 +393,7 @@ async def join_channel(
     )
     member_ids = await get_channel_member_ids(db, channel)
     ch_id = channel.id
+    channel_type = channel.type
     max_occupants = dm_max_occupants if is_dm_call else channel.max_occupants
     scene_id = channel.scene_id
     scene_source = channel.scene_source or "builtin"
@@ -579,6 +580,21 @@ async def join_channel(
     snapshot["scene_source"] = scene_source
     snapshot["scene_sha384"] = scene_sha384
     snapshot["workshop_id"] = workshop_id
+    if channel_type in ("campfire", "video"):
+        session_factory = getattr(request.app.state, "db_session_factory", None)
+        if session_factory is not None:
+            from campfire_server.routers.hearth import evaluate_campfire_lit_trigger
+
+            effective_count = len(room_state.occupant_ids(ch_id))
+            if effective_count >= 2:
+                await db.close()
+                await evaluate_campfire_lit_trigger(
+                    request.app.state,
+                    session_factory,
+                    channel_id=ch_id,
+                    occupant_count=effective_count,
+                    actor_user_id=user_id,
+                )
     return JoinChannelResponse(
         livekit_url=cfg.livekit_public_url,
         token=token,
