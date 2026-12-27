@@ -605,7 +605,7 @@ def test_restore_rejects_malicious_tar_entries(tmp_path: Path) -> None:
 def test_docker_compose_hardening_and_ip_script_offline() -> None:
     compose_path = REPO_ROOT / "docker-compose.yml"
     compose_text = compose_path.read_text(encoding="utf-8")
-    assert compose_text.count("no-new-privileges:true") == 4
+    assert compose_text.count("no-new-privileges:true") == 5
     assert "read_only: true" in compose_text
     assert "- /tmp:noexec,nosuid,nodev" in compose_text  # noqa: S108
     assert "HOME: /tmp" in compose_text  # noqa: S108

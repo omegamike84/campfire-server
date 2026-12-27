@@ -24,6 +24,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from campfire_server.config import Settings
 from campfire_server.db.models import (
     AccountClaimToken,
+    AiAgentConfig,
+    AiMemoryRequest,
     Channel,
     ChannelMember,
     ModerationLog,
@@ -33,7 +35,9 @@ from campfire_server.db.models import (
     User,
     UserIdentityKey,
     UserMfaBackupCode,
+    format_user_handle,
 )
+from campfire_server.federation.service import revoke_guest_grants_matching
 from campfire_server.pqc import ARGON2_SALT_LEN, PQC_SUITE_VERSION
 from campfire_server.rooms.livekit_service import LiveKitServiceProtocol, build_room_name
 from campfire_server.rooms.manifests import RoomManifestRegistry
@@ -221,6 +225,7 @@ class AdminSettingsResponse(BaseModel):
     require_invite: bool
     require_mfa_for_staff: bool
     default_campfire_scene_id: str = "retro_forest_camp_2d_v1"
+    ai_agents_enabled: bool = False
     smtp_configured: bool
     smtp_host: str | None = None
     smtp_port: int | None = None
@@ -250,6 +255,7 @@ class UpdateAdminSettingsRequest(BaseModel):
     require_invite: bool | None = None
     require_mfa_for_staff: bool | None = None
     default_campfire_scene_id: str | None = Field(default=None, min_length=1, max_length=64)
+    ai_agents_enabled: bool | None = None
     smtp: SmtpSettingsUpdate | None = None
     clear_smtp: bool = False
 
@@ -266,7 +272,7 @@ def _user_to_admin_public(user: User) -> AdminUserPublic:
         username=user.username,
         display_name=user.display_name,
         home_domain=user.home_domain,
-        handle=f"{user.username}@{user.home_domain}",
+        handle=format_user_handle(user),
         role=user.role,  # type: ignore[arg-type]
         status=user.status,  # type: ignore[arg-type]
         is_bot=user.is_bot,
@@ -351,6 +357,7 @@ async def _broadcast_server_settings(ws_hub: AppWsHub | None, row: ServerSetting
             "max_stream_bitrate_kbps": row.max_stream_bitrate_kbps,
             "max_concurrent_streams": row.max_concurrent_streams,
             "default_campfire_scene_id": row.default_campfire_scene_id,
+            "ai_agents_enabled": row.ai_agents_enabled,
             "has_server_icon": has_icon,
             "icon_sha256": row.icon_sha256 if has_icon else None,
         },
@@ -380,6 +387,7 @@ def _build_settings_response(
         require_invite=row.require_invite,
         require_mfa_for_staff=row.require_mfa_for_staff,
         default_campfire_scene_id=row.default_campfire_scene_id,
+        ai_agents_enabled=row.ai_agents_enabled,
         smtp_configured=smtp_configured,
         smtp_host=str(smtp_host) if smtp_host else None,
         smtp_port=int(smtp_cfg["port"]) if smtp_cfg.get("port") is not None else None,
@@ -496,6 +504,11 @@ async def update_user_role(
             detail="Cannot modify your own role",
         )
 
+    if target.is_remote or target.role == "guest":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Cannot modify role of a remote federated guest",
+        )
     if target.is_bot and payload.role != "member":
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -617,7 +630,7 @@ async def ban_user(
         and target.recovery_salt is not None
         and target.recovery_auth_hash is not None
     )
-    if has_credentials:
+    if has_credentials or target.is_remote or target.is_bot:
         target.status = "banned"
     else:
         await db.execute(
@@ -646,17 +659,41 @@ async def ban_user(
     )
     keys_revoked = int(key_res.rowcount or 0)
 
-    # Gather all channels accessible to target before removing memberships.
-    member_ch_ids_subq = select(ChannelMember.channel_id).where(
-        ChannelMember.user_id == target.id
-    )
-    accessible_channels = (
-        await db.execute(
-            select(Channel.id, Channel.is_private, Channel.current_key_epoch).where(
-                (Channel.is_private.is_(False)) | (Channel.id.in_(member_ch_ids_subq))
-            )
+    target_is_guest = bool(target.is_remote or target.role == "guest")
+    guest_evict_ch_ids: set[UUID] = set()
+    if target_is_guest:
+        guest_plan = await revoke_guest_grants_matching(
+            db,
+            user_id=target.id,
+            revoke_sessions=True,
+            revoke_identity_keys=True,
         )
-    ).all()
+        guest_evict_ch_ids = {cid for cid, _ in guest_plan.affected_channels}
+
+    # Gather all channels accessible to target before removing memberships.
+    if target_is_guest:
+        accessible_channels = (
+            (
+                await db.execute(
+                    select(Channel.id, Channel.is_private, Channel.current_key_epoch).where(
+                        Channel.id.in_(guest_evict_ch_ids)
+                    )
+                )
+            ).all()
+            if guest_evict_ch_ids
+            else []
+        )
+    else:
+        member_ch_ids_subq = select(ChannelMember.channel_id).where(
+            ChannelMember.user_id == target.id
+        )
+        accessible_channels = (
+            await db.execute(
+                select(Channel.id, Channel.is_private, Channel.current_key_epoch).where(
+                    (Channel.is_private.is_(False)) | (Channel.id.in_(member_ch_ids_subq))
+                )
+            )
+        ).all()
     if accessible_channels:
         await db.execute(
             update(Channel)
@@ -693,6 +730,31 @@ async def ban_user(
             notes_encrypted=encrypt_mod_log_note(cfg.secret_key_bytes, note_payload),
         )
     )
+    active_ai_bot_ids = list(
+        (
+            await db.execute(
+                select(AiAgentConfig.bot_user_id)
+                .join(User, User.id == AiAgentConfig.bot_user_id)
+                .where(
+                    User.is_bot.is_(True),
+                    User.status == "active",
+                    User.is_banned.is_(False),
+                )
+            )
+        ).scalars().all()
+    )
+    purge_requests: list[tuple[UUID, UUID, str]] = []
+    for bot_uid in active_ai_bot_ids:
+        req = AiMemoryRequest(
+            id=uuid4(),
+            bot_user_id=bot_uid,
+            user_id=target.id,
+            action="ban_purge",
+            status="pending",
+            created_at=now,
+        )
+        db.add(req)
+        purge_requests.append((req.id, bot_uid, now.isoformat()))
     await db.commit()
     target_id = target.id
     target_role = target.role
@@ -703,6 +765,20 @@ async def ban_user(
     lk_service: LiveKitServiceProtocol | None = getattr(request.app.state, "livekit_service", None)
     room_state: RoomStateManager | None = getattr(request.app.state, "room_state", None)
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
+
+    if ws_hub is not None:
+        for req_id, bot_uid, created_iso in purge_requests:
+            await ws_hub.send_to_user(
+                bot_uid,
+                "ai_memory_purge",
+                {
+                    "request_id": str(req_id),
+                    "bot_user_id": str(bot_uid),
+                    "user_id": str(target_id),
+                    "action": "ban_purge",
+                    "created_at": created_iso,
+                },
+            )
 
     for ch_id, ch_private, ch_epoch in accessible_channels:
         if lk_service is not None:
@@ -763,6 +839,8 @@ async def ban_user(
             )
 
     if ws_hub is not None:
+        if target_is_guest:
+            ws_hub.clear_guest_channels(target_id)
         await ws_hub.disconnect_user(target_id, code=4403, reason="banned")
         await ws_hub.broadcast_all(
             "member_updated",
@@ -810,9 +888,13 @@ async def unban_user(
     cfg: Settings = request.app.state.settings
     target.is_banned = False
     if (
-        target.password_hash is not None
-        and target.recovery_salt is not None
-        and target.recovery_auth_hash is not None
+        target.is_remote
+        or target.is_bot
+        or (
+            target.password_hash is not None
+            and target.recovery_salt is not None
+            and target.recovery_auth_hash is not None
+        )
     ):
         target.status = "active"
     else:
@@ -1182,6 +1264,7 @@ async def update_admin_settings(
     cfg: Settings = request.app.state.settings
     fields = payload.model_fields_set
     changed_fields: list[str] = []
+    ai_agents_was_enabled = bool(row.ai_agents_enabled)
 
     if "community_name" in fields and payload.community_name is not None:
         stripped = payload.community_name.strip()
@@ -1225,6 +1308,9 @@ async def update_admin_settings(
             )
         row.default_campfire_scene_id = candidate_scene
         changed_fields.append("default_campfire_scene_id")
+    if "ai_agents_enabled" in fields and payload.ai_agents_enabled is not None:
+        row.ai_agents_enabled = payload.ai_agents_enabled
+        changed_fields.append("ai_agents_enabled")
 
     if row.user_quota_bytes < row.max_upload_bytes:
         raise HTTPException(
@@ -1294,8 +1380,23 @@ async def update_admin_settings(
             )
         )
 
+    ai_agent_ids_to_disconnect: list[UUID] = []
+    if ai_agents_was_enabled and not row.ai_agents_enabled:
+        ai_agent_ids_to_disconnect = list(
+            (await db.execute(select(AiAgentConfig.bot_user_id))).scalars().all()
+        )
+
     await db.commit()
     await db.refresh(row)
+
+    ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
+    if ws_hub is not None and ai_agent_ids_to_disconnect:
+        for ai_bot_id in ai_agent_ids_to_disconnect:
+            await ws_hub.disconnect_user(
+                ai_bot_id,
+                code=4403,
+                reason="ai_agents_disabled",
+            )
 
     if any(
         field in changed_fields
@@ -1305,9 +1406,9 @@ async def update_admin_settings(
             "max_stream_bitrate_kbps",
             "max_concurrent_streams",
             "default_campfire_scene_id",
+            "ai_agents_enabled",
         )
     ):
-        ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
         await _broadcast_server_settings(ws_hub, row)
 
     return _build_settings_response(row, secrets_dict)
@@ -1528,6 +1629,7 @@ async def get_admin_health(
                     select(func.count(User.id)).where(
                         User.status == "active",
                         User.is_banned.is_(False),
+                        User.is_remote.is_(False),
                     )
                 )
             ).scalar_one()

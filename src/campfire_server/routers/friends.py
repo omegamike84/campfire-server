@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from datetime import UTC, datetime
 from typing import Literal
@@ -14,9 +15,33 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from campfire_server.config import Settings
-from campfire_server.db.models import Channel, ChannelMember, Friendship, User
-from campfire_server.security.deps import AuthContext, ensure_not_bot, get_current_auth, get_db
+from campfire_server.db.models import (
+    Channel,
+    ChannelMember,
+    DmParticipant,
+    DmThread,
+    FederatedGuestGrant,
+    Friendship,
+    User,
+    UserIdentityKey,
+    effective_username,
+    format_user_handle,
+)
+from campfire_server.federation.service import (
+    check_dm_domain_allowed,
+    enqueue_federation_outbox,
+    fetch_and_sync_remote_user,
+    flush_federation_outbox,
+)
+from campfire_server.security.deps import (
+    AuthContext,
+    ensure_not_bot,
+    ensure_not_guest,
+    get_current_auth,
+    get_db,
+)
 from campfire_server.security.rate_limit import check_rate_limit
+from campfire_server.security.tokens import b64_encode
 from campfire_server.ws_hub import AppWsHub
 
 router = APIRouter(prefix="/api/v1/friends", tags=["friends"])
@@ -26,6 +51,7 @@ FriendshipStatus = Literal["pending_in", "pending_out", "accepted", "blocked"]
 _USERNAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,62}[a-z0-9]$|^[a-z0-9]{2}$")
 _DOMAIN_RE = re.compile(r"^[a-z0-9](?:[a-z0-9.-]{0,253}[a-z0-9])?$")
 _BLOCKED_GENERIC_DETAIL = "Unable to interact with this user"
+logger = logging.getLogger("campfire_server.routers.friends")
 
 
 def format_handle(username: str, home_domain: str) -> str:
@@ -86,8 +112,18 @@ async def is_pair_blocked(db: AsyncSession, user_a_id: UUID, user_b_id: UUID) ->
 
 
 async def ensure_dm_not_blocked(db: AsyncSession, channel: Channel, user_id: UUID) -> None:
-    """Raise HTTP 403 when ``channel`` is a DM and either participant blocked the other."""
+    """Raise HTTP 403 when ``channel`` is a 1:1 DM and either participant blocked the other."""
     if channel.type != "dm":
+        return
+    is_one_to_one = (
+        await db.execute(
+            select(DmThread.id).where(
+                DmThread.id == channel.id,
+                DmThread.is_group.is_(False),
+            )
+        )
+    ).scalar_one_or_none()
+    if is_one_to_one is None:
         return
     peer_ids = (
         await db.execute(
@@ -114,7 +150,7 @@ class FriendRequestInput(BaseModel):
 
 
 class FriendshipPublic(BaseModel):
-    """Enriched friendship row; ``presence`` is always ``None`` for ``blocked`` rows."""
+    """Enriched friendship row; ``presence`` is ``None`` for blocked rows and remote peers."""
 
     id: UUID
     peer_user_id: UUID | None = None
@@ -138,14 +174,20 @@ def _build_friendship_public(
     is_blocked = row.status == "blocked"
     has_avatar = bool(peer and peer.avatar_sha256)
     presence: str | None = None
-    if not is_blocked and peer is not None and peer.status == "active" and not peer.is_banned:
+    if (
+        not is_blocked
+        and peer is not None
+        and not peer.is_remote
+        and peer.status == "active"
+        and not peer.is_banned
+    ):
         presence = ws_hub.get_presence(peer.id) if ws_hub is not None else "offline"
     return FriendshipPublic(
         id=row.id,
         peer_user_id=row.peer_user_id,
         peer_handle=row.peer_handle,
         peer_domain=row.peer_domain,
-        username=peer.username if peer is not None else None,
+        username=effective_username(peer) if peer is not None else None,
         display_name=peer.display_name if peer is not None else None,
         has_avatar=has_avatar,
         avatar_sha256=peer.avatar_sha256 if (peer is not None and has_avatar) else None,
@@ -168,6 +210,7 @@ async def list_friends(
 ) -> list[FriendshipPublic]:
     """Return caller's friendship and block rows (never leaks presence on blocked rows)."""
     ensure_not_bot(auth, "Bots cannot use friends endpoints")
+    ensure_not_guest(auth, "Guests cannot use friends endpoints")
     rows = (
         await db.execute(
             select(Friendship, User)
@@ -190,6 +233,7 @@ async def send_friend_request(
 ) -> FriendshipPublic:
     """Send a local friend request (or auto-accept if a reverse pending request exists)."""
     ensure_not_bot(auth, "Bots cannot use friends endpoints")
+    ensure_not_guest(auth, "Guests cannot use friends endpoints")
     check_rate_limit(
         request,
         "friend_request",
@@ -201,10 +245,125 @@ async def send_friend_request(
     local_domain = cfg.home_domain.strip().lower()
     username, domain, peer_handle = parse_canonical_handle(payload.handle, local_domain)
     if domain != local_domain:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="federated_friends_not_enabled",
+        allowed, deny_reason = await check_dm_domain_allowed(db, domain)
+        if not allowed:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=deny_reason or "federated_friends_not_allowed",
+            )
+        caller = await db.get(User, auth.user.id)
+        assert caller is not None
+        caller_handle = format_handle(caller.username, caller.home_domain)
+        now = datetime.now(UTC)
+        ws_hub = getattr(request.app.state, "ws_hub", None)
+
+        caller_row = (
+            await db.execute(
+                select(Friendship).where(
+                    Friendship.user_id == caller.id,
+                    Friendship.peer_handle == peer_handle,
+                )
+            )
+        ).scalar_one_or_none()
+        if caller_row is not None and caller_row.status == "blocked":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=_BLOCKED_GENERIC_DETAIL,
+            )
+
+        remote_user, _ = await fetch_and_sync_remote_user(
+            request,
+            db,
+            remote_username=username,
+            remote_domain=domain,
         )
+        if caller_row is not None:
+            if caller_row.status == "accepted":
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Already friends with this user",
+                )
+            if caller_row.status == "pending_out":
+                response.status_code = status.HTTP_200_OK
+                return _build_friendship_public(caller_row, remote_user, ws_hub)
+            if caller_row.status == "pending_in":
+                caller_row.status = "accepted"
+                caller_row.peer_user_id = remote_user.id
+                caller_row.updated_at = now
+                action = "accept"
+                response.status_code = status.HTTP_200_OK
+            else:
+                action = "request"
+        else:
+            caller_row = Friendship(
+                id=uuid4(),
+                user_id=caller.id,
+                peer_user_id=remote_user.id,
+                peer_handle=peer_handle,
+                peer_domain=domain,
+                status="pending_out",
+                created_at=now,
+                updated_at=now,
+            )
+            db.add(caller_row)
+            action = "request"
+
+        caller_keys = (
+            await db.execute(
+                select(UserIdentityKey).where(
+                    UserIdentityKey.user_id == caller.id,
+                    UserIdentityKey.revoked_at.is_(None),
+                )
+            )
+        ).scalars().all()
+        ob_row = await enqueue_federation_outbox(
+            db,
+            target_domain=domain,
+            endpoint_path="/api/v1/federation/friend-requests",
+            payload={
+                "action": action,
+                "from_user_id": str(caller.id),
+                "from_username": caller.username.lower(),
+                "from_domain": local_domain,
+                "from_display_name": caller.display_name,
+                "avatar_sha256": caller.avatar_sha256,
+                "to_username": username,
+                "devices": [
+                    {
+                        "device_id": str(k.device_id),
+                        "ik_sig_pub": b64_encode(k.ik_sig_pub),
+                        "dk_kem_pub": b64_encode(k.dk_kem_pub),
+                        "device_self_sig": b64_encode(k.device_self_sig),
+                        "fingerprint_sha384": k.fingerprint_sha384,
+                    }
+                    for k in caller_keys
+                ],
+            },
+        )
+        ob_id = ob_row.id
+        await db.commit()
+        await db.refresh(caller_row)
+        caller_pub = _build_friendship_public(caller_row, remote_user, ws_hub)
+        caller_id = caller.id
+        await db.close()
+
+        if getattr(request.app.state, "db_session_factory", None):
+            try:
+                await flush_federation_outbox(
+                    request.app.state,
+                    request.app.state.db_session_factory,
+                    only_ids={ob_id},
+                )
+            except Exception as exc:
+                logger.debug(
+                    "best-effort federated friend S2S flush deferred",
+                    extra={"error": type(exc).__name__},
+                )
+        if ws_hub is not None:
+            await ws_hub.send_to_user(
+                caller_id, "friend_updated", _ws_friendship_payload(caller_pub)
+            )
+        return caller_pub
     if username == auth.user.username.lower():
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -212,7 +371,9 @@ async def send_friend_request(
         )
 
     target = (
-        await db.execute(select(User).where(User.username == username))
+        await db.execute(
+            select(User).where(User.username == username, User.is_remote.is_(False))
+        )
     ).scalar_one_or_none()
     if target is None or target.status != "active" or target.is_banned:
         raise HTTPException(
@@ -361,6 +522,7 @@ async def accept_friend_request(
 ) -> FriendshipPublic:
     """Accept an incoming pending friend request."""
     ensure_not_bot(auth, "Bots cannot use friends endpoints")
+    ensure_not_guest(auth, "Guests cannot use friends endpoints")
     check_rate_limit(
         request,
         "friend_accept",
@@ -405,6 +567,63 @@ async def accept_friend_request(
 
     caller_row.status = "accepted"
     caller_row.updated_at = now
+
+    ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
+    if peer.is_remote:
+        caller_keys = (
+            await db.execute(
+                select(UserIdentityKey).where(
+                    UserIdentityKey.user_id == caller.id,
+                    UserIdentityKey.revoked_at.is_(None),
+                )
+            )
+        ).scalars().all()
+        ob_row = await enqueue_federation_outbox(
+            db,
+            target_domain=peer.home_domain.lower(),
+            endpoint_path="/api/v1/federation/friend-requests",
+            payload={
+                "action": "accept",
+                "from_user_id": str(caller.id),
+                "from_username": caller.username.lower(),
+                "from_domain": caller.home_domain.lower(),
+                "from_display_name": caller.display_name,
+                "avatar_sha256": caller.avatar_sha256,
+                "to_username": effective_username(peer).lower(),
+                "devices": [
+                    {
+                        "device_id": str(k.device_id),
+                        "ik_sig_pub": b64_encode(k.ik_sig_pub),
+                        "dk_kem_pub": b64_encode(k.dk_kem_pub),
+                        "device_self_sig": b64_encode(k.device_self_sig),
+                        "fingerprint_sha384": k.fingerprint_sha384,
+                    }
+                    for k in caller_keys
+                ],
+            },
+        )
+        ob_id = ob_row.id
+        await db.commit()
+        await db.refresh(caller_row)
+        caller_pub = _build_friendship_public(caller_row, peer, ws_hub)
+        await db.close()
+        if getattr(request.app.state, "db_session_factory", None):
+            try:
+                await flush_federation_outbox(
+                    request.app.state,
+                    request.app.state.db_session_factory,
+                    only_ids={ob_id},
+                )
+            except Exception as exc:
+                logger.debug(
+                    "best-effort federated friend S2S flush deferred",
+                    extra={"error": type(exc).__name__},
+                )
+        if ws_hub is not None:
+            await ws_hub.send_to_user(
+                caller.id, "friend_updated", _ws_friendship_payload(caller_pub)
+            )
+        return caller_pub
 
     target_row = (
         await db.execute(
@@ -459,6 +678,7 @@ async def remove_friend(
 ) -> Response:
     """Remove a pending or accepted friendship without ever deleting the other user's block."""
     ensure_not_bot(auth, "Bots cannot use friends endpoints")
+    ensure_not_guest(auth, "Guests cannot use friends endpoints")
     check_rate_limit(
         request,
         "friend_remove",
@@ -466,6 +686,7 @@ async def remove_friend(
         window_seconds=60,
         extra_key=str(auth.user.id),
     )
+    peer_user = await db.get(User, peer_user_id)
     caller_del = await db.execute(
         delete(Friendship).where(
             Friendship.user_id == auth.user.id,
@@ -489,9 +710,37 @@ async def remove_friend(
             detail="Friendship not found",
         )
 
+    ob_id: UUID | None = None
+    if peer_user is not None and peer_user.is_remote:
+        ob_row = await enqueue_federation_outbox(
+            db,
+            target_domain=peer_user.home_domain.lower(),
+            endpoint_path="/api/v1/federation/friend-requests",
+            payload={
+                "action": "remove",
+                "from_username": auth.user.username.lower(),
+                "from_domain": auth.user.home_domain.lower(),
+                "to_username": effective_username(peer_user).lower(),
+            },
+        )
+        ob_id = ob_row.id
+
     await db.commit()
     caller_id = auth.user.id
     await db.close()
+
+    if ob_id is not None and getattr(request.app.state, "db_session_factory", None):
+        try:
+            await flush_federation_outbox(
+                request.app.state,
+                request.app.state.db_session_factory,
+                only_ids={ob_id},
+            )
+        except Exception as exc:
+            logger.debug(
+                "best-effort federated friend remove S2S flush deferred",
+                extra={"error": type(exc).__name__},
+            )
 
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
     if ws_hub is not None:
@@ -518,6 +767,7 @@ async def block_user(
 ) -> FriendshipPublic:
     """Block a user (replaces caller's row, deletes target's non-blocked row silently)."""
     ensure_not_bot(auth, "Bots cannot use friends endpoints")
+    ensure_not_guest(auth, "Guests cannot use friends endpoints")
     check_rate_limit(
         request,
         "friend_block",
@@ -536,7 +786,7 @@ async def block_user(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="User not found",
         )
-    target_handle = format_handle(target.username, target.home_domain)
+    target_handle = format_user_handle(target)
     now = datetime.now(UTC)
 
     caller_row = (
@@ -573,13 +823,123 @@ async def block_user(
     )
     target_had_non_blocked = (target_del.rowcount or 0) > 0
 
+    # Find any 1:1 DM threads shared by caller and blocked target to terminate active calls.
+    shared_dm_rows = (
+        await db.execute(
+            select(Channel)
+            .join(DmThread, DmThread.id == Channel.id)
+            .join(DmParticipant, DmParticipant.dm_thread_id == DmThread.id)
+            .where(
+                DmThread.is_group.is_(False),
+                DmParticipant.user_id == auth.user.id,
+                DmThread.id.in_(
+                    select(DmParticipant.dm_thread_id).where(
+                        DmParticipant.user_id == target.id
+                    )
+                ),
+            )
+        )
+    ).scalars().all()
+    # Unconditionally revoke FederatedGuestGrant rows on shared 1:1 DMs regardless of call state.
+    revoked_grant_pairs: list[tuple[UUID, UUID]] = []
+    shared_dm_ids = [dm_ch.id for dm_ch in shared_dm_rows]
+    if shared_dm_ids:
+        grant_rows = (
+            await db.execute(
+                select(FederatedGuestGrant.user_id, FederatedGuestGrant.channel_id).where(
+                    FederatedGuestGrant.channel_id.in_(shared_dm_ids)
+                )
+            )
+        ).all()
+        revoked_grant_pairs = [(uid, cid) for uid, cid in grant_rows]
+        if revoked_grant_pairs:
+            await db.execute(
+                delete(FederatedGuestGrant).where(
+                    FederatedGuestGrant.channel_id.in_(shared_dm_ids)
+                )
+            )
+
+    dm_calls_mgr = getattr(request.app.state, "dm_calls", None)
+    blocked_call_rotations: list[tuple[UUID, int, bool, str, str, str]] = []
+    if dm_calls_mgr is not None:
+        caller_handle = format_user_handle(auth.user)
+        for dm_ch in shared_dm_rows:
+            if dm_calls_mgr.get_call(dm_ch.id) is not None:
+                dm_ch.cek_rotation_pending = True
+                blocked_call_rotations.append(
+                    (
+                        dm_ch.id,
+                        int(dm_ch.current_key_epoch),
+                        bool(target.is_remote),
+                        target.home_domain.strip().lower(),
+                        caller_handle,
+                        effective_username(target).lower(),
+                    )
+                )
+
     await db.commit()
     await db.refresh(caller_row)
 
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
+    if ws_hub is not None and revoked_grant_pairs:
+        for g_uid, g_ch_id in revoked_grant_pairs:
+            ws_hub.revoke_guest_channel(g_uid, g_ch_id)
     caller_pub = _build_friendship_public(caller_row, target, ws_hub)
     caller_id = auth.user.id
+    target_id = target.id
+    target_is_remote = bool(target.is_remote)
     await db.close()
+
+    if blocked_call_rotations and dm_calls_mgr is not None:
+        from campfire_server.rooms.dm_calls import DmCallManager
+        from campfire_server.routers.dm_calls import cleanup_ended_dm_call
+
+        session_factory = getattr(request.app.state, "db_session_factory", None)
+        for dm_id, cur_epoch, is_rem, rem_dom, from_h, to_u in blocked_call_rotations:
+            ended_call = await dm_calls_mgr.force_end_call(dm_id)
+            if ended_call is not None:
+                await cleanup_ended_dm_call(
+                    request.app.state,
+                    session_factory,
+                    ended_call,
+                    local_user_ids=[],
+                    remote_peer_info=(rem_dom, from_h, to_u) if is_rem else None,
+                    reason="ended",
+                    s2s_action="end",
+                    s2s_reason="ended",
+                    actor_id=None,
+                    notify_remote=is_rem,
+                )
+                if ws_hub is not None:
+                    base_payload = {
+                        **DmCallManager.to_public_dict(ended_call),
+                        "ended": True,
+                    }
+                    await ws_hub.send_to_user(
+                        caller_id,
+                        "dm_call_end",
+                        {**base_payload, "reason": "blocked", "actor_id": str(caller_id)},
+                    )
+                    if not target_is_remote:
+                        await ws_hub.send_to_user(
+                            target_id,
+                            "dm_call_end",
+                            {**base_payload, "reason": "ended", "actor_id": None},
+                        )
+            if ws_hub is not None:
+                await ws_hub.broadcast_channel(
+                    dm_id,
+                    {str(caller_id).lower()},
+                    "cek_rotation_required",
+                    {
+                        "channel_id": str(dm_id),
+                        "current_epoch": cur_epoch,
+                        "next_epoch": cur_epoch + 1,
+                        "reason": "user_blocked",
+                        "excluded_user_id": str(target_id),
+                        "excluded_device_id": None,
+                    },
+                )
 
     if ws_hub is not None:
         await ws_hub.send_to_user(
@@ -587,7 +947,7 @@ async def block_user(
         )
         if target_had_non_blocked:
             await ws_hub.send_to_user(
-                target.id,
+                target_id,
                 "friend_removed",
                 {"peer_user_id": str(caller_id)},
             )
@@ -603,6 +963,7 @@ async def unblock_user(
 ) -> Response:
     """Remove the caller's block entry for ``peer_user_id``."""
     ensure_not_bot(auth, "Bots cannot use friends endpoints")
+    ensure_not_guest(auth, "Guests cannot use friends endpoints")
     check_rate_limit(
         request,
         "friend_unblock",

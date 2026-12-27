@@ -1,5 +1,12 @@
 """Authoritative room manifests, state management, and LiveKit integration."""
 
+from campfire_server.rooms.dm_calls import (
+    DEFAULT_RING_TIMEOUT_SECONDS,
+    DmCall,
+    DmCallConflictError,
+    DmCallManager,
+    DmCallNotFoundError,
+)
 from campfire_server.rooms.livekit_service import (
     LIVEKIT_TOKEN_TTL_SECONDS,
     LiveKitNotConfiguredError,
@@ -36,6 +43,11 @@ from campfire_server.rooms.state import (
 __all__ = [
     "DEFAULT_MANIFESTS_DIR",
     "DEFAULT_RESERVATION_TTL_S",
+    "DEFAULT_RING_TIMEOUT_SECONDS",
+    "DmCall",
+    "DmCallConflictError",
+    "DmCallManager",
+    "DmCallNotFoundError",
     "LIVEKIT_TOKEN_TTL_SECONDS",
     "LiveKitNotConfiguredError",
     "LiveKitService",

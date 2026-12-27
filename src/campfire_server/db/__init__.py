@@ -3,6 +3,8 @@
 from campfire_server.db.base import Base
 from campfire_server.db.models import (
     AccountClaimToken,
+    AiAgentConfig,
+    AiMemoryRequest,
     Attachment,
     AvatarPreset,
     BotChannelGrant,
@@ -13,7 +15,10 @@ from campfire_server.db.models import (
     ChannelKeyEpoch,
     ChannelMember,
     ChannelReadState,
+    CustomAvatarAsset,
     CustomEmoji,
+    CustomJukeboxTrack,
+    CustomRoom,
     DmParticipant,
     DmThread,
     Friendship,
@@ -38,6 +43,8 @@ from campfire_server.db.session import create_engine_and_sessionmaker, get_db_se
 
 __all__ = [
     "AccountClaimToken",
+    "AiAgentConfig",
+    "AiMemoryRequest",
     "Attachment",
     "AvatarPreset",
     "Base",
@@ -49,7 +56,10 @@ __all__ = [
     "ChannelKeyEpoch",
     "ChannelMember",
     "ChannelReadState",
+    "CustomAvatarAsset",
     "CustomEmoji",
+    "CustomJukeboxTrack",
+    "CustomRoom",
     "DmParticipant",
     "DmThread",
     "Friendship",

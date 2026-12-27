@@ -8,10 +8,20 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
-RoleType = Literal["owner", "admin", "moderator", "member"]
+RoleType = Literal["owner", "admin", "moderator", "member", "guest"]
 ChannelType = Literal["text", "video", "campfire"]
 FederationAccessType = Literal["local_only", "federated_public", "federated_allowlist"]
 MessageType = Literal["default", "poll", "system"]
+
+
+class AiAgentBadgePublic(BaseModel):
+    """Non-secret badge metadata identifying an opt-in AI agent in UI surfaces."""
+
+    bot_user_id: UUID
+    username: str
+    display_name: str
+    provider_type: Literal["cloud", "local"]
+    provider_label: str
 
 
 class UserPublic(BaseModel):
@@ -24,6 +34,7 @@ class UserPublic(BaseModel):
     handle: str
     role: RoleType
     is_bot: bool = False
+    is_remote: bool = False
     has_avatar: bool = False
     avatar_sha256: str | None = None
     mfa_enabled: bool
@@ -73,6 +84,8 @@ class ChannelDeviceKeyPublic(BaseModel):
     device_self_sig: str
     fingerprint_sha384: str
     is_bot: bool = False
+    home_domain: str | None = None
+    is_guest: bool = False
 
 
 class ReactionSummary(BaseModel):
@@ -124,6 +137,7 @@ class AttachmentSummary(BaseModel):
     attachment_id: UUID
     ciphertext_byte_size: int
     has_preview: bool
+    origin_domain: str | None = None
 
 
 class AccountDeleteRequest(BaseModel):

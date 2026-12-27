@@ -4,15 +4,23 @@ from __future__ import annotations
 
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from campfire_server.db.models import Friendship, User
-from campfire_server.routers.schemas import RoleType
+from campfire_server.db.models import (
+    AiAgentConfig,
+    Friendship,
+    User,
+    effective_username,
+    format_user_handle,
+)
+from campfire_server.routers.schemas import AiAgentBadgePublic, RoleType
 from campfire_server.security.deps import (
     AuthContext,
+    ensure_not_bot,
+    ensure_not_guest,
     get_current_auth,
     get_current_auth_allow_unregistered_bot,
     get_db,
@@ -39,14 +47,24 @@ class UserDirectoryEntry(BaseModel):
     display_name: str
     role: RoleType
     is_bot: bool = False
+    is_remote: bool = False
     has_avatar: bool = False
     avatar_sha256: str | None = None
+    ai_agent: AiAgentBadgePublic | None = None
 
 
 class UserDirectoryWithPresence(UserDirectoryEntry):
     """Active user directory entry enriched with live WebSocket presence."""
 
     presence: str | None = "offline"
+
+
+class UserDirectoryPageResponse(BaseModel):
+    """Cursor-paginated user directory envelope returned when ``?paginated=true``."""
+
+    items: list[UserDirectoryWithPresence]
+    has_more: bool
+    next_cursor: str | None = None
 
 
 class UpdateAvatarRequest(BaseModel):
@@ -57,18 +75,24 @@ class UpdateAvatarRequest(BaseModel):
     image_b64: str
 
 
-def _user_to_profile(user: User) -> UserDirectoryEntry:
+def _user_to_profile(
+    user: User,
+    *,
+    ai_agent: AiAgentBadgePublic | None = None,
+) -> UserDirectoryEntry:
     has_avatar = bool(user.avatar_sha256)
     return UserDirectoryEntry(
         id=user.id,
-        username=user.username,
+        username=effective_username(user),
         home_domain=user.home_domain,
-        handle=f"{user.username}@{user.home_domain}",
+        handle=format_user_handle(user),
         display_name=user.display_name,
         role=user.role,  # type: ignore[arg-type]
         is_bot=user.is_bot,
+        is_remote=bool(user.is_remote),
         has_avatar=has_avatar,
         avatar_sha256=user.avatar_sha256 if has_avatar else None,
+        ai_agent=ai_agent,
     )
 
 
@@ -96,25 +120,54 @@ async def _broadcast_avatar_updated(
 @router.get("/me", response_model=UserDirectoryEntry)
 async def get_my_profile(
     auth: AuthContext = Depends(get_current_auth_allow_unregistered_bot),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> UserDirectoryEntry:
     """Return the authenticated caller's profile summary."""
-    return _user_to_profile(auth.user)
+    ai_badge: AiAgentBadgePublic | None = None
+    if auth.user.is_bot:
+        ai_cfg = await db.get(AiAgentConfig, auth.user.id)
+        if ai_cfg is not None:
+            ai_badge = AiAgentBadgePublic(
+                bot_user_id=auth.user.id,
+                username=auth.user.username,
+                display_name=auth.user.display_name,
+                provider_type=ai_cfg.provider_type,  # type: ignore[arg-type]
+                provider_label=ai_cfg.provider_label,
+            )
+    return _user_to_profile(auth.user, ai_agent=ai_badge)
 
 
-@router.get("", response_model=list[UserDirectoryWithPresence])
+@router.get("", response_model=list[UserDirectoryWithPresence] | UserDirectoryPageResponse)
 async def list_users(
     request: Request,
+    paginated: bool = Query(default=False),
+    limit: int = Query(default=200, ge=1, le=200),
+    after_id: UUID | None = Query(default=None),  # noqa: B008
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
-) -> list[UserDirectoryWithPresence]:
-    """List active, non-deleted, non-banned users on this server with live presence."""
-    rows = (
-        await db.execute(
-            select(User)
-            .where(User.status == "active", User.is_banned.is_(False))
-            .order_by(User.username.asc())
-        )
-    ).scalars().all()
+) -> list[UserDirectoryWithPresence] | UserDirectoryPageResponse:
+    """List active, non-deleted, non-banned local users on this server with live presence."""
+    ensure_not_guest(auth, "Guests cannot list the server user directory")
+    ensure_not_bot(auth, "Bots cannot list the server user directory")
+    stmt = select(User).where(
+        User.status == "active",
+        User.is_banned.is_(False),
+        User.is_remote.is_(False),
+    )
+    has_more = False
+    next_cursor: str | None = None
+    if paginated:
+        if after_id is not None:
+            stmt = stmt.where(User.id > after_id)
+        stmt = stmt.order_by(User.id.asc()).limit(limit + 1)
+    else:
+        stmt = stmt.order_by(User.username.asc())
+    rows = list((await db.execute(stmt)).scalars().all())
+    if paginated and len(rows) > limit:
+        has_more = True
+        rows = rows[:limit]
+    if paginated and has_more and rows:
+        next_cursor = str(rows[-1].id)
     blocked_rows = (
         await db.execute(
             select(Friendship.user_id, Friendship.peer_user_id).where(
@@ -132,6 +185,30 @@ async def list_users(
             blocked_peer_ids.add(pid)
         elif pid == auth.user.id:
             blocked_peer_ids.add(uid)
+    bot_ids = [u.id for u in rows if u.is_bot]
+    ai_badge_map: dict[UUID, AiAgentBadgePublic] = {}
+    if bot_ids:
+        ai_rows = (
+            await db.execute(
+                select(
+                    AiAgentConfig.bot_user_id,
+                    AiAgentConfig.provider_type,
+                    AiAgentConfig.provider_label,
+                    User.username,
+                    User.display_name,
+                )
+                .join(User, User.id == AiAgentConfig.bot_user_id)
+                .where(AiAgentConfig.bot_user_id.in_(bot_ids))
+            )
+        ).all()
+        for b_id, p_type, p_label, b_username, b_display in ai_rows:
+            ai_badge_map[b_id] = AiAgentBadgePublic(
+                bot_user_id=b_id,
+                username=b_username,
+                display_name=b_display,
+                provider_type=p_type,  # type: ignore[arg-type]
+                provider_label=p_label,
+            )
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
     result: list[UserDirectoryWithPresence] = []
     for user in rows:
@@ -144,16 +221,24 @@ async def list_users(
         result.append(
             UserDirectoryWithPresence(
                 id=user.id,
-                username=user.username,
+                username=effective_username(user),
                 home_domain=user.home_domain,
-                handle=f"{user.username}@{user.home_domain}",
+                handle=format_user_handle(user),
                 display_name=user.display_name,
                 role=user.role,  # type: ignore[arg-type]
                 is_bot=user.is_bot,
+                is_remote=bool(user.is_remote),
                 has_avatar=has_avatar,
                 avatar_sha256=user.avatar_sha256 if has_avatar else None,
+                ai_agent=ai_badge_map.get(user.id),
                 presence=presence,
             )
+        )
+    if paginated:
+        return UserDirectoryPageResponse(
+            items=result,
+            has_more=has_more,
+            next_cursor=next_cursor,
         )
     return result
 
@@ -166,6 +251,7 @@ async def upload_my_avatar(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> UserDirectoryEntry:
     """Upload or replace the caller's profile avatar (PNG/WebP, 16..256 px, <= 256 KiB)."""
+    ensure_not_guest(auth, "Guests cannot modify avatars on this server")
     check_rate_limit(
         request,
         "user_avatar_update",
@@ -219,6 +305,7 @@ async def delete_my_avatar(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> UserDirectoryEntry:
     """Clear the caller's profile avatar."""
+    ensure_not_guest(auth, "Guests cannot modify avatars on this server")
     check_rate_limit(
         request,
         "user_avatar_delete",

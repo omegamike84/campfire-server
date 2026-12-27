@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
@@ -16,11 +17,14 @@ from campfire_server.db.models import (
     BotChannelGrant,
     Channel,
     ChannelMember,
+    FederatedGuestGrant,
     ModerationLog,
     Session,
     User,
     UserIdentityKey,
+    effective_username,
 )
+from campfire_server.federation.service import can_guest_access_channel, get_active_guest_grant
 from campfire_server.pqc import (
     HYBRID_KEM_PUB_LEN,
     HYBRID_SIG_LEN,
@@ -32,6 +36,7 @@ from campfire_server.routers.schemas import ChannelDeviceKeyPublic, DeviceKeyPub
 from campfire_server.security.deps import (
     AuthContext,
     check_moderation_hierarchy,
+    ensure_not_guest,
     ensure_staff_mfa_enrolled,
     get_current_auth,
     get_current_auth_allow_unregistered_bot,
@@ -103,6 +108,7 @@ async def register_device(
     auth: AuthContext = Depends(get_current_auth_allow_unregistered_bot),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> DeviceKeyPublic:
+    ensure_not_guest(auth, "Guests cannot register devices")
     check_rate_limit(
         request,
         "keys_register_device",
@@ -199,6 +205,7 @@ async def list_my_devices_me(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> list[MyDevicePublic]:
     """List all devices (active and revoked) belonging to the authenticated user."""
+    ensure_not_guest(auth, "Guests cannot manage devices")
     stmt = (
         select(UserIdentityKey)
         .where(UserIdentityKey.user_id == auth.user.id)
@@ -224,6 +231,7 @@ async def list_my_devices(
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> list[DeviceKeyPublic]:
+    ensure_not_guest(auth, "Guests cannot manage devices")
     stmt = select(UserIdentityKey).where(UserIdentityKey.user_id == auth.user.id)
     if not include_revoked:
         stmt = stmt.where(UserIdentityKey.revoked_at.is_(None))
@@ -363,6 +371,7 @@ async def revoke_device(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> DeviceRevokeResponse:
     """Revoke a device owned by the caller, or (as admin/owner) another user's device."""
+    ensure_not_guest(auth, "Guests cannot revoke devices")
     row = (
         await db.execute(
             select(UserIdentityKey).where(UserIdentityKey.device_id == device_id)
@@ -406,6 +415,7 @@ async def revoke_my_device(
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> Response:
+    ensure_not_guest(auth, "Guests cannot revoke devices")
     row = (
         await db.execute(
             select(UserIdentityKey).where(
@@ -444,13 +454,28 @@ async def get_user_keys(
     return [_key_to_public(row) for row in rows]
 
 
-@router.get("/channels/{channel_id}/keys", response_model=list[ChannelDeviceKeyPublic])
+class ChannelKeysPageResponse(BaseModel):
+    """Cursor-paginated channel key directory envelope returned when ``?paginated=true``."""
+
+    items: list[ChannelDeviceKeyPublic]
+    has_more: bool
+    next_cursor: str | None = None
+
+
+@router.get(
+    "/channels/{channel_id}/keys",
+    response_model=list[ChannelDeviceKeyPublic] | ChannelKeysPageResponse,
+)
 async def get_channel_keys(
     channel_id: UUID,
     request: Request,
+    response: Response,
+    paginated: bool = Query(default=False),
+    limit: int = Query(default=200, ge=1, le=200),
+    after_device_id: UUID | None = Query(default=None),  # noqa: B008
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
-) -> list[ChannelDeviceKeyPublic]:
+) -> list[ChannelDeviceKeyPublic] | ChannelKeysPageResponse | Response:
     channel = await db.get(Channel, channel_id)
     if channel is None:
         raise HTTPException(
@@ -475,6 +500,22 @@ async def get_channel_keys(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Bot is not granted access to this channel",
             )
+    if auth.role == "guest" or auth.user.is_remote:
+        if auth.scoped_channel_id is not None and channel.id != auth.scoped_channel_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="passport_channel_scope_mismatch",
+            )
+        if not await can_guest_access_channel(db, auth.user, channel):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Guest access to this channel is not permitted",
+            )
+        if await get_active_guest_grant(db, auth.user.id, channel.id) is None:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Active guest grant required to fetch channel keys",
+            )
     if channel.is_private or channel.type == "dm":
         if not auth.user.is_bot:
             membership = await db.get(ChannelMember, (channel.id, auth.user.id))
@@ -497,7 +538,7 @@ async def get_channel_keys(
                 | (User.is_bot.is_(True) & User.id.in_(granted_bot_subq))
             )
         stmt = (
-            select(UserIdentityKey, User.username, User.is_bot)
+            select(UserIdentityKey, User)
             .join(User, User.id == UserIdentityKey.user_id)
             .where(
                 user_filter,
@@ -511,11 +552,20 @@ async def get_channel_keys(
         granted_bot_subq = select(BotChannelGrant.bot_user_id).where(
             BotChannelGrant.channel_id == channel.id
         )
+        now_utc = datetime.now(UTC)
+        granted_guest_subq = select(FederatedGuestGrant.user_id).where(
+            FederatedGuestGrant.channel_id == channel.id,
+            FederatedGuestGrant.expires_at > now_utc,
+        )
         stmt = (
-            select(UserIdentityKey, User.username, User.is_bot)
+            select(UserIdentityKey, User)
             .join(User, User.id == UserIdentityKey.user_id)
             .where(
-                User.is_bot.is_(False) | User.id.in_(granted_bot_subq),
+                (
+                    (User.is_bot.is_(False) & User.is_remote.is_(False))
+                    | (User.is_bot.is_(True) & User.id.in_(granted_bot_subq))
+                    | (User.is_remote.is_(True) & User.id.in_(granted_guest_subq))
+                ),
                 User.is_banned.is_(False),
                 User.status == "active",
                 UserIdentityKey.revoked_at.is_(None),
@@ -528,18 +578,75 @@ async def get_channel_keys(
         if room_state is not None and not channel.is_private and channel.type != "dm"
         else set()
     )
-    rows = (await db.execute(stmt)).all()
-    return [
+    has_more = False
+    next_cursor: str | None = None
+    if paginated:
+        stmt = stmt.order_by(None).order_by(UserIdentityKey.device_id.asc())
+        if after_device_id is not None:
+            stmt = stmt.where(UserIdentityKey.device_id > after_device_id)
+        if excluded_ids:
+            # Filter excluded users in SQL so page limit/has_more remain exact.
+            excl_uuids = []
+            for raw in excluded_ids:
+                try:
+                    excl_uuids.append(UUID(raw))
+                except (ValueError, TypeError):
+                    continue
+            if excl_uuids:
+                stmt = stmt.where(UserIdentityKey.user_id.not_in(excl_uuids))
+        stmt = stmt.limit(limit + 1)
+    rows = list((await db.execute(stmt)).all())
+    if not paginated and excluded_ids:
+        rows = [(k, u) for k, u in rows if str(k.user_id).lower() not in excluded_ids]
+    if paginated and len(rows) > limit:
+        has_more = True
+        rows = rows[:limit]
+    if paginated and has_more and rows:
+        next_cursor = str(rows[-1][0].device_id)
+
+    hasher = hashlib.sha256()
+    hasher.update(
+        (
+            f"{channel.id}|{channel.current_key_epoch}|{paginated}|{limit}|"
+            f"{after_device_id}|{has_more}|{next_cursor or ''}|"
+        ).encode()
+    )
+    for key, user in rows:
+        hasher.update(
+            f"{key.device_id}:{key.fingerprint_sha384}:{bool(user.is_remote)}|".encode()
+        )
+    etag = f'"{hasher.hexdigest()[:32]}"'
+    etag_headers = {"ETag": etag, "Cache-Control": "private, max-age=0, must-revalidate"}
+    if_none_match = request.headers.get("if-none-match", "").strip()
+    if if_none_match and any(
+        tag == "*" or tag == etag or tag == f"W/{etag}"
+        for raw_tag in if_none_match.split(",")
+        if (tag := raw_tag.strip())
+    ):
+        return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers=etag_headers)
+
+    for h_key, h_val in etag_headers.items():
+        response.headers[h_key] = h_val
+
+    items = [
         ChannelDeviceKeyPublic(
             user_id=key.user_id,
-            username=username,
+            username=effective_username(user),
             device_id=key.device_id,
             ik_sig_pub=b64_encode(key.ik_sig_pub),
             dk_kem_pub=b64_encode(key.dk_kem_pub),
             device_self_sig=b64_encode(key.device_self_sig),
             fingerprint_sha384=key.fingerprint_sha384,
-            is_bot=bool(is_bot),
+            is_bot=bool(user.is_bot),
+            home_domain=user.home_domain.lower(),
+            is_guest=bool(user.is_remote or user.role == "guest"),
         )
-        for key, username, is_bot in rows
-        if str(key.user_id).lower() not in excluded_ids
+        for key, user in rows
     ]
+    if paginated:
+        return ChannelKeysPageResponse(
+            items=items,
+            has_more=has_more,
+            next_cursor=next_cursor,
+        )
+    return items

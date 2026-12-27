@@ -97,6 +97,8 @@ services:
     environment:
       HOME: /tmp
       CAMPFIRE_COMMUNITY_NAME: ${CAMPFIRE_COMMUNITY_NAME:-Campfire Community}
+      CAMPFIRE_HOME_DOMAIN: ${CAMPFIRE_HOME_DOMAIN:-${CAMPFIRE_DOMAIN}}
+      CAMPFIRE_PUBLIC_BASE_URL: ${CAMPFIRE_PUBLIC_BASE_URL:-https://${CAMPFIRE_DOMAIN}}
       CAMPFIRE_REQUIRE_INVITE: ${CAMPFIRE_REQUIRE_INVITE:-true}
       CAMPFIRE_SECRET_KEY: ${CAMPFIRE_SECRET_KEY:?Set CAMPFIRE_SECRET_KEY in .env (openssl rand -hex 32)}
       CAMPFIRE_DEV_MODE: "false"
@@ -110,6 +112,7 @@ services:
       CAMPFIRE_LIVEKIT_API_KEY: ${CAMPFIRE_LIVEKIT_API_KEY:?Set CAMPFIRE_LIVEKIT_API_KEY in .env}
       CAMPFIRE_LIVEKIT_API_SECRET: ${CAMPFIRE_LIVEKIT_API_SECRET:?Set CAMPFIRE_LIVEKIT_API_SECRET in .env}
       FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-172.28.0.10}
+      CAMPFIRE_OLLAMA_ALLOWLIST: ${CAMPFIRE_OLLAMA_ALLOWLIST:-}
       CAMPFIRE_LOG_LEVEL: ${CAMPFIRE_LOG_LEVEL:-INFO}
     volumes:
       - campfire_api_data:/data
@@ -158,6 +161,39 @@ services:
     networks:
       - edge_net
 
+  companion:
+    # Opt-in Phase 7 BYOK AI agent sidecar (disabled by default; enable with --profile companion)
+    profiles: ["companion"]
+    image: ${CAMPFIRE_COMPANION_IMAGE:-ghcr.io/campfire/campfire-companion:latest}
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:noexec,nosuid,nodev
+    mem_limit: 512m
+    cpus: 1.0
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    environment:
+      CAMPFIRE_SERVER_URL: ${CAMPFIRE_COMPANION_SERVER_URL:-https://${CAMPFIRE_DOMAIN}}
+      CAMPFIRE_BOT_TOKEN: ${CAMPFIRE_COMPANION_BOT_TOKEN:-}
+      CAMPFIRE_COMPANION_DATA_DIR: /data
+      CAMPFIRE_OLLAMA_ALLOWLIST: ${CAMPFIRE_OLLAMA_ALLOWLIST:-}
+      CAMPFIRE_LOG_LEVEL: ${CAMPFIRE_LOG_LEVEL:-INFO}
+    volumes:
+      - campfire_companion_data:/data
+    depends_on:
+      caddy:
+        condition: service_started
+      api:
+        condition: service_healthy
+    networks:
+      - edge_net
+
 networks:
   edge_net:
     driver: bridge
@@ -173,3 +209,4 @@ volumes:
   caddy_config:
   campfire_api_data:
   campfire_pg_data:
+  campfire_companion_data:

@@ -15,7 +15,7 @@ from alembic import command
 from alembic.config import Config as AlembicConfig
 from alembic.script import ScriptDirectory
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, inspect, select
+from sqlalchemy import create_engine, inspect, select, text
 from sqlalchemy.orm import Session as SyncSession
 
 from campfire_server.config import Settings
@@ -208,6 +208,9 @@ def test_info_returns_scenes_and_2d_bootstrap_policy() -> None:
                 "max_occupants": 16,
                 "tile_size": 16,
                 "mood_preset": "cozy_dusk",
+                "scene_source": "builtin",
+                "scene_sha384": None,
+                "workshop_id": None,
             }
             tavern = body["scenes"][1]
             assert tavern == {
@@ -218,6 +221,9 @@ def test_info_returns_scenes_and_2d_bootstrap_policy() -> None:
                 "max_occupants": 16,
                 "tile_size": 16,
                 "mood_preset": "warm_tavern",
+                "scene_source": "builtin",
+                "scene_sha384": None,
+                "workshop_id": None,
             }
 
             with SyncSession(db.engine) as s:
@@ -815,39 +821,41 @@ def test_alembic_0011_remaps_retired_scenes_and_updates_default(tmp_path: Path) 
     eng = create_engine(sqlite_url)
     try:
         with SyncSession(eng) as s:
-            s.add(
-                ServerSettings(
-                    id=1,
-                    community_name="Legacy",
-                    default_campfire_scene_id="starship_bridge_2d_v1",
-                    server_sig_public_key=b"\x01" * 32,
+            s.execute(
+                text(
+                    "INSERT INTO server_settings "
+                    "(id, community_name, max_upload_bytes, user_quota_bytes, "
+                    "max_stream_bitrate_kbps, max_concurrent_streams, require_invite, "
+                    "require_mfa_for_staff, default_campfire_scene_id, "
+                    "server_sig_public_key, nexus_list_publicly, telemetry_opt_in, "
+                    "updated_at) "
+                    "VALUES (1, 'Legacy', 52428800, 2147483648, 6000, 4, true, false, "
+                    "'starship_bridge_2d_v1', :pub, false, false, CURRENT_TIMESTAMP)"
+                ),
+                {"pub": b"\x01" * 32},
+            )
+            for name, pos, scene_id, theme_tag in (
+                ("Old Deck", 0, "starship_bridge_2d_v1", "scifi"),
+                ("Old Outpost", 1, "scifi_outpost_v1", "scifi"),
+                ("Keep 3D", 2, "forest_camp_v1", "fantasy"),
+            ):
+                s.execute(
+                    text(
+                        "INSERT INTO channels "
+                        "(id, name, type, position, is_private, federation_access, "
+                        "current_key_epoch, cek_rotation_pending, theme_tag, scene_id, "
+                        "max_occupants, created_at) "
+                        "VALUES (:id, :name, 'campfire', :position, false, 'local_only', "
+                        "1, false, :theme_tag, :scene_id, 16, CURRENT_TIMESTAMP)"
+                    ),
+                    {
+                        "id": uuid4().hex,
+                        "name": name,
+                        "position": pos,
+                        "theme_tag": theme_tag,
+                        "scene_id": scene_id,
+                    },
                 )
-            )
-            c_2d = Channel(
-                name="Old Deck",
-                type="campfire",
-                position=0,
-                scene_id="starship_bridge_2d_v1",
-                theme_tag="scifi",
-                max_occupants=16,
-            )
-            c_3d = Channel(
-                name="Old Outpost",
-                type="campfire",
-                position=1,
-                scene_id="scifi_outpost_v1",
-                theme_tag="scifi",
-                max_occupants=16,
-            )
-            c_keep = Channel(
-                name="Keep 3D",
-                type="campfire",
-                position=2,
-                scene_id="forest_camp_v1",
-                theme_tag="fantasy",
-                max_occupants=16,
-            )
-            s.add_all([c_2d, c_3d, c_keep])
             s.commit()
 
         command.upgrade(sq_cfg, "head")

@@ -30,6 +30,7 @@ from uuid import UUID
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request, Response, status
+from fastapi.responses import JSONResponse
 from livekit import api as livekit_api
 from pydantic import BaseModel, Field
 from sqlalchemy import delete, or_, select, text
@@ -41,16 +42,35 @@ from campfire_server.db.bootstrap import ensure_server_initialized
 from campfire_server.db.models import (
     AccountClaimToken,
     Attachment,
+    Channel,
+    ChannelKeyEnvelope,
+    CustomRoom,
+    FederatedGuestGrant,
+    FederationDirectoryCard,
+    FederationDmOutbox,
+    FederationReplayNonce,
     PasswordResetToken,
     RecoveryResetChallenge,
     ServerSettings,
     Session,
+    UserIdentityKey,
 )
 from campfire_server.db.session import create_engine_and_sessionmaker
+from campfire_server.federation.discovery import (
+    checkin_to_nexus,
+    sync_peer_directory_gossip,
+)
+from campfire_server.federation.service import (
+    GuestEvictionPlan,
+    execute_guest_eviction_post_commit,
+    flush_federation_outbox,
+)
+from campfire_server.federation.transport import FederationClientProtocol, HttpFederationClient
 from campfire_server.logging_config import configure_logging
 from campfire_server.pqc import (
     HYBRID_SIG_PRIV_LEN,
     PQC_SUITE_VERSION,
+    CryptoOverloadedError,
     HybridSigKeypair,
     decrypt_server_secret,
     encrypt_server_secret,
@@ -60,22 +80,31 @@ from campfire_server.pqc import (
     sig_public_from_private,
 )
 from campfire_server.rooms import (
+    DmCallManager,
     LiveKitService,
     LiveKitServiceProtocol,
     RoomManifestRegistry,
     RoomStateManager,
 )
+from campfire_server.rooms.manifests import manifest_from_custom_room
 from campfire_server.routers import (
     admin,
+    ai_agents,
     attachments,
     auth,
     avatars,
     bots,
     channels,
+    custom_avatars,
+    custom_rooms,
+    discovery,
+    dm_calls,
     dms,
     emojis,
+    federation,
     friends,
     invites,
+    jukebox,
     keys,
     messages,
     polls,
@@ -95,6 +124,10 @@ logger = logging.getLogger("campfire_server")
 _SERVER_IDENTITY_PURPOSE = "server_sig_private_key"
 _LIVEKIT_TOKEN_TTL_SECONDS = 600
 _MAINTENANCE_INTERVAL_SECONDS = 900.0
+_GUEST_REAPER_INTERVAL_SECONDS = 60.0
+_OUTBOX_TICK_INTERVAL_SECONDS = 15.0
+_DISCOVERY_SYNC_INTERVAL_SECONDS = 1800.0
+_DM_CALL_REAPER_INTERVAL_SECONDS = 5.0
 _HEALTHZ_CACHE_TTL_SECONDS = 3.0
 _HEX_SHA384_RE = re.compile(r"^[0-9a-fA-F]{96}$")
 _ROLE_TYPE = Literal["owner", "admin", "moderator", "member"]
@@ -108,6 +141,9 @@ class SceneInfo(BaseModel):
     max_occupants: int
     tile_size: int | None = None
     mood_preset: str | None = None
+    scene_source: str = "builtin"
+    scene_sha384: str | None = None
+    workshop_id: str | None = None
 
 
 class ServerInfoResponse(BaseModel):
@@ -118,6 +154,9 @@ class ServerInfoResponse(BaseModel):
     server_sig_public_key: str
     server_sig_fingerprint_sha384: str
     community_name: str
+    home_domain: str = "campfire.local"
+    federation_enabled: bool = True
+    dm_federation_policy: Literal["local_only", "peered_only", "open"] = "peered_only"
     require_invite: bool
     max_stream_bitrate_kbps: int = 6000
     max_concurrent_streams: int = 4
@@ -125,6 +164,7 @@ class ServerInfoResponse(BaseModel):
     scene_ids: list[str]
     scenes: list[SceneInfo] = Field(default_factory=list)
     default_campfire_scene_id: str = "retro_forest_camp_2d_v1"
+    ai_agents_enabled: bool = False
     has_server_icon: bool = False
     icon_sha256: str | None = None
 
@@ -253,7 +293,12 @@ async def run_maintenance_sweep(
     recovery_challenges_deleted = 0
     password_reset_tokens_deleted = 0
     account_claim_tokens_deleted = 0
+    federation_nonces_deleted = 0
+    federation_outbox_deleted = 0
+    directory_cards_deleted = 0
     orphan_attachments_deleted = 0
+    outbox_delivered_cutoff = now - timedelta(days=7)
+    outbox_failed_cutoff = now - timedelta(days=30)
 
     if session_factory is not None:
         sessions_deleted = await _batch_delete_by_pk(
@@ -286,6 +331,32 @@ async def run_maintenance_sweep(
             or_(
                 AccountClaimToken.expires_at < now,
                 AccountClaimToken.used_at < token_used_cutoff,
+            ),
+            batch_size=batch_size,
+        )
+        async with session_factory() as db:
+            nonce_res = await db.execute(
+                delete(FederationReplayNonce).where(
+                    FederationReplayNonce.expires_at < now
+                )
+            )
+            await db.commit()
+            federation_nonces_deleted = int(nonce_res.rowcount or 0)
+            dir_res = await db.execute(
+                delete(FederationDirectoryCard).where(
+                    FederationDirectoryCard.expires_at < now
+                )
+            )
+            await db.commit()
+            directory_cards_deleted = int(dir_res.rowcount or 0)
+        federation_outbox_deleted = await _batch_delete_by_pk(
+            session_factory,
+            FederationDmOutbox,
+            or_(
+                (FederationDmOutbox.status == "delivered")
+                & (FederationDmOutbox.updated_at < outbox_delivered_cutoff),
+                (FederationDmOutbox.status == "failed")
+                & (FederationDmOutbox.updated_at < outbox_failed_cutoff),
             ),
             batch_size=batch_size,
         )
@@ -334,8 +405,107 @@ async def run_maintenance_sweep(
         "recovery_challenges_deleted": recovery_challenges_deleted,
         "password_reset_tokens_deleted": password_reset_tokens_deleted,
         "account_claim_tokens_deleted": account_claim_tokens_deleted,
+        "federation_nonces_deleted": federation_nonces_deleted,
+        "federation_outbox_deleted": federation_outbox_deleted,
+        "directory_cards_deleted": directory_cards_deleted,
         "orphan_attachments_deleted": orphan_attachments_deleted,
         "rooms_pruned": rooms_pruned,
+    }
+
+
+async def reap_expired_guest_grants(
+    app_state: Any,
+    session_factory: Any,
+) -> dict[str, int]:
+    """Expire stale ``FederatedGuestGrant`` rows, purge envelopes, evict LiveKit & rotate CEK."""
+    if session_factory is None:
+        return {"grants_expired": 0, "channels_affected": 0}
+    now = datetime.now(UTC)
+    plan = GuestEvictionPlan()
+    per_ch_users: dict[UUID, set[UUID]] = {}
+    users_with_remaining_grants: set[UUID] = set()
+    expired_count = 0
+
+    async with session_factory() as db:
+        expired_grants = list(
+            (
+                await db.execute(
+                    select(FederatedGuestGrant).where(FederatedGuestGrant.expires_at <= now)
+                )
+            ).scalars().all()
+        )
+        if not expired_grants:
+            return {"grants_expired": 0, "channels_affected": 0}
+
+        expired_count = len(expired_grants)
+        affected_ch_ids: set[UUID] = set()
+        expired_user_ids: set[UUID] = set()
+        for grant in expired_grants:
+            affected_ch_ids.add(grant.channel_id)
+            expired_user_ids.add(grant.user_id)
+            per_ch_users.setdefault(grant.channel_id, set()).add(grant.user_id)
+            await db.delete(grant)
+
+        if expired_user_ids:
+            rem_rows = (
+                await db.execute(
+                    select(FederatedGuestGrant.user_id).where(
+                        FederatedGuestGrant.user_id.in_(expired_user_ids),
+                        FederatedGuestGrant.expires_at > now,
+                    )
+                )
+            ).scalars().all()
+            users_with_remaining_grants = set(rem_rows)
+
+        for ch_id, uids in per_ch_users.items():
+            guest_dev_ids = list(
+                (
+                    await db.execute(
+                        select(UserIdentityKey.device_id).where(
+                            UserIdentityKey.user_id.in_(uids)
+                        )
+                    )
+                ).scalars().all()
+            )
+            if guest_dev_ids:
+                await db.execute(
+                    delete(ChannelKeyEnvelope).where(
+                        ChannelKeyEnvelope.channel_id == ch_id,
+                        ChannelKeyEnvelope.recipient_device_id.in_(guest_dev_ids),
+                    )
+                )
+
+        if affected_ch_ids:
+            ch_rows = list(
+                (await db.execute(select(Channel).where(Channel.id.in_(affected_ch_ids))))
+                .scalars()
+                .all()
+            )
+            for ch in ch_rows:
+                ch.cek_rotation_pending = True
+                plan.affected_channels.append((ch.id, int(ch.current_key_epoch)))
+
+        await db.commit()
+
+    plan.per_channel_users = per_ch_users
+    plan.revoked_user_ids = sorted(
+        {uid for uids in per_ch_users.values() for uid in uids},
+        key=str,
+    )
+    await execute_guest_eviction_post_commit(
+        app_state,
+        plan,
+        reason="guest_grant_expired",
+        disconnect_users=False,
+    )
+    ws_hub = getattr(app_state, "ws_hub", None)
+    if ws_hub is not None:
+        for uid in plan.revoked_user_ids:
+            if uid not in users_with_remaining_grants:
+                ws_hub.clear_guest_channels(uid)
+    return {
+        "grants_expired": expired_count,
+        "channels_affected": len(plan.affected_channels),
     }
 
 
@@ -347,6 +517,8 @@ def create_app(
     room_manifests: RoomManifestRegistry | None = None,
     room_state: RoomStateManager | None = None,
     ws_hub: AppWsHub | None = None,
+    federation_client: FederationClientProtocol | None = None,
+    dm_calls_manager: DmCallManager | None = None,
 ) -> FastAPI:
     """Construct the FastAPI application with optional injected services."""
     cfg = settings or Settings()
@@ -384,8 +556,37 @@ def create_app(
                     "database bootstrap skipped at startup; run migrations if pending",
                     extra={"error": type(exc).__name__},
                 )
+            try:
+                async with active_session_factory() as db_session:
+                    custom_rows = (
+                        await db_session.execute(
+                            select(CustomRoom).order_by(CustomRoom.scene_id.asc())
+                        )
+                    ).scalars().all()
+                    for custom_row in custom_rows:
+                        try:
+                            app.state.room_manifests.register_custom_manifest(
+                                manifest_from_custom_room(custom_row)
+                            )
+                        except ValueError as exc:
+                            logger.warning(
+                                "skipping invalid custom room manifest at startup",
+                                extra={
+                                    "scene_id": custom_row.scene_id,
+                                    "error": str(exc),
+                                },
+                            )
+            except (SQLAlchemyError, OSError) as exc:
+                logger.warning(
+                    "custom room manifest load skipped at startup; run migrations if pending",
+                    extra={"error": type(exc).__name__},
+                )
 
         maintenance_task: asyncio.Task[None] | None = None
+        guest_reaper_task: asyncio.Task[None] | None = None
+        outbox_task: asyncio.Task[None] | None = None
+        discovery_task: asyncio.Task[None] | None = None
+        dm_call_reaper_task: asyncio.Task[None] | None = None
 
         async def _maintenance_loop() -> None:
             while True:
@@ -396,6 +597,11 @@ def create_app(
                         cfg.uploads_dir,
                         app.state.room_state,
                     )
+                    outbox_summary = await flush_federation_outbox(
+                        app.state,
+                        app.state.db_session_factory,
+                    )
+                    summary.update({f"outbox_{k}": v for k, v in outbox_summary.items()})
                     logger.info("maintenance sweep completed", extra=summary)
                 except asyncio.CancelledError:
                     raise
@@ -405,12 +611,152 @@ def create_app(
                         extra={"error": type(exc).__name__},
                     )
 
+        async def _guest_reaper_loop() -> None:
+            while True:
+                await asyncio.sleep(_GUEST_REAPER_INTERVAL_SECONDS)
+                try:
+                    reap_summary = await reap_expired_guest_grants(
+                        app.state,
+                        app.state.db_session_factory,
+                    )
+                    if reap_summary["grants_expired"] > 0:
+                        logger.info("expired guest grants reaped", extra=reap_summary)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning(
+                        "guest expiry reaper failed",
+                        extra={"error": type(exc).__name__},
+                    )
+
+        async def _outbox_tick_loop() -> None:
+            while True:
+                await asyncio.sleep(_OUTBOX_TICK_INTERVAL_SECONDS)
+                try:
+                    db_factory = app.state.db_session_factory
+                    if db_factory is None:
+                        continue
+                    now = datetime.now(UTC)
+                    async with db_factory() as db_session:
+                        due_id = (
+                            await db_session.execute(
+                                select(FederationDmOutbox.id)
+                                .where(
+                                    FederationDmOutbox.status == "pending",
+                                    FederationDmOutbox.next_attempt_at <= now,
+                                )
+                                .limit(1)
+                            )
+                        ).scalar_one_or_none()
+                    if due_id is not None:
+                        await flush_federation_outbox(app.state, db_factory)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning(
+                        "federation outbox tick failed",
+                        extra={"error": type(exc).__name__},
+                    )
+
+        async def _discovery_loop() -> None:
+            while True:
+                await asyncio.sleep(_DISCOVERY_SYNC_INTERVAL_SECONDS)
+                try:
+                    db_factory = app.state.db_session_factory
+                    if db_factory is None:
+                        continue
+                    async with db_factory() as db_session:
+                        s_cfg = await db_session.get(ServerSettings, 1)
+                    if s_cfg is None:
+                        continue
+                    if s_cfg.federation_enabled and s_cfg.discovery_gossip_enabled:
+                        await sync_peer_directory_gossip(app.state, db_factory)
+                    if s_cfg.nexus_url and (
+                        (s_cfg.federation_enabled and s_cfg.nexus_list_publicly)
+                        or s_cfg.telemetry_opt_in
+                    ):
+                        await checkin_to_nexus(app.state, db_factory)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning(
+                        "discovery periodic task failed",
+                        extra={"error": type(exc).__name__},
+                    )
+
+        async def _dm_call_reaper_loop() -> None:
+            from campfire_server.db.models import DmParticipant, User, effective_username
+            from campfire_server.routers.dm_calls import cleanup_ended_dm_call
+
+            while True:
+                await asyncio.sleep(_DM_CALL_REAPER_INTERVAL_SECONDS)
+                try:
+                    expired_calls = await app.state.dm_calls.expire_stale_rings()
+                    if not expired_calls:
+                        continue
+                    db_factory = app.state.db_session_factory
+                    for call in expired_calls:
+                        local_user_ids = list(call.accepted_user_ids | call.ringing_user_ids)
+                        remote_info: tuple[str, str, str] | None = None
+                        if db_factory is not None:
+                            async with db_factory() as db_session:
+                                members = (
+                                    await db_session.execute(
+                                        select(User)
+                                        .join(DmParticipant, DmParticipant.user_id == User.id)
+                                        .where(DmParticipant.dm_thread_id == call.dm_id)
+                                    )
+                                ).scalars().all()
+                                local_user_ids = [m.id for m in members if not m.is_remote]
+                                remote_peer = next((m for m in members if m.is_remote), None)
+                                if remote_peer is not None:
+                                    remote_info = (
+                                        remote_peer.home_domain.strip().lower(),
+                                        call.initiator_handle,
+                                        effective_username(remote_peer).lower(),
+                                    )
+                        is_ring_timeout = call.status == "ringing"
+                        await cleanup_ended_dm_call(
+                            app.state,
+                            db_factory,
+                            call,
+                            local_user_ids=local_user_ids,
+                            remote_peer_info=remote_info,
+                            extra_event_types=["dm_call_timeout"] if is_ring_timeout else None,
+                            reason="timeout" if is_ring_timeout else "lease_expired",
+                            s2s_action="timeout" if is_ring_timeout else "end",
+                            notify_remote=call.is_federated and remote_info is not None,
+                        )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning(
+                        "dm call ring reaper failed",
+                        extra={"error": type(exc).__name__},
+                    )
+
         async with httpx.AsyncClient() as http_client:
             app.state.http_client = http_client
+            dm_call_reaper_task = asyncio.create_task(
+                _dm_call_reaper_loop(),
+                name="campfire-dm-call-reaper",
+            )
             if active_session_factory is not None:
                 maintenance_task = asyncio.create_task(
                     _maintenance_loop(),
                     name="campfire-maintenance-reaper",
+                )
+                guest_reaper_task = asyncio.create_task(
+                    _guest_reaper_loop(),
+                    name="campfire-guest-expiry-reaper",
+                )
+                outbox_task = asyncio.create_task(
+                    _outbox_tick_loop(),
+                    name="campfire-federation-outbox",
+                )
+                discovery_task = asyncio.create_task(
+                    _discovery_loop(),
+                    name="campfire-discovery-sync",
                 )
             logger.info(
                 "campfire-server started",
@@ -426,10 +772,21 @@ def create_app(
             try:
                 yield
             finally:
-                if maintenance_task is not None:
-                    maintenance_task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await maintenance_task
+                for bg_task in (
+                    maintenance_task,
+                    guest_reaper_task,
+                    outbox_task,
+                    discovery_task,
+                    dm_call_reaper_task,
+                ):
+                    if bg_task is not None:
+                        bg_task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await bg_task
+
+        fed_aclose = getattr(app.state.federation_client, "aclose", None)
+        if callable(fed_aclose):
+            await fed_aclose()
 
         lk_aclose = getattr(app.state.livekit_service, "aclose", None)
         if callable(lk_aclose):
@@ -458,8 +815,21 @@ def create_app(
     app.state.healthz_lock_by_loop = {}
     app.state.room_manifests = room_manifests or RoomManifestRegistry(cfg.room_manifests_dir)
     app.state.room_state = room_state or RoomStateManager()
+    app.state.dm_calls = dm_calls_manager or DmCallManager()
     app.state.ws_hub = ws_hub or AppWsHub()
     app.state.livekit_service = livekit_service or LiveKitService(cfg)
+    app.state.federation_client = federation_client or HttpFederationClient()
+
+    @app.exception_handler(CryptoOverloadedError)
+    async def _crypto_overloaded_handler(
+        _request: Request,
+        _exc: CryptoOverloadedError,
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={"detail": "Server cryptographic workers busy; please retry shortly"},
+            headers={"Retry-After": "2"},
+        )
 
     @app.get("/api/v1/info", response_model=ServerInfoResponse, tags=["discovery"])
     async def get_server_info() -> ServerInfoResponse:
@@ -481,6 +851,13 @@ def create_app(
             "bots_e2ee",
             "slash_commands",
             "web_lite",
+            "custom_rooms_cfroom",
+            "workshop_rooms",
+            "jukebox_e2ee",
+            "custom_avatars",
+            "group_dms_e2ee",
+            "room_toys",
+            "ai_agents_opt_in",
         ):
             if cap not in caps:
                 caps.append(cap)
@@ -503,6 +880,9 @@ def create_app(
                 max_occupants=m.max_occupants,
                 tile_size=m.tile_size,
                 mood_preset=m.mood_preset,
+                scene_source=m.scene_source,
+                scene_sha384=m.scene_sha384,
+                workshop_id=m.workshop_id,
             )
             for m in manifests
         ]
@@ -521,6 +901,13 @@ def create_app(
             server_sig_public_key=server_pub_b64,
             server_sig_fingerprint_sha384=server_fp_hex,
             community_name=server_cfg.community_name if server_cfg else cfg.community_name,
+            home_domain=cfg.home_domain.strip().lower(),
+            federation_enabled=(
+                bool(server_cfg.federation_enabled) if server_cfg is not None else True
+            ),
+            dm_federation_policy=(
+                server_cfg.dm_federation_policy if server_cfg is not None else "peered_only"
+            ),  # type: ignore[arg-type]
             require_invite=server_cfg.require_invite if server_cfg else cfg.require_invite,
             max_stream_bitrate_kbps=server_cfg.max_stream_bitrate_kbps if server_cfg else 6000,
             max_concurrent_streams=server_cfg.max_concurrent_streams if server_cfg else 4,
@@ -528,6 +915,9 @@ def create_app(
             scene_ids=scene_ids,
             scenes=scenes,
             default_campfire_scene_id=default_scene_id,
+            ai_agents_enabled=(
+                bool(server_cfg.ai_agents_enabled) if server_cfg is not None else False
+            ),
             has_server_icon=has_icon,
             icon_sha256=server_cfg.icon_sha256 if (server_cfg and has_icon) else None,
         )
@@ -660,6 +1050,7 @@ def create_app(
     app.include_router(users.router)
     app.include_router(friends.router)
     app.include_router(dms.router)
+    app.include_router(dm_calls.router)
     app.include_router(keys.router)
     app.include_router(channels.router)
     app.include_router(messages.router)
@@ -672,9 +1063,15 @@ def create_app(
     app.include_router(webhooks.router)
     app.include_router(ws.router)
     app.include_router(avatars.router)
+    app.include_router(custom_avatars.router)
+    app.include_router(custom_rooms.router)
+    app.include_router(jukebox.router)
     app.include_router(invites.router)
     app.include_router(bots.router)
+    app.include_router(ai_agents.router)
     app.include_router(admin.router)
+    app.include_router(federation.router)
+    app.include_router(discovery.router)
 
     if cfg.dev_mode:
 

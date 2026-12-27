@@ -30,6 +30,11 @@ DEFAULT_CAPABILITIES: Final[list[str]] = [
     "reactions",
     "custom_emojis",
     "encrypted_attachments",
+    "federation_v1",
+    "discovery_v1",
+    "dm_calling_v1",
+    "federated_dm_attachments_v1",
+    "p2p_file_transfer_v1",
 ]
 
 # Known .env.example / development placeholders rejected when CAMPFIRE_DEV_MODE=false
@@ -106,6 +111,23 @@ class Settings(BaseSettings):
     smtp_starttls: bool = Field(default=True)
     smtp_tls: bool = Field(default=False)
 
+    # Optional comma-separated hostnames permitted for local Ollama HTTP endpoints.
+    # Empty by default so all non-allowlisted HTTP / private-IP endpoints stay blocked.
+    ollama_allowlist: str = Field(default="")
+
+    # Phase 8 federation settings: optional canonical public base URL for .well-known
+    # discovery, and optional comma-separated host allowlist permitting http:// or
+    # private/loopback addresses for local/LAN/test federation peers.
+    public_base_url: str | None = Field(default=None)
+    federation_allowlist: str = Field(default="")
+
+    # Phase 9.8 optional P2P ICE (STUN/TURN) configuration — empty by default
+    # so zero third-party STUN leaks occur unless explicitly configured by operator.
+    p2p_stun_urls: str = Field(default="")
+    p2p_turn_urls: str = Field(default="")
+    p2p_turn_secret: SecretStr = Field(default_factory=lambda: SecretStr(""))
+    p2p_turn_ttl_seconds: int = Field(default=3600, ge=60, le=86400)
+
     log_level: str = Field(default="INFO")
 
     @field_validator("default_campfire_scene_id")
@@ -178,3 +200,15 @@ class Settings(BaseSettings):
     @property
     def secret_key_bytes(self) -> bytes:
         return bytes.fromhex(self.secret_key.get_secret_value().strip())
+
+    @property
+    def ollama_allowlist_hosts(self) -> tuple[str, ...]:
+        from campfire_server.security.ssrf import parse_ollama_allowlist
+
+        return parse_ollama_allowlist(self.ollama_allowlist)
+
+    @property
+    def federation_allowlist_hosts(self) -> tuple[str, ...]:
+        from campfire_server.security.ssrf import parse_ollama_allowlist
+
+        return parse_ollama_allowlist(self.federation_allowlist)

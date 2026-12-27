@@ -65,6 +65,11 @@ async def create_invite(
     auth: AuthContext = Depends(require_role("owner", "admin")),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> InviteCreatedResponse:
+    if payload.grants_role == "guest":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot create invites granting the guest role",
+        )
     if payload.grants_role in ("owner", "admin") and auth.role != "owner":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,

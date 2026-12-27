@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -19,6 +20,7 @@ VALID_PRESENCE_STATES = frozenset({"online", "idle", "dnd"})
 MAX_CONNECTIONS_PER_USER = 8
 WS_SEND_TIMEOUT_SECONDS = 5.0
 WS_QUEUE_MAXSIZE = 256
+_PRESENCE_COALESCE_WINDOW_SECONDS = 2.0
 _DRAIN_SENTINEL: object = object()
 
 
@@ -52,6 +54,8 @@ class WsConnection:
     device_id: str
     session_jti: str
     is_bot: bool = False
+    is_guest: bool = False
+    home_domain: str | None = None
     send_queue: asyncio.Queue[object] = field(
         default_factory=lambda: asyncio.Queue(maxsize=WS_QUEUE_MAXSIZE)
     )
@@ -71,8 +75,11 @@ class AppWsHub:
     ) -> None:
         self._connections: dict[str, set[WsConnection]] = {}
         self._presence: dict[str, str] = {}
+        self._last_presence_broadcast: dict[str, tuple[str, float]] = {}
         self._bot_channel_grants: dict[str, set[str]] = {}
         self._bot_users: set[str] = set()
+        self._guest_channel_grants: dict[str, set[str]] = {}
+        self._guest_users: dict[str, str] = {}  # user_id -> home_domain
         self._max_connections_per_user = max_connections_per_user
         self._send_timeout_seconds = send_timeout_seconds
         self._queue_maxsize = queue_maxsize
@@ -104,6 +111,43 @@ class AppWsHub:
         """Clear all cached WS channel grants for a deleted/revoked bot."""
         bkey = _norm_id(bot_user_id)
         self._bot_channel_grants.pop(bkey, None)
+
+    def set_guest_channels(
+        self,
+        guest_user_id: str | UUID,
+        home_domain: str,
+        channel_ids: set[str] | set[UUID],
+    ) -> None:
+        """Replace cached allowed channel IDs used to strictly isolate guest WS fanout."""
+        gkey = _norm_id(guest_user_id)
+        self._guest_users[gkey] = home_domain.strip().lower()
+        self._guest_channel_grants[gkey] = {_norm_id(cid) for cid in channel_ids}
+
+    def grant_guest_channel(
+        self,
+        guest_user_id: str | UUID,
+        channel_id: str | UUID,
+        *,
+        home_domain: str | None = None,
+    ) -> None:
+        """Add ``channel_id`` to a guest's WS delivery allowlist."""
+        gkey = _norm_id(guest_user_id)
+        if home_domain is not None:
+            self._guest_users[gkey] = home_domain.strip().lower()
+        self._guest_channel_grants.setdefault(gkey, set()).add(_norm_id(channel_id))
+
+    def revoke_guest_channel(self, guest_user_id: str | UUID, channel_id: str | UUID) -> None:
+        """Remove ``channel_id`` from a guest's WS delivery allowlist."""
+        gkey = _norm_id(guest_user_id)
+        grants = self._guest_channel_grants.get(gkey)
+        if grants is not None:
+            grants.discard(_norm_id(channel_id))
+
+    def clear_guest_channels(self, guest_user_id: str | UUID) -> None:
+        """Clear cached WS channel grants for a guest user."""
+        gkey = _norm_id(guest_user_id)
+        self._guest_channel_grants.pop(gkey, None)
+        self._guest_users.pop(gkey, None)
 
     def connection_count(self, user_id: str | UUID) -> int:
         bucket = self._connections.get(_norm_id(user_id))
@@ -153,12 +197,17 @@ class AppWsHub:
         session_jti: str,
         *,
         is_bot: bool = False,
+        is_guest: bool = False,
+        home_domain: str | None = None,
     ) -> tuple[WsConnection, bool]:
         """Register an authenticated socket. Returns ``(connection, became_online)``."""
         ukey = _norm_id(user_id)
         dkey = _norm_id(device_id)
+        norm_domain = home_domain.strip().lower() if home_domain else None
         if is_bot:
             self._bot_users.add(ukey)
+        if is_guest:
+            self._guest_users[ukey] = norm_domain or ""
         bucket = self._connections.get(ukey)
         if bucket is not None and len(bucket) >= self._max_connections_per_user:
             raise WsConnectionLimitError(
@@ -171,6 +220,8 @@ class AppWsHub:
             device_id=dkey,
             session_jti=session_jti,
             is_bot=is_bot,
+            is_guest=is_guest,
+            home_domain=norm_domain,
             send_queue=asyncio.Queue(maxsize=self._queue_maxsize),
         )
         became_online = False
@@ -204,6 +255,7 @@ class AppWsHub:
         if not bucket:
             del self._connections[conn.user_id]
             self._presence.pop(conn.user_id, None)
+            self._guest_users.pop(conn.user_id, None)
             return True
         return False
 
@@ -301,19 +353,79 @@ class AppWsHub:
                 sent += 1
         return sent
 
+    def should_broadcast_presence(self, user_id: str | UUID, status: str) -> bool:
+        """Coalesce duplicate identical presence bursts within a short reconnect window."""
+        ukey = _norm_id(user_id)
+        now = time.monotonic()
+        prev = self._last_presence_broadcast.get(ukey)
+        if (
+            prev is not None
+            and prev[0] == status
+            and (now - prev[1]) < _PRESENCE_COALESCE_WINDOW_SECONDS
+        ):
+            return False
+        self._last_presence_broadcast[ukey] = (status, now)
+        if len(self._last_presence_broadcast) > 4096:
+            cutoff = now - (_PRESENCE_COALESCE_WINDOW_SECONDS * 2)
+            stale = [k for k, (_, ts) in self._last_presence_broadcast.items() if ts < cutoff]
+            for k in stale:
+                self._last_presence_broadcast.pop(k, None)
+        return True
+
     async def send_to_user(
         self,
         user_id: str | UUID,
         event_type: str,
         payload: dict[str, Any],
+        *,
+        device_id: str | UUID | None = None,
     ) -> int:
-        """Enqueue an event envelope non-blockingly to all active connections for ``user_id``."""
+        """Enqueue an event envelope non-blockingly to ``user_id``'s active connections."""
         ukey = _norm_id(user_id)
         bucket = self._connections.get(ukey)
         if not bucket:
             return 0
+        targets = (
+            [conn for conn in list(bucket) if conn.device_id == _norm_id(device_id)]
+            if device_id is not None
+            else list(bucket)
+        )
+        if not targets:
+            return 0
         raw_frame = self._serialize_envelope(event_type, payload)
-        return await self._fanout(list(bucket), raw_frame)
+        return await self._fanout(targets, raw_frame)
+
+    async def send_to_users(
+        self,
+        user_ids: list[str | UUID] | set[str] | set[UUID],
+        event_type: str,
+        payload: dict[str, Any],
+    ) -> int:
+        """Pre-serialize an event envelope ONCE and enqueue to all active target connections."""
+        if not user_ids:
+            return 0
+        seen_users: set[str] = set()
+        dedup_ids: list[str | UUID] = []
+        for uid in user_ids:
+            ukey = _norm_id(uid)
+            if ukey in seen_users:
+                continue
+            seen_users.add(ukey)
+            dedup_ids.append(uid)
+        if type(self).send_to_user is not AppWsHub.send_to_user:
+            sent = 0
+            for uid in dedup_ids:
+                sent += await self.send_to_user(uid, event_type, payload)
+            return sent
+        targets: list[WsConnection] = []
+        for ukey in seen_users:
+            bucket = self._connections.get(ukey)
+            if bucket:
+                targets.extend(bucket)
+        if not targets:
+            return 0
+        raw_frame = self._serialize_envelope(event_type, payload)
+        return await self._fanout(targets, raw_frame)
 
     async def broadcast_all(
         self,
@@ -338,6 +450,8 @@ class AppWsHub:
             if excluded and ukey in excluded:
                 continue
             if not include_bots and ukey in self._bot_users:
+                continue
+            if ukey in self._guest_users:
                 continue
             targets.extend(bucket)
         if not targets:
@@ -364,6 +478,10 @@ class AppWsHub:
                     continue
                 if ukey in self._bot_users and ckey not in self._bot_channel_grants.get(ukey, ()):
                     continue
+                if ukey in self._guest_users and ckey not in self._guest_channel_grants.get(
+                    ukey, ()
+                ):
+                    continue
                 targets.extend(bucket)
         else:
             target_ids = {_norm_id(uid) for uid in member_user_ids}
@@ -374,6 +492,10 @@ class AppWsHub:
                 if not bucket:
                     continue
                 if ukey in self._bot_users and ckey not in self._bot_channel_grants.get(ukey, ()):
+                    continue
+                if ukey in self._guest_users and ckey not in self._guest_channel_grants.get(
+                    ukey, ()
+                ):
                     continue
                 targets.extend(bucket)
             # Include bots explicitly granted to private channels.
@@ -415,6 +537,24 @@ class AppWsHub:
                     extra={"user_id": ukey, "error": type(exc).__name__},
                 )
             closed += 1
+        return closed
+
+    async def disconnect_domain_guests(
+        self,
+        domain: str,
+        *,
+        code: int = 4403,
+        reason: str = "peer_suspended",
+    ) -> int:
+        """Disconnect all active WebSocket connections belonging to guests from ``domain``."""
+        norm_domain = domain.strip().lower()
+        target_users = [
+            ukey for ukey, dom in list(self._guest_users.items()) if dom == norm_domain
+        ]
+        closed = 0
+        for ukey in target_users:
+            self.clear_guest_channels(ukey)
+            closed += await self.disconnect_user(ukey, code=code, reason=reason)
         return closed
 
     async def disconnect_device(

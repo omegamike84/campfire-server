@@ -16,7 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from campfire_server.db.models import AvatarPreset, User, UserCampfireAvatar
 from campfire_server.routers.channels import ensure_channel_access
-from campfire_server.security.deps import AuthContext, get_current_auth, get_db
+from campfire_server.security.deps import AuthContext, ensure_not_guest, get_current_auth, get_db
 from campfire_server.security.rate_limit import check_rate_limit
 
 router = APIRouter(prefix="/api/v1/avatars", tags=["avatars"])
@@ -158,6 +158,7 @@ async def list_avatar_presets(
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> list[AvatarPresetPublic]:
+    ensure_not_guest(auth, "Guests cannot manage avatar presets")
     rows = (
         await db.execute(
             select(AvatarPreset)
@@ -175,6 +176,7 @@ async def create_avatar_preset(
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> AvatarPresetPublic:
+    ensure_not_guest(auth, "Guests cannot manage avatar presets")
     check_rate_limit(
         request,
         "avatars_write",
@@ -235,6 +237,7 @@ async def upsert_avatar_preset(
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> AvatarPresetPublic:
+    ensure_not_guest(auth, "Guests cannot manage avatar presets")
     check_rate_limit(
         request,
         "avatars_write",
@@ -321,6 +324,7 @@ async def delete_avatar_preset(
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> Response:
+    ensure_not_guest(auth, "Guests cannot manage avatar presets")
     check_rate_limit(
         request,
         "avatars_write",
@@ -365,6 +369,7 @@ async def list_channel_avatar_overrides(
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> list[ChannelAvatarOverridePublic]:
+    ensure_not_guest(auth, "Guests cannot manage avatar presets")
     rows = (
         await db.execute(
             select(UserCampfireAvatar)
@@ -386,6 +391,7 @@ async def set_channel_avatar_override(
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> ChannelAvatarOverridePublic:
+    ensure_not_guest(auth, "Guests cannot manage avatar presets")
     check_rate_limit(
         request,
         "avatars_write",
@@ -393,7 +399,9 @@ async def set_channel_avatar_override(
         window_seconds=_AVATAR_WRITE_WINDOW_SECONDS,
         extra_key=str(auth.user.id),
     )
-    channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    channel = await ensure_channel_access(
+        db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
     if channel.type != "campfire":
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -445,6 +453,7 @@ async def delete_channel_avatar_override(
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> Response:
+    ensure_not_guest(auth, "Guests cannot manage avatar presets")
     check_rate_limit(
         request,
         "avatars_write",

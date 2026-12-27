@@ -363,6 +363,16 @@ class RoomStateManager:
         self._prune_expired_reservations(room, self._clock())
         return set(room.occupants.keys()) | set(room.reservations.keys())
 
+    def all_active_occupant_ids(self) -> set[str]:
+        """Return normalized user IDs active or reserved in ANY channel room."""
+        now = self._clock()
+        found: set[str] = set()
+        for room in list(self._rooms.values()):
+            self._prune_expired_reservations(room, now)
+            found.update(room.occupants.keys())
+            found.update(room.reservations.keys())
+        return found
+
     def active_channel_ids_for_user(self, user_id: str | UUID) -> list[str]:
         """Return normalized channel IDs where ``user_id`` holds any room/stream state."""
         ukey = _norm_id(user_id)

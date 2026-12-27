@@ -44,6 +44,7 @@ from campfire_server.security.deps import (
     STAFF_ROLES,
     AuthContext,
     check_moderation_hierarchy,
+    ensure_not_guest,
     ensure_staff_mfa_enrolled,
     get_current_auth,
     get_db,
@@ -231,6 +232,7 @@ async def create_poll(
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> PollSummary:
+    ensure_not_guest(auth, "Guests cannot create polls")
     check_rate_limit(
         request,
         "channel_poll",
@@ -243,7 +245,9 @@ async def create_poll(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="sender_device_id must match the authenticated device",
         )
-    channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    channel = await ensure_channel_access(
+        db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
     await ensure_dm_not_blocked(db, channel, auth.user.id)
     room_state = getattr(request.app.state, "room_state", None)
     if room_state is not None and room_state.is_kicked_excluded(channel.id, auth.user.id):
@@ -469,6 +473,7 @@ async def vote_poll(
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> PollSummary:
+    ensure_not_guest(auth, "Guests cannot vote on polls")
     check_rate_limit(
         request,
         "poll_vote",
@@ -482,7 +487,9 @@ async def vote_poll(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Poll not found",
         )
-    channel = await ensure_channel_access(db, poll.channel_id, auth.user.id)
+    channel = await ensure_channel_access(
+        db, poll.channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
     await ensure_dm_not_blocked(db, channel, auth.user.id)
     room_state = getattr(request.app.state, "room_state", None)
     if room_state is not None and room_state.is_kicked_excluded(channel.id, auth.user.id):
@@ -587,13 +594,16 @@ async def close_poll(
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> PollSummary:
+    ensure_not_guest(auth, "Guests cannot close polls")
     poll = await db.get(Poll, poll_id)
     if poll is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Poll not found",
         )
-    channel = await ensure_channel_access(db, poll.channel_id, auth.user.id)
+    channel = await ensure_channel_access(
+        db, poll.channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
     await ensure_dm_not_blocked(db, channel, auth.user.id)
     room_state = getattr(request.app.state, "room_state", None)
     if room_state is not None and room_state.is_kicked_excluded(channel.id, auth.user.id):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import re
@@ -32,7 +33,9 @@ from campfire_server.db.models import (
     Channel,
     ChannelMember,
     ChannelReadState,
+    CustomAvatarAsset,
     DmParticipant,
+    DmThread,
     Friendship,
     Invite,
     ModerationLog,
@@ -45,6 +48,8 @@ from campfire_server.db.models import (
     UserIdentityKey,
     UserKeyBackup,
     UserMfaBackupCode,
+    effective_username,
+    format_user_handle,
 )
 from campfire_server.pqc import (
     ARGON2_HASH_LEN,
@@ -71,7 +76,13 @@ from campfire_server.routers.schemas import (
     KeyBackupPublic,
     UserPublic,
 )
-from campfire_server.security.deps import STAFF_ROLES, AuthContext, get_current_auth, get_db
+from campfire_server.security.deps import (
+    STAFF_ROLES,
+    AuthContext,
+    ensure_not_guest,
+    get_current_auth,
+    get_db,
+)
 from campfire_server.security.rate_limit import (
     SlidingWindowRateLimiter,
     check_rate_limit,
@@ -370,12 +381,13 @@ def _user_to_public(user: User) -> UserPublic:
     has_avatar = bool(user.avatar_sha256)
     return UserPublic(
         id=user.id,
-        username=user.username,
+        username=effective_username(user),
         display_name=user.display_name,
         home_domain=user.home_domain,
-        handle=f"{user.username}@{user.home_domain}",
+        handle=format_user_handle(user),
         role=user.role,  # type: ignore[arg-type]
         is_bot=user.is_bot,
+        is_remote=bool(user.is_remote),
         has_avatar=has_avatar,
         avatar_sha256=user.avatar_sha256 if has_avatar else None,
         mfa_enabled=user.mfa_enabled,
@@ -874,7 +886,7 @@ async def login_challenge(
     user = (
         await db.execute(select(User).where(User.username == username_lower))
     ).scalar_one_or_none()
-    if user is not None and user.status == "active":
+    if user is not None and user.status == "active" and not user.is_remote:
         backup = await db.get(UserKeyBackup, user.id)
         kdf_params = (
             dict(backup.kdf_params_json) if backup is not None else dict(DEFAULT_KDF_PARAMS)
@@ -916,7 +928,7 @@ async def login(
         else _DUMMY_ARGON2_HASH
     )
     pw_ok = await verify_auth_secret_async(stored_hash, auth_secret)
-    if user is None or not pw_ok:
+    if user is None or user.is_remote or not pw_ok:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid username or credentials",
@@ -1113,6 +1125,13 @@ async def refresh_session(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Account is inactive or banned",
         )
+    if user.is_remote or user.role == "guest":
+        session_row.revoked_at = now
+        await db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Guest sessions are non-refreshable",
+        )
 
     revoked_device = (
         await db.execute(
@@ -1255,6 +1274,7 @@ async def delete_me(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> AccountDeleteResponse:
     """Permanently delete (anonymize & wipe credentials of) the caller's account."""
+    ensure_not_guest(auth, "Guests cannot delete accounts on this server")
     check_rate_limit(
         request,
         "auth_delete_me",
@@ -1397,6 +1417,21 @@ async def delete_me(
     await db.execute(delete(ChannelReadState).where(ChannelReadState.user_id == user_id))
     await db.execute(delete(UserCampfireAvatar).where(UserCampfireAvatar.user_id == user_id))
     await db.execute(delete(AvatarPreset).where(AvatarPreset.user_id == user_id))
+    avatar_asset_paths = [
+        p
+        for p in (
+            await db.execute(
+                select(CustomAvatarAsset.storage_uuid_path).where(
+                    CustomAvatarAsset.owner_id == user_id,
+                    CustomAvatarAsset.storage_uuid_path.is_not(None),
+                )
+            )
+        )
+        .scalars()
+        .all()
+        if p
+    ]
+    await db.execute(delete(CustomAvatarAsset).where(CustomAvatarAsset.owner_id == user_id))
     # Scrub caller's friendships and any peer non-blocked rows; anonymize retained blocks.
     await db.execute(
         delete(Friendship).where(
@@ -1412,21 +1447,60 @@ async def delete_me(
         )
         .values(peer_handle=anon_handle)
     )
-    # Scrub deleted user's handle from peers' dm_participants rows (stores the other party).
-    dm_thread_ids = (
+    # Scrub deleted user's handle from 1:1 peers' dm_participants rows and cleanly
+    # leave any group DMs (transferring owner_id or deleting empty threads).
+    dm_rows = (
         await db.execute(
-            select(DmParticipant.dm_thread_id).where(DmParticipant.user_id == user_id)
+            select(DmThread.id, DmThread.is_group, DmThread.owner_id)
+            .join(DmParticipant, DmParticipant.dm_thread_id == DmThread.id)
+            .where(DmParticipant.user_id == user_id)
         )
-    ).scalars().all()
-    if dm_thread_ids:
+    ).all()
+    one_to_one_dm_ids = [dm_id for dm_id, is_group, _ in dm_rows if not is_group]
+    group_dm_rows = [(dm_id, owner_id) for dm_id, is_group, owner_id in dm_rows if is_group]
+    if one_to_one_dm_ids:
         await db.execute(
             update(DmParticipant)
             .where(
-                DmParticipant.dm_thread_id.in_(dm_thread_ids),
+                DmParticipant.dm_thread_id.in_(one_to_one_dm_ids),
                 DmParticipant.user_id != user_id,
             )
             .values(peer_handle=anon_handle)
         )
+    surviving_group_dm_members: dict[UUID, list[UUID]] = {}
+    if group_dm_rows:
+        group_dm_ids = [dm_id for dm_id, _ in group_dm_rows]
+        await db.execute(
+            delete(DmParticipant).where(
+                DmParticipant.dm_thread_id.in_(group_dm_ids),
+                DmParticipant.user_id == user_id,
+            )
+        )
+        await db.flush()
+        for dm_id, owner_id in group_dm_rows:
+            remaining_member_ids = list(
+                (
+                    await db.execute(
+                        select(DmParticipant.user_id)
+                        .where(DmParticipant.dm_thread_id == dm_id)
+                        .order_by(DmParticipant.joined_at.asc(), DmParticipant.user_id.asc())
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            if not remaining_member_ids:
+                ch_row = await db.get(Channel, dm_id)
+                if ch_row is not None:
+                    await db.delete(ch_row)
+            else:
+                if owner_id == user_id:
+                    await db.execute(
+                        update(DmThread)
+                        .where(DmThread.id == dm_id)
+                        .values(owner_id=remaining_member_ids[0])
+                    )
+                surviving_group_dm_members[dm_id] = remaining_member_ids
     await db.flush()
 
     private_ch_ids = [ch_id for ch_id, ch_priv, _, _ in affected_channels if ch_priv]
@@ -1474,11 +1548,29 @@ async def delete_me(
         )
     )
     await db.commit()
-    # Release DB connection before external LiveKit RPCs and WS fan-out.
+    ws_hub = getattr(request.app.state, "ws_hub", None)
+    group_dm_updated_events: list[tuple[UUID, dict[str, object]]] = []
+    if ws_hub is not None and surviving_group_dm_members:
+        from campfire_server.routers.dms import _load_dm_summary_for_user
+
+        for dm_id, remaining_member_ids in surviving_group_dm_members.items():
+            for member_id in remaining_member_ids:
+                summary = await _load_dm_summary_for_user(db, dm_id, member_id, ws_hub)
+                group_dm_updated_events.append((member_id, summary.model_dump(mode="json")))
+    # Release DB connection before disk cleanup, external LiveKit RPCs, and WS fan-out.
     await db.close()
 
+    if avatar_asset_paths:
+        from campfire_server.routers.attachments import safe_unlink_upload
+
+        for stored_path in avatar_asset_paths:
+            await asyncio.to_thread(safe_unlink_upload, settings.uploads_dir, stored_path)
+
     lk_service: LiveKitServiceProtocol | None = getattr(request.app.state, "livekit_service", None)
-    ws_hub = getattr(request.app.state, "ws_hub", None)
+
+    if ws_hub is not None and group_dm_updated_events:
+        for member_id, event_payload in group_dm_updated_events:
+            await ws_hub.send_to_user(member_id, "dm_members_updated", event_payload)
 
     cleanup_channel_ids = list(dict.fromkeys([*affected_channel_ids, *occupied_channel_uuids]))
     for ch_id in cleanup_channel_ids:
@@ -1637,7 +1729,7 @@ async def recovery_challenge(
         else _DUMMY_ARGON2_HASH
     )
     ok = await verify_auth_secret_async(stored_hash, recovery_secret)
-    if user is None or not ok or user.is_banned or user.status != "active":
+    if user is None or user.is_remote or not ok or user.is_banned or user.status != "active":
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid recovery credentials",
@@ -2124,6 +2216,7 @@ async def mfa_enroll(
         window_seconds=300,
         extra_key=str(auth.user.id),
     )
+    ensure_not_guest(auth, "Guests cannot enroll MFA on this server")
     settings: Settings = request.app.state.settings
     server_cfg = await db.get(ServerSettings, 1)
     issuer = server_cfg.community_name if server_cfg is not None else settings.community_name
@@ -2150,6 +2243,7 @@ async def mfa_confirm(
 ) -> MfaConfirmResponse:
     settings: Settings = request.app.state.settings
     _check_mfa_user_rate_limit(request, auth.user.id)
+    ensure_not_guest(auth, "Guests cannot enroll MFA on this server")
 
     user = auth.user
     if user.mfa_enabled:
@@ -2200,6 +2294,7 @@ async def mfa_disable(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> MfaDisableResponse:
     settings: Settings = request.app.state.settings
+    ensure_not_guest(auth, "Guests cannot modify MFA settings on this server")
     user = auth.user
     server_cfg = await db.get(ServerSettings, 1)
     if (
@@ -2270,6 +2365,7 @@ async def mfa_regenerate_backup_codes(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> MfaBackupCodesResponse:
     settings: Settings = request.app.state.settings
+    ensure_not_guest(auth, "Guests cannot modify MFA settings on this server")
     user = auth.user
     if not user.mfa_enabled:
         raise HTTPException(
@@ -2501,6 +2597,7 @@ async def set_recovery_email(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> EmailUpdateResponse:
     settings: Settings = request.app.state.settings
+    ensure_not_guest(auth, "Guests cannot configure recovery email on this server")
     normalized = _normalize_and_validate_email(payload.email)
     auth_secret = decode_b64_bytes(
         payload.auth_secret_b64, field_name="auth_secret_b64", exact_len=ARGON2_HASH_LEN
@@ -2555,6 +2652,7 @@ async def delete_recovery_email(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> Response:
     settings: Settings = request.app.state.settings
+    ensure_not_guest(auth, "Guests cannot configure recovery email on this server")
     auth_secret = decode_b64_bytes(
         payload.auth_secret_b64, field_name="auth_secret_b64", exact_len=ARGON2_HASH_LEN
     )

@@ -22,6 +22,8 @@ from campfire_server.config import Settings
 from campfire_server.db.models import (
     BotChannelGrant,
     BotToken,
+    Channel,
+    FederatedGuestGrant,
     Friendship,
     Session,
     User,
@@ -56,7 +58,7 @@ _BOT_NO_EXPIRY_TTL_SECONDS = 365 * 86400
 async def _authenticate_token(
     app: object,
     token: str,
-) -> tuple[UUID, UUID, str, float, bool, set[UUID]] | None:
+) -> tuple[UUID, UUID, str, float, bool, bool, str | None, set[UUID]] | None:
     """Verify an access JWT or ``cfb_`` bot token and confirm active DB state."""
     state = app.state  # type: ignore[attr-defined]
     settings: Settings = state.settings
@@ -128,7 +130,16 @@ async def _authenticate_token(
                 if tok_expires_at is not None
                 else now.timestamp() + _BOT_NO_EXPIRY_TTL_SECONDS
             )
-            return user_id, device_id, f"bot:{bot_token_id}", exp_ts, True, set(granted_rows)
+            return (
+                user_id,
+                device_id,
+                f"bot:{bot_token_id}",
+                exp_ts,
+                True,
+                False,
+                None,
+                set(granted_rows),
+            )
 
     try:
         claims = verify_access_token(
@@ -140,6 +151,10 @@ async def _authenticate_token(
         session_id = UUID(str(claims["sid"]))
         jti = str(claims["jti"])
         exp_ts = float(claims["exp"])
+        raw_gch = claims.get("gch")
+        scoped_channel_id: UUID | None = None
+        if raw_gch is not None and str(raw_gch).strip():
+            scoped_channel_id = UUID(str(raw_gch))
     except (jwt.PyJWTError, ValueError, KeyError, TypeError):
         return None
 
@@ -148,6 +163,9 @@ async def _authenticate_token(
             await db.execute(
                 select(
                     User.is_bot,
+                    User.is_remote,
+                    User.role,
+                    User.home_domain,
                     User.is_banned,
                     User.status,
                     Session.id,
@@ -174,6 +192,9 @@ async def _authenticate_token(
             return None
         (
             is_bot,
+            is_remote,
+            user_role,
+            user_home_domain,
             is_banned,
             user_status,
             sess_id,
@@ -194,13 +215,29 @@ async def _authenticate_token(
             or key_revoked_at is not None
         ):
             return None
+        is_guest = bool(is_remote or user_role == "guest")
+        guest_grants: set[UUID] = set()
+        if is_guest:
+            g_stmt = (
+                select(FederatedGuestGrant.channel_id)
+                .join(Channel, Channel.id == FederatedGuestGrant.channel_id)
+                .where(
+                    FederatedGuestGrant.user_id == user_id,
+                    FederatedGuestGrant.expires_at > now,
+                    Channel.current_key_epoch >= FederatedGuestGrant.min_epoch,
+                )
+            )
+            if scoped_channel_id is not None:
+                g_stmt = g_stmt.where(FederatedGuestGrant.channel_id == scoped_channel_id)
+            g_rows = (await db.execute(g_stmt)).scalars().all()
+            guest_grants = set(g_rows)
 
-    return user_id, device_id, jti, exp_ts, False, set()
+    return user_id, device_id, jti, exp_ts, False, is_guest, user_home_domain, guest_grants
 
 
 async def _authenticate_ws(
     websocket: WebSocket,
-) -> tuple[UUID, UUID, str, float, bool, set[UUID]] | None:
+) -> tuple[UUID, UUID, str, float, bool, bool, str | None, set[UUID]] | None:
     """Wait up to 5s for the first-frame auth message and verify token + session state."""
     try:
         raw_text = await asyncio.wait_for(
@@ -257,6 +294,8 @@ async def _broadcast_presence_update(
     user_id: UUID,
     status_val: str,
 ) -> None:
+    if not hub.should_broadcast_presence(user_id, status_val):
+        return
     blocked = await _load_blocked_user_ids(app, user_id)
     if blocked:
         await hub.broadcast_all(
@@ -297,13 +336,23 @@ async def app_websocket(websocket: WebSocket) -> None:
             )
         return
 
-    user_id, device_id, jti, exp_ts, is_bot, granted_channels = auth_result
+    user_id, device_id, jti, exp_ts, is_bot, is_guest, home_domain, granted_channels = auth_result
     hub: AppWsHub = websocket.app.state.ws_hub
     if is_bot:
         hub.set_bot_channels(user_id, granted_channels)
+    if is_guest:
+        hub.set_guest_channels(user_id, home_domain or "", granted_channels)
     conn: WsConnection
     try:
-        conn, became_online = hub.register(websocket, user_id, device_id, jti, is_bot=is_bot)
+        conn, became_online = hub.register(
+            websocket,
+            user_id,
+            device_id,
+            jti,
+            is_bot=is_bot,
+            is_guest=is_guest,
+            home_domain=home_domain,
+        )
     except WsConnectionLimitError:
         await websocket.close(
             code=WS_CLOSE_TOO_MANY_CONNECTIONS,
@@ -321,7 +370,7 @@ async def app_websocket(websocket: WebSocket) -> None:
                 "presence": hub.get_presence(user_id),
             },
         )
-        if became_online:
+        if became_online and not is_guest:
             await _broadcast_presence_update(websocket.app, hub, user_id, "online")
 
         while True:
@@ -403,9 +452,20 @@ async def app_websocket(websocket: WebSocket) -> None:
                         reason="Re-authentication failed",
                     )
                     return
-                _, _, new_jti, new_exp_ts, reauth_is_bot, reauth_grants = reauth_result
+                (
+                    _,
+                    _,
+                    new_jti,
+                    new_exp_ts,
+                    reauth_is_bot,
+                    reauth_is_guest,
+                    reauth_domain,
+                    reauth_grants,
+                ) = reauth_result
                 if reauth_is_bot:
                     hub.set_bot_channels(user_id, reauth_grants)
+                if reauth_is_guest:
+                    hub.set_guest_channels(user_id, reauth_domain or "", reauth_grants)
                 jti = new_jti
                 conn.session_jti = new_jti
                 exp_ts = new_exp_ts
@@ -414,6 +474,8 @@ async def app_websocket(websocket: WebSocket) -> None:
                     {"type": "reauth_ok", "expires_at": new_exp_ts},
                 )
             elif frame_type == "presence":
+                if is_guest:
+                    continue
                 status_val = frame.get("status")
                 if (
                     isinstance(status_val, str)
@@ -428,5 +490,5 @@ async def app_websocket(websocket: WebSocket) -> None:
     finally:
         went_offline = hub.unregister(conn)
         await hub.close_connection(conn, drain=False)
-        if went_offline:
+        if went_offline and not is_guest:
             await _broadcast_presence_update(websocket.app, hub, user_id, "offline")

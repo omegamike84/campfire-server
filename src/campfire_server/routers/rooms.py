@@ -18,12 +18,22 @@ from campfire_server.db.models import (
     AccountClaimToken,
     Channel,
     ChannelMember,
+    DmParticipant,
+    DmThread,
+    FederatedPeer,
     ModerationLog,
     ServerSettings,
     Session,
     User,
     UserIdentityKey,
+    format_user_handle,
 )
+from campfire_server.federation.service import (
+    get_active_guest_grant,
+    revoke_guest_channel_grant,
+    revoke_guest_grants_matching,
+)
+from campfire_server.rooms.dm_calls import DmCallManager
 from campfire_server.rooms.livekit_service import (
     LIVEKIT_TOKEN_TTL_SECONDS,
     LiveKitNotConfiguredError,
@@ -43,6 +53,7 @@ from campfire_server.rooms.state import (
 )
 from campfire_server.routers.avatars import AvatarRecipe
 from campfire_server.routers.channels import ensure_channel_access, require_active_device
+from campfire_server.routers.friends import ensure_dm_not_blocked
 from campfire_server.security.deps import (
     STAFF_ROLES,
     AuthContext,
@@ -243,6 +254,45 @@ def _compact_avatar_recipe_json(recipe: AvatarRecipe | None) -> str:
     return encoded
 
 
+async def _ensure_room_channel_access(
+    db: AsyncSession,
+    channel_id: UUID,
+    auth: AuthContext,
+) -> Channel:
+    """Resolve room channel, supporting DM remote guests with active grant + DmParticipant."""
+    ch = await db.get(Channel, channel_id)
+    if ch is not None and ch.type == "dm":
+        if auth.user.is_bot:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Bots cannot access direct message channels",
+            )
+        is_guest = bool(auth.role == "guest" or auth.user.is_remote)
+        if is_guest and auth.scoped_channel_id is not None and ch.id != auth.scoped_channel_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="passport_channel_scope_mismatch",
+            )
+        dm_part = await db.get(DmParticipant, (ch.id, auth.user.id))
+        if dm_part is None:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Not a participant in this DM thread",
+            )
+        if is_guest:
+            grant = await get_active_guest_grant(db, auth.user.id, ch.id)
+            if grant is None:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Active guest grant required for federated DM call",
+                )
+        await ensure_dm_not_blocked(db, ch, auth.user.id)
+        return ch
+    return await ensure_channel_access(
+        db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
+
+
 @router.post("/join", response_model=JoinChannelResponse)
 async def join_channel(
     channel_id: UUID,
@@ -260,12 +310,40 @@ async def join_channel(
         window_seconds=60,
         extra_key=str(auth.user.id),
     )
-    channel = await ensure_channel_access(db, channel_id, auth.user.id)
-    if channel.type == "dm":
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Cannot join a DM channel as a live room",
+    channel = await _ensure_room_channel_access(db, channel_id, auth)
+    is_dm_call = channel.type == "dm"
+    dm_max_occupants = channel.max_occupants
+    auto_accepted_call = None
+    auto_accepted_prev = None
+    auto_accept_local_ids: list[UUID] = []
+    auto_accept_remote_domain = ""
+    auto_accept_remote_to = ""
+    auto_accept_caller_handle = ""
+    auto_accept_is_remote_hosted = False
+    should_auto_accept = False
+    if is_dm_call:
+        dm_thread = await db.get(DmThread, channel.id)
+        if dm_thread is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="DM thread not found",
+            )
+        dm_calls_mgr: DmCallManager | None = getattr(request.app.state, "dm_calls", None)
+        active_call = dm_calls_mgr.get_call(channel.id) if dm_calls_mgr is not None else None
+        if active_call is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="No active or ringing call on this DM channel",
+            )
+        if auth.user.id not in (active_call.accepted_user_ids | active_call.ringing_user_ids):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Not invited to this DM call",
+            )
+        should_auto_accept = (
+            auth.user.id in active_call.ringing_user_ids and dm_calls_mgr is not None
         )
+        dm_max_occupants = min(int(channel.max_occupants), 16) if dm_thread.is_group else 2
     if channel.type == "text":
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -278,19 +356,80 @@ async def join_channel(
             detail="You were recently kicked from this channel and cannot rejoin yet",
         )
     device_key = await require_active_device(db, auth.user.id, auth.device_id)
+    is_guest = bool(auth.role == "guest" or auth.user.is_remote)
+    home_domain = auth.user.home_domain.strip().lower()
+    guest_allow_stream = False
+    peer_max_guests: int | None = None
+    peer_guest_uuid_set: set[str] = set()
+    if is_guest:
+        grant = await get_active_guest_grant(db, auth.user.id, channel.id)
+        if grant is None:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Active guest grant required; call guest/enter first",
+            )
+        peer = await db.get(FederatedPeer, home_domain)
+        if peer is None or peer.status != "peered":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Peer server is no longer trusted",
+            )
+        if is_dm_call:
+            guest_allow_stream = True
+        else:
+            guest_allow_stream = bool(peer.allow_stream_broadcast)
+            peer_max_guests = int(peer.max_concurrent_guests)
+            peer_guest_rows = (
+                await db.execute(
+                    select(User.id).where(
+                        User.is_remote.is_(True),
+                        User.home_domain == home_domain,
+                    )
+                )
+            ).scalars().all()
+            peer_guest_uuid_set = {str(uid).lower() for uid in peer_guest_rows}
     avatar_recipe_str = _compact_avatar_recipe_json(
         payload.avatar_recipe if payload is not None else None
     )
     member_ids = await get_channel_member_ids(db, channel)
     ch_id = channel.id
-    max_occupants = channel.max_occupants
+    max_occupants = dm_max_occupants if is_dm_call else channel.max_occupants
     scene_id = channel.scene_id
+    scene_source = channel.scene_source or "builtin"
+    scene_sha384 = channel.scene_sha384
+    workshop_id = channel.workshop_id
     current_key_epoch = channel.current_key_epoch
     ik_fingerprint = device_key.fingerprint_sha384
     user_id = auth.user.id
     device_id = auth.device_id
     display_name = auth.user.display_name
     user_role = auth.user.role
+    if should_auto_accept and dm_calls_mgr is not None and active_call is not None:
+        from campfire_server.db.models import effective_username
+
+        cfg_local: Settings = request.app.state.settings
+        local_domain = cfg_local.home_domain.strip().lower()
+        dm_members = (
+            await db.execute(
+                select(User)
+                .join(DmParticipant, DmParticipant.user_id == User.id)
+                .where(DmParticipant.dm_thread_id == ch_id)
+            )
+        ).scalars().all()
+        auto_accept_local_ids = [m.id for m in dm_members if not m.is_remote]
+        auto_accept_caller_handle = format_user_handle(auth.user)
+        other_remote = next((m for m in dm_members if m.is_remote and m.id != user_id), None)
+        if active_call.is_federated and not auth.user.is_remote:
+            auto_accept_is_remote_hosted = active_call.host_domain != local_domain
+            if auto_accept_is_remote_hosted:
+                auto_accept_remote_domain = active_call.host_domain
+            elif other_remote is not None:
+                auto_accept_remote_domain = other_remote.home_domain.strip().lower()
+            if other_remote is not None:
+                auto_accept_remote_to = effective_username(other_remote).lower()
+        auto_accepted_call, auto_accepted_prev = await dm_calls_mgr.accept_call_with_prev(
+            ch_id, user_id, call_id=active_call.call_id
+        )
     # Release DB connection before in-memory lock / LiveKit RPCs.
     await db.close()
 
@@ -298,12 +437,101 @@ async def join_channel(
     lk_service: LiveKitServiceProtocol = request.app.state.livekit_service
     ws_hub: AppWsHub = request.app.state.ws_hub
 
-    reserved = await room_state.reserve_slot(
-        ch_id,
-        user_id,
-        max_occupants,
-        ttl_s=DEFAULT_RESERVATION_TTL_S,
-    )
+    if auto_accepted_call is not None and auto_accepted_prev is not None:
+        from campfire_server.rooms.dm_calls import DmCallManager as _DmCallMgr
+        from campfire_server.routers.dm_calls import send_federated_dm_call_signal
+
+        if auto_accept_remote_domain:
+            session_factory = getattr(request.app.state, "db_session_factory", None)
+            s2s_err_status: int | None = None
+            s2s_err_detail = "Failed relaying federated DM call accept"
+            if session_factory is None:
+                if auto_accept_is_remote_hosted:
+                    s2s_err_status = status.HTTP_503_SERVICE_UNAVAILABLE
+                    s2s_err_detail = "Database session factory unavailable"
+            else:
+                try:
+                    async with session_factory() as s2s_db:
+                        resp = await send_federated_dm_call_signal(
+                            request.app.state,
+                            s2s_db,
+                            target_domain=auto_accept_remote_domain,
+                            payload={
+                                "action": "accept",
+                                "dm_id": str(ch_id),
+                                "call_id": str(auto_accepted_call.call_id),
+                                "call_type": auto_accepted_call.call_type,
+                                "from_handle": auto_accept_caller_handle,
+                                "to_username": auto_accept_remote_to,
+                                "host_domain": auto_accepted_call.host_domain,
+                                "host_api_base_url": auto_accepted_call.host_api_base_url,
+                            },
+                        )
+                    if not (200 <= resp.status_code < 300):
+                        s2s_err_status = (
+                            resp.status_code
+                            if resp.status_code in (404, 409)
+                            else status.HTTP_502_BAD_GATEWAY
+                        )
+                        s2s_err_detail = (
+                            f"Remote host rejected call accept (HTTP {resp.status_code})"
+                        )
+                except Exception as exc:
+                    logger.warning(
+                        "failed relaying auto-accepted federated DM call",
+                        extra={"dm_id": str(ch_id), "error": type(exc).__name__},
+                    )
+                    if auto_accept_is_remote_hosted:
+                        s2s_err_status = status.HTTP_502_BAD_GATEWAY
+                        s2s_err_detail = (
+                            f"Failed contacting remote call host: {type(exc).__name__}"
+                        )
+            if auto_accept_is_remote_hosted and s2s_err_status is not None:
+                dm_calls_rb: DmCallManager | None = getattr(request.app.state, "dm_calls", None)
+                if dm_calls_rb is not None:
+                    await dm_calls_rb.revert_accept(ch_id, user_id, prev=auto_accepted_prev)
+                raise HTTPException(status_code=s2s_err_status, detail=s2s_err_detail)
+
+        if auto_accept_local_ids:
+            await ws_hub.send_to_users(
+                auto_accept_local_ids,
+                "dm_call_accept",
+                {
+                    **_DmCallMgr.to_public_dict(auto_accepted_call),
+                    "actor_id": str(user_id),
+                },
+            )
+
+    if is_guest and peer_max_guests is not None:
+        import asyncio as _asyncio
+
+        guest_cap_lock = getattr(request.app.state, "peer_guest_join_lock", None)
+        if guest_cap_lock is None:
+            guest_cap_lock = _asyncio.Lock()
+            request.app.state.peer_guest_join_lock = guest_cap_lock
+        async with guest_cap_lock:
+            active_across_all = room_state.all_active_occupant_ids()
+            user_key = str(user_id).lower()
+            if user_key not in active_across_all:
+                active_peer_guests = active_across_all & peer_guest_uuid_set
+                if len(active_peer_guests) >= peer_max_guests:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="peer_guest_limit_reached",
+                    )
+            reserved = await room_state.reserve_slot(
+                ch_id,
+                user_id,
+                max_occupants,
+                ttl_s=DEFAULT_RESERVATION_TTL_S,
+            )
+    else:
+        reserved = await room_state.reserve_slot(
+            ch_id,
+            user_id,
+            max_occupants,
+            ttl_s=DEFAULT_RESERVATION_TTL_S,
+        )
     await _broadcast_pruned_streams(room_state, ws_hub, ch_id, member_ids)
     if not reserved:
         raise HTTPException(
@@ -331,6 +559,9 @@ async def join_channel(
             avatar_recipe=avatar_recipe_str,
             seat_id="",
             toast_active=False,
+            home_domain=home_domain,
+            is_guest=is_guest,
+            allow_stream_broadcast=guest_allow_stream if is_guest else True,
             ttl_seconds=LIVEKIT_TOKEN_TTL_SECONDS,
         )
     except LiveKitNotConfiguredError as exc:
@@ -345,6 +576,9 @@ async def join_channel(
         max_occupants,
         scene_id=scene_id,
     )
+    snapshot["scene_source"] = scene_source
+    snapshot["scene_sha384"] = scene_sha384
+    snapshot["workshop_id"] = workshop_id
     return JoinChannelResponse(
         livekit_url=cfg.livekit_public_url,
         token=token,
@@ -365,15 +599,55 @@ async def leave_channel(
 ) -> LeaveChannelResponse:
     """Explicitly release reservation, seat, toast, stream, and surface state on leave."""
     ensure_not_bot(auth, "Bots cannot access live media room controls")
-    channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    channel = await _ensure_room_channel_access(db, channel_id, auth)
+    ch_type = channel.type
     room_state: RoomStateManager = request.app.state.room_state
     ws_hub: AppWsHub = request.app.state.ws_hub
     member_ids = await get_channel_member_ids(db, channel)
     ch_id = channel.id
     max_occupants = channel.max_occupants
     user_id = auth.user.id
+    is_guest = bool(auth.role == "guest" or auth.user.is_remote)
+    guest_had_grant = False
+    guest_epoch = int(channel.current_key_epoch)
+    guest_handle = format_user_handle(auth.user) if is_guest else ""
+    guest_domain = auth.user.home_domain.lower() if is_guest else ""
+    if is_guest:
+        guest_had_grant, guest_epoch = await revoke_guest_channel_grant(
+            db, user_id=user_id, channel=channel, reason="guest_left"
+        )
+        await db.commit()
     # Release DB connection before WS fan-out.
     await db.close()
+
+    if is_guest:
+        ws_hub.revoke_guest_channel(user_id, ch_id)
+        if guest_had_grant:
+            await ws_hub.broadcast_channel(
+                ch_id,
+                member_ids,
+                "guest_left",
+                {
+                    "channel_id": str(ch_id),
+                    "user_id": str(user_id),
+                    "handle": guest_handle,
+                    "home_domain": guest_domain,
+                },
+            )
+            await ws_hub.broadcast_channel(
+                ch_id,
+                member_ids,
+                "cek_rotation_required",
+                {
+                    "channel_id": str(ch_id),
+                    "current_epoch": guest_epoch,
+                    "next_epoch": guest_epoch + 1,
+                    "reason": "guest_left",
+                    "excluded_user_id": str(user_id),
+                    "excluded_device_id": None,
+                },
+                exclude_user_id=user_id,
+            )
 
     result = await room_state.mark_left(ch_id, user_id)
     if result.released_surface_id is not None:
@@ -432,6 +706,27 @@ async def leave_channel(
                 "max_occupants": max_occupants,
             },
         )
+    if ch_type == "dm" and result.occupant_count == 0:
+        dm_calls_mgr: DmCallManager | None = getattr(request.app.state, "dm_calls", None)
+        if dm_calls_mgr is not None:
+            active_call = dm_calls_mgr.get_call(ch_id)
+            if active_call is not None and active_call.status != "ringing":
+                ended_call = await dm_calls_mgr.force_end_call(ch_id)
+                if ended_call is not None:
+                    from campfire_server.routers.dm_calls import cleanup_ended_dm_call
+
+                    session_factory = getattr(request.app.state, "db_session_factory", None)
+                    local_ids = (
+                        [UUID(uid) for uid in member_ids] if member_ids is not None else [user_id]
+                    )
+                    await cleanup_ended_dm_call(
+                        request.app.state,
+                        session_factory,
+                        ended_call,
+                        local_user_ids=local_ids,
+                        reason="empty",
+                        notify_remote=False,
+                    )
 
     return LeaveChannelResponse(
         left=True,
@@ -451,7 +746,22 @@ async def claim_seat(
 ) -> ClaimSeatResponse:
     """Atomically claim a manifest-validated seat inside a channel."""
     ensure_not_bot(auth, "Bots cannot claim room seats")
-    channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    channel = await ensure_channel_access(
+        db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
+    if channel.type != "campfire":
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Seats are only supported in campfire channels",
+        )
+    if (
+        (auth.role == "guest" or auth.user.is_remote)
+        and await get_active_guest_grant(db, auth.user.id, channel.id) is None
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Active guest grant required to claim a seat",
+        )
     member_ids = await get_channel_member_ids(db, channel)
     ch_id = channel.id
     scene_id = channel.scene_id or "retro_forest_camp_2d_v1"
@@ -552,7 +862,14 @@ async def release_seat(
 ) -> ReleaseSeatResponse:
     """Release the caller's currently held seat in a channel."""
     ensure_not_bot(auth, "Bots cannot release room seats")
-    channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    channel = await ensure_channel_access(
+        db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
+    if channel.type != "campfire":
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Seats are only supported in campfire channels",
+        )
     member_ids = await get_channel_member_ids(db, channel)
     ch_id = channel.id
     user_id = auth.user.id
@@ -609,7 +926,22 @@ async def set_toast(
 ) -> ToastResponse:
     """Set or clear the authoritative room-wide Toast/Announce state."""
     ensure_not_bot(auth, "Bots cannot trigger room toast announcements")
-    channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    channel = await ensure_channel_access(
+        db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
+    if channel.type != "campfire":
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Toast is only supported in campfire channels",
+        )
+    if (
+        (auth.role == "guest" or auth.user.is_remote)
+        and await get_active_guest_grant(db, auth.user.id, channel.id) is None
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Active guest grant required for toast",
+        )
     member_ids = await get_channel_member_ids(db, channel)
     ch_id = channel.id
     user_id = auth.user.id
@@ -689,7 +1021,9 @@ async def kick_member(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> KickResponse:
     """Execute the full kick/ban revocation sequence and emit ``cek_rotation_required``."""
-    channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    channel = await ensure_channel_access(
+        db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
     target = await db.get(User, payload.target_user_id)
     if target is None:
         raise HTTPException(
@@ -745,7 +1079,7 @@ async def kick_member(
             and target.recovery_salt is not None
             and target.recovery_auth_hash is not None
         )
-        if has_credentials:
+        if has_credentials or target.is_remote or target.is_bot:
             target.status = "banned"
         else:
             await db.execute(
@@ -798,6 +1132,37 @@ async def kick_member(
                 ChannelMember.user_id == target_id,
             )
         )
+    target_is_guest = bool(target.is_remote or target.role == "guest")
+    if target_is_guest:
+        if payload.ban:
+            guest_plan = await revoke_guest_grants_matching(
+                db,
+                user_id=target_id,
+                revoke_sessions=True,
+                revoke_identity_keys=True,
+            )
+            seen_rot = {r_id for r_id, *_ in rotation_channels}
+            for g_ch_id, _ in guest_plan.affected_channels:
+                if g_ch_id not in seen_rot:
+                    g_ch = await db.get(Channel, g_ch_id)
+                    if g_ch is not None:
+                        rotation_channels.append(
+                            (
+                                g_ch.id,
+                                g_ch.is_private,
+                                g_ch.current_key_epoch,
+                                g_ch.type,
+                                g_ch.max_occupants,
+                            )
+                        )
+                        seen_rot.add(g_ch.id)
+        else:
+            await revoke_guest_channel_grant(
+                db,
+                user_id=target_id,
+                channel=channel,
+                reason="guest_kicked",
+            )
 
     await db.execute(
         update(Channel)
@@ -961,7 +1326,12 @@ async def kick_member(
                 exclude_user_id=target_id,
             )
 
-    # 4. Close target's active App WebSocket connections.
+    # 4. Close target's active App WebSocket connections & revoke guest WS grants.
+    if target_is_guest:
+        if payload.ban:
+            ws_hub.clear_guest_channels(target_id)
+        else:
+            ws_hub.revoke_guest_channel(target_id, ch_id)
     await ws_hub.disconnect_user(
         target_id,
         code=4403,
@@ -988,7 +1358,9 @@ async def mute_member(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> MuteResponse:
     """Server-arbitrated LiveKit track mute/unmute with moderation audit log."""
-    channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    channel = await ensure_channel_access(
+        db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
     target = await db.get(User, payload.target_user_id)
     if target is None:
         raise HTTPException(
@@ -1133,12 +1505,32 @@ async def start_stream(
         extra_key=str(auth.user.id),
     )
     req = payload or StartStreamRequest()
-    channel = await ensure_channel_access(db, channel_id, auth.user.id)
-    if channel.type not in ("video", "campfire"):
+    channel = await _ensure_room_channel_access(db, channel_id, auth)
+    if auth.role == "guest" or auth.user.is_remote:
+        peer = await db.get(FederatedPeer, auth.user.home_domain.strip().lower())
+        if peer is None or peer.status != "peered":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="guest_stream_broadcast_forbidden",
+            )
+        if channel.type != "dm" and not peer.allow_stream_broadcast:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="guest_stream_broadcast_forbidden",
+            )
+    if channel.type not in ("video", "campfire", "dm"):
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail="Streaming is only supported in video and campfire channels",
+            detail="Streaming is only supported in video, campfire, and DM call channels",
         )
+    if channel.type == "dm":
+        dm_calls_mgr: DmCallManager | None = getattr(request.app.state, "dm_calls", None)
+        active_call = dm_calls_mgr.get_call(channel.id) if dm_calls_mgr is not None else None
+        if active_call is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="No active or ringing call on this DM channel",
+            )
     member_ids = await get_channel_member_ids(db, channel)
     server_cfg = await db.get(ServerSettings, 1)
     max_server_bitrate_kbps = (
@@ -1329,12 +1721,32 @@ async def stop_stream(
         window_seconds=60,
         extra_key=str(auth.user.id),
     )
-    channel = await ensure_channel_access(db, channel_id, auth.user.id)
-    if channel.type not in ("video", "campfire"):
+    channel = await _ensure_room_channel_access(db, channel_id, auth)
+    if auth.role == "guest" or auth.user.is_remote:
+        peer = await db.get(FederatedPeer, auth.user.home_domain.strip().lower())
+        if peer is None or peer.status != "peered":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="guest_stream_broadcast_forbidden",
+            )
+        if channel.type != "dm" and not peer.allow_stream_broadcast:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="guest_stream_broadcast_forbidden",
+            )
+    if channel.type not in ("video", "campfire", "dm"):
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail="Streaming is only supported in video and campfire channels",
+            detail="Streaming is only supported in video, campfire, and DM call channels",
         )
+    if channel.type == "dm":
+        dm_calls_mgr: DmCallManager | None = getattr(request.app.state, "dm_calls", None)
+        active_call = dm_calls_mgr.get_call(channel.id) if dm_calls_mgr is not None else None
+        if active_call is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="No active or ringing call on this DM channel",
+            )
     member_ids = await get_channel_member_ids(db, channel)
     ch_id = channel.id
     user_id = auth.user.id
@@ -1413,7 +1825,17 @@ async def bind_surface(
         window_seconds=60,
         extra_key=str(auth.user.id),
     )
-    channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    channel = await ensure_channel_access(
+        db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
+    if (
+        (auth.role == "guest" or auth.user.is_remote)
+        and await get_active_guest_grant(db, auth.user.id, channel.id) is None
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Active guest grant required to bind surfaces",
+        )
     if channel.type != "campfire":
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -1565,7 +1987,17 @@ async def unbind_surface(
         window_seconds=60,
         extra_key=str(auth.user.id),
     )
-    channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    channel = await ensure_channel_access(
+        db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
+    if (
+        (auth.role == "guest" or auth.user.is_remote)
+        and await get_active_guest_grant(db, auth.user.id, channel.id) is None
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Active guest grant required to unbind surfaces",
+        )
     if channel.type != "campfire":
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,

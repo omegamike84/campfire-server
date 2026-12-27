@@ -27,7 +27,8 @@ import threading
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import Final
+from typing import Any, Final
+from uuid import UUID
 
 import argon2
 from argon2.low_level import Type as Argon2Type
@@ -113,6 +114,9 @@ POLL_SIG_DOMAIN: Final[bytes] = b"campfire-poll-sig-v1|"
 EMOJI_BLOB_AAD_PREFIX: Final[bytes] = b"campfire-emoji-blob-aad-v1|"
 EMOJI_FEK_AAD_PREFIX: Final[bytes] = b"campfire-emoji-fek-aad-v1|"
 EMOJI_SIG_DOMAIN: Final[bytes] = b"campfire-emoji-sig-v1|"
+ROOM_PACK_SIG_DOMAIN: Final[bytes] = b"campfire-room-pack-sig-v1|"
+JUKEBOX_SIG_DOMAIN: Final[bytes] = b"campfire-jukebox-sig-v1|"
+AVATAR_ASSET_SIG_DOMAIN: Final[bytes] = b"campfire-avatar-asset-sig-v1|"
 MEK_INFO_PREFIX: Final[bytes] = b"campfire-livekit-e2ee-v1|"
 AUTH_SECRET_INFO: Final[bytes] = b"campfire-auth-v1"
 VAULT_KEY_INFO: Final[bytes] = b"campfire-vault-v1"
@@ -123,6 +127,16 @@ RECOVERY_RESET_SIG_DOMAIN_V2: Final[bytes] = b"campfire-recovery-reset-v2|"
 CEK_ENVELOPE_AAD_PREFIX: Final[bytes] = b"campfire-cek-env-aad-v1|"
 CEK_ENVELOPE_SIG_DOMAIN: Final[bytes] = b"campfire-cek-env-sig-v1|"
 SERVER_SECRET_INFO_PREFIX: Final[bytes] = b"campfire-server-secret-v1|"
+FED_S2S_SIG_DOMAIN: Final[bytes] = b"campfire-fed-s2s-v1|"
+GUEST_PASSPORT_SIG_DOMAIN: Final[bytes] = b"campfire-guest-passport-v1|"
+SERVER_CARD_SIG_DOMAIN: Final[bytes] = b"campfire-server-card-v1|"
+P2P_SIG_DOMAIN: Final[bytes] = b"campfire-p2p-sig-v1|"
+FEDERATED_DM_NAMESPACE_UUID: Final[UUID] = UUID("6f4e6a9c-3b2a-4c11-9d8e-7a5b2c1d0e8f")
+
+
+def canonical_json_compact(obj: Any) -> str:
+    """Serialize ``obj`` to canonical compact ASCII JSON with sorted keys."""
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
 
 
 class PqcError(Exception):
@@ -135,6 +149,10 @@ class PqcBackendError(PqcError):
 
 class PqcDecryptionError(PqcError):
     """Raised when authenticated decryption fails (tampered ciphertext, tag, or AAD)."""
+
+
+class CryptoOverloadedError(PqcError):
+    """Raised when bounded Argon2id workers/queue are saturated (maps to HTTP 503)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -939,6 +957,32 @@ def build_message_edit_aad(
     )
 
 
+def build_p2p_signal_aad(
+    dm_id: str | bytes,
+    transfer_id: str | bytes,
+    sender_user_id: str | bytes,
+    epoch: int,
+) -> bytes:
+    """Build canonical AES-256-GCM AAD for an ephemeral P2P signaling envelope."""
+    if epoch < 1:
+        raise ValueError(f"epoch must be >= 1, got {epoch}")
+    dm = _to_utf8_no_pipe(dm_id, "dm_id").lower()
+    tx = _to_utf8_no_pipe(transfer_id, "transfer_id").lower()
+    sender = _to_utf8_no_pipe(sender_user_id, "sender_user_id").lower()
+    if not dm or not tx or not sender:
+        raise ValueError("dm_id, transfer_id, and sender_user_id must be non-empty")
+    return (
+        b"campfire-p2p-signal-v1|"
+        + dm
+        + b"|"
+        + tx
+        + b"|"
+        + sender
+        + b"|"
+        + str(epoch).encode("ascii")
+    )
+
+
 def build_cek_envelope_aad(
     channel_id: str | bytes,
     epoch: int,
@@ -1125,6 +1169,142 @@ def build_emoji_sig_payload(
         )
     fek_aad = build_emoji_fek_aad(emoji_id, shortcode, sender_device_id, epoch)
     return fek_aad + b"|" + nonce + wrapped_fek + b"|" + blob_sha384
+
+
+def _normalize_sha384_hex(digest: str | bytes, field_name: str) -> bytes:
+    raw = digest.encode("ascii") if isinstance(digest, str) else digest
+    raw = raw.lower()
+    if len(raw) != 96:
+        raise ValueError(f"{field_name} must be a 96-character hex SHA-384 digest")
+    try:
+        bytes.fromhex(raw.decode("ascii"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ValueError(f"{field_name} must be valid lowercase hex SHA-384") from exc
+    return raw
+
+
+def _sha384_hex_bytes(data: bytes) -> bytes:
+    """Return lowercase 96-byte ASCII hex SHA-384 digest of ``data``."""
+    return hashlib.sha384(data).hexdigest().encode("ascii")
+
+
+def build_room_pack_sig_payload(
+    scene_id: str | bytes,
+    source: str | bytes,
+    renderer: str | bytes,
+    scene_sha384: str | bytes,
+    workshop_id: str | bytes | None = None,
+    *,
+    manifest: dict[str, object] | None = None,
+    wrapped_fek: bytes | None = None,
+    nonce: bytes | None = None,
+) -> bytes:
+    """Build canonical payload signed under ``ROOM_PACK_SIG_DOMAIN``.
+
+    Format:
+    ``scene_id|source|renderer|scene_sha384|workshop_id|manifest_sha384|wrapped_fek_sha384|nonce_sha384``
+    where ``manifest_sha384`` hashes compact sorted JSON (``sort_keys=True, separators=(",", ":")``)
+    and optional ``workshop_id``, ``wrapped_fek``, and ``nonce`` encode as empty when omitted.
+    """
+    sid = _to_utf8_no_pipe(scene_id, "scene_id")
+    src = _to_utf8_no_pipe(source, "source")
+    ren = _to_utf8_no_pipe(renderer, "renderer")
+    if not sid or not src or not ren:
+        raise ValueError("scene_id, source, and renderer must be non-empty")
+    digest = _normalize_sha384_hex(scene_sha384, "scene_sha384")
+    wid = b"" if workshop_id is None else _to_utf8_no_pipe(workshop_id, "workshop_id")
+    canonical_manifest = json.dumps(
+        manifest if manifest is not None else {},
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    manifest_digest = _sha384_hex_bytes(canonical_manifest)
+    fek_digest = _sha384_hex_bytes(wrapped_fek) if wrapped_fek is not None else b""
+    nonce_digest = _sha384_hex_bytes(nonce) if nonce is not None else b""
+    return (
+        sid
+        + b"|"
+        + src
+        + b"|"
+        + ren
+        + b"|"
+        + digest
+        + b"|"
+        + wid
+        + b"|"
+        + manifest_digest
+        + b"|"
+        + fek_digest
+        + b"|"
+        + nonce_digest
+    )
+
+
+def build_jukebox_sig_payload(
+    track_id: str | bytes,
+    channel_id: str | bytes | None,
+    epoch: int,
+    duration_ms: int,
+    blob_sha384: str | bytes,
+    *,
+    title_ciphertext: bytes | None = None,
+    title_nonce: bytes | None = None,
+    wrapped_fek: bytes | None = None,
+    nonce: bytes | None = None,
+) -> bytes:
+    """Build canonical payload signed under ``JUKEBOX_SIG_DOMAIN``.
+
+    Format:
+    ``track_id|channel_id|epoch|duration_ms|blob_sha384|title_ct_sha384|title_nonce_sha384|wrapped_fek_sha384|nonce_sha384``
+    """
+    if epoch < 1:
+        raise ValueError(f"epoch must be >= 1, got {epoch}")
+    if not (1000 <= duration_ms <= 1_800_000):
+        raise ValueError(f"duration_ms must be in [1000, 1800000], got {duration_ms}")
+    tid = _to_utf8_no_pipe(track_id, "track_id")
+    if not tid:
+        raise ValueError("track_id must be non-empty")
+    cid = b"" if channel_id is None else _to_utf8_no_pipe(channel_id, "channel_id")
+    digest = _normalize_sha384_hex(blob_sha384, "blob_sha384")
+    title_ct_digest = _sha384_hex_bytes(title_ciphertext) if title_ciphertext is not None else b""
+    title_nonce_digest = _sha384_hex_bytes(title_nonce) if title_nonce is not None else b""
+    fek_digest = _sha384_hex_bytes(wrapped_fek) if wrapped_fek is not None else b""
+    nonce_digest = _sha384_hex_bytes(nonce) if nonce is not None else b""
+    return (
+        tid
+        + b"|"
+        + cid
+        + b"|"
+        + str(epoch).encode("ascii")
+        + b"|"
+        + str(duration_ms).encode("ascii")
+        + b"|"
+        + digest
+        + b"|"
+        + title_ct_digest
+        + b"|"
+        + title_nonce_digest
+        + b"|"
+        + fek_digest
+        + b"|"
+        + nonce_digest
+    )
+
+
+def build_avatar_asset_sig_payload(
+    asset_id: str | bytes,
+    owner_id: str | bytes,
+    asset_kind: str | bytes,
+    blob_sha384: str | bytes,
+) -> bytes:
+    """Build canonical payload signed under ``AVATAR_ASSET_SIG_DOMAIN``."""
+    aid = _to_utf8_no_pipe(asset_id, "asset_id")
+    oid = _to_utf8_no_pipe(owner_id, "owner_id")
+    kind = _to_utf8_no_pipe(asset_kind, "asset_kind")
+    if not aid or not oid or not kind:
+        raise ValueError("asset_id, owner_id, and asset_kind must be non-empty")
+    digest = _normalize_sha384_hex(blob_sha384, "blob_sha384")
+    return aid + b"|" + oid + b"|" + kind + b"|" + digest
 
 
 def build_recovery_reset_message(
@@ -1408,13 +1588,21 @@ _SERVER_AUTH_HASHER = argon2.PasswordHasher(
 
 
 _MAX_PLAIN_PASSWORD_BYTES: Final[int] = 1024
-_CRYPTO_MAX_WORKERS: Final[int] = max(2, os.cpu_count() or 2)
-_CRYPTO_EXECUTOR: Final[ThreadPoolExecutor] = ThreadPoolExecutor(
-    max_workers=_CRYPTO_MAX_WORKERS,
-    thread_name_prefix="cf-crypto",
+_ARGON2_MAX_CONCURRENT: Final[int] = 2
+_ARGON2_MAX_INFLIGHT: Final[int] = 8
+_ARGON2_EXECUTOR: Final[ThreadPoolExecutor] = ThreadPoolExecutor(
+    max_workers=_ARGON2_MAX_CONCURRENT,
+    thread_name_prefix="cf-argon2",
 )
-_ARGON2_MAX_CONCURRENT: Final[int] = 4
+_PQC_SIG_MAX_WORKERS: Final[int] = max(2, os.cpu_count() or 2)
+_PQC_SIG_EXECUTOR: Final[ThreadPoolExecutor] = ThreadPoolExecutor(
+    max_workers=_PQC_SIG_MAX_WORKERS,
+    thread_name_prefix="cf-pqc-sig",
+)
 _ARGON2_SEMAPHORES: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = (
+    weakref.WeakKeyDictionary()
+)
+_ARGON2_INFLIGHT: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, list[int]] = (
     weakref.WeakKeyDictionary()
 )
 _SIG_VERIFY_MAX_CONCURRENT: Final[int] = max(4, (os.cpu_count() or 2) * 2)
@@ -1423,13 +1611,35 @@ _SIG_VERIFY_SEMAPHORES: weakref.WeakKeyDictionary[
 ] = weakref.WeakKeyDictionary()
 
 
-def _get_argon2_semaphore() -> asyncio.Semaphore:
+def _get_argon2_gate() -> tuple[asyncio.Semaphore, list[int]]:
     loop = asyncio.get_running_loop()
     sem = _ARGON2_SEMAPHORES.get(loop)
     if sem is None:
         sem = asyncio.Semaphore(_ARGON2_MAX_CONCURRENT)
         _ARGON2_SEMAPHORES[loop] = sem
+    counter = _ARGON2_INFLIGHT.get(loop)
+    if counter is None:
+        counter = [0]
+        _ARGON2_INFLIGHT[loop] = counter
+    return sem, counter
+
+
+def _get_argon2_semaphore() -> asyncio.Semaphore:
+    sem, _ = _get_argon2_gate()
     return sem
+
+
+async def _run_argon2_bounded(fn: Any, *args: Any) -> Any:
+    sem, counter = _get_argon2_gate()
+    if counter[0] >= _ARGON2_MAX_INFLIGHT:
+        raise CryptoOverloadedError("Argon2id worker queue saturated; retry shortly")
+    counter[0] += 1
+    try:
+        async with sem:
+            loop = asyncio.get_running_loop()
+            return await loop.run_in_executor(_ARGON2_EXECUTOR, fn, *args)
+    finally:
+        counter[0] -= 1
 
 
 def _get_sig_verify_semaphore() -> asyncio.Semaphore:
@@ -1488,34 +1698,36 @@ def verify_plain_password(stored_hash: str, password: str) -> bool:
 
 
 async def hash_auth_secret_async(auth_secret: bytes) -> str:
-    """Offload ``hash_auth_secret`` to the dedicated crypto executor under a bounded semaphore."""
-    loop = asyncio.get_running_loop()
-    async with _get_argon2_semaphore():
-        return await loop.run_in_executor(_CRYPTO_EXECUTOR, hash_auth_secret, auth_secret)
+    """Offload ``hash_auth_secret`` to the isolated Argon2id executor under a bounded queue."""
+    return str(await _run_argon2_bounded(hash_auth_secret, auth_secret))
 
 
 async def verify_auth_secret_async(stored_hash: str, auth_secret: bytes) -> bool:
-    """Offload ``verify_auth_secret`` to the dedicated crypto executor under a bounded semaphore."""
-    loop = asyncio.get_running_loop()
-    async with _get_argon2_semaphore():
-        return await loop.run_in_executor(
-            _CRYPTO_EXECUTOR, verify_auth_secret, stored_hash, auth_secret
-        )
+    """Offload ``verify_auth_secret`` to the isolated Argon2id executor under a bounded queue."""
+    return bool(await _run_argon2_bounded(verify_auth_secret, stored_hash, auth_secret))
 
 
 async def hash_plain_password_async(password: str) -> str:
-    """Offload ``hash_plain_password`` to the crypto executor under a bounded semaphore."""
-    loop = asyncio.get_running_loop()
-    async with _get_argon2_semaphore():
-        return await loop.run_in_executor(_CRYPTO_EXECUTOR, hash_plain_password, password)
+    """Offload ``hash_plain_password`` to the isolated Argon2id executor under a bounded queue."""
+    return str(await _run_argon2_bounded(hash_plain_password, password))
 
 
 async def verify_plain_password_async(stored_hash: str, password: str) -> bool:
-    """Offload ``verify_plain_password`` to the crypto executor under a bounded semaphore."""
+    """Offload ``verify_plain_password`` to the isolated Argon2id executor under a bounded queue."""
+    return bool(await _run_argon2_bounded(verify_plain_password, stored_hash, password))
+
+
+async def sig_sign_async(
+    ik_sig_priv: bytes,
+    message: bytes,
+    domain_prefix: bytes = MSG_SIG_DOMAIN,
+) -> bytes:
+    """Offload Hybrid ``Ed25519 + ML-DSA-65`` signing to the isolated PQC signature executor."""
     loop = asyncio.get_running_loop()
-    async with _get_argon2_semaphore():
+    async with _get_sig_verify_semaphore():
         return await loop.run_in_executor(
-            _CRYPTO_EXECUTOR, verify_plain_password, stored_hash, password
+            _PQC_SIG_EXECUTOR,
+            functools.partial(sig_sign, ik_sig_priv, message, domain_prefix=domain_prefix),
         )
 
 
@@ -1525,11 +1737,11 @@ async def sig_verify_async(
     signature: bytes,
     domain_prefix: bytes = MSG_SIG_DOMAIN,
 ) -> bool:
-    """Offload Hybrid ``Ed25519 + ML-DSA-65`` signature verification to the crypto executor."""
+    """Offload Hybrid ``Ed25519 + ML-DSA-65`` verify to the isolated PQC signature executor."""
     loop = asyncio.get_running_loop()
     async with _get_sig_verify_semaphore():
         return await loop.run_in_executor(
-            _CRYPTO_EXECUTOR, sig_verify, ik_sig_pub, message, signature, domain_prefix
+            _PQC_SIG_EXECUTOR, sig_verify, ik_sig_pub, message, signature, domain_prefix
         )
 
 

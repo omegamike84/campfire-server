@@ -1010,7 +1010,7 @@ def test_m8_device_cap_and_rate_limits() -> None:
                 == 429
             )
 
-            # Rate limit on upload_cek_envelopes: 30/min -> 31st returns 429
+            # Rate limit on upload_cek_envelopes: 120/min -> 121st returns 429
             app.state.rate_limiter = SlidingWindowRateLimiter()
             dummy_env = {
                 "epoch": 1,
@@ -1024,7 +1024,7 @@ def test_m8_device_cap_and_rate_limits() -> None:
                     }
                 ],
             }
-            for _ in range(30):
+            for _ in range(120):
                 r_up = client.post(
                     f"/api/v1/channels/{ch_id}/envelopes",
                     headers=alice["headers"],

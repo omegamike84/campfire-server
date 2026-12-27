@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Annotated
 from uuid import UUID
 
@@ -17,15 +17,32 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from campfire_server.config import Settings
 from campfire_server.db.models import (
+    AiAgentConfig,
     Attachment,
     BotChannelGrant,
     Channel,
+    ChannelFederationPeer,
     ChannelKeyEnvelope,
     ChannelKeyEpoch,
     ChannelMember,
+    CustomJukeboxTrack,
+    DmParticipant,
+    DmThread,
+    FederatedGuestGrant,
     ServerSettings,
     User,
     UserIdentityKey,
+    effective_username,
+)
+from campfire_server.federation.service import (
+    GuestEvictionPlan,
+    can_guest_access_channel,
+    enqueue_federation_outbox,
+    execute_guest_eviction_post_commit,
+    flush_federation_outbox,
+    get_active_guest_grant,
+    list_guest_accessible_channels,
+    revoke_guest_grants_matching,
 )
 from campfire_server.pqc import (
     AES256GCM_NONCE_LEN,
@@ -40,11 +57,17 @@ from campfire_server.rooms.livekit_service import LiveKitServiceProtocol, build_
 from campfire_server.rooms.manifests import RoomManifestRegistry
 from campfire_server.rooms.state import RoomStateManager
 from campfire_server.routers.friends import ensure_dm_not_blocked
-from campfire_server.routers.schemas import ChannelType, FederationAccessType, RoleType
+from campfire_server.routers.schemas import (
+    AiAgentBadgePublic,
+    ChannelType,
+    FederationAccessType,
+    RoleType,
+)
 from campfire_server.security.deps import (
     STAFF_ROLES,
     AuthContext,
     check_moderation_hierarchy,
+    ensure_not_guest,
     ensure_staff_mfa_enrolled,
     get_current_auth,
     get_db,
@@ -74,16 +97,21 @@ class ChannelPublic(BaseModel):
     type: ChannelType
     position: int
     is_private: bool
+    is_listed: bool = False
     federation_access: FederationAccessType
     current_key_epoch: int
     cek_rotation_pending: bool = False
     theme_tag: str | None = None
     scene_id: str | None = None
+    scene_source: str = "builtin"
+    scene_sha384: str | None = None
+    workshop_id: str | None = None
     max_occupants: int
     occupant_count: int = 0
     has_bots: bool = False
     bot_count: int = 0
     bot_names: list[str] = Field(default_factory=list)
+    ai_agents: list[AiAgentBadgePublic] = Field(default_factory=list)
     created_at: datetime
 
 
@@ -95,6 +123,7 @@ class CreateChannelRequest(BaseModel):
     type: ChannelType
     position: int = Field(default=0, ge=0, le=10_000)
     is_private: bool = False
+    is_listed: bool = False
     federation_access: FederationAccessType = "local_only"
     theme_tag: str | None = Field(default=None, max_length=64)
     scene_id: str | None = Field(default=None, max_length=64)
@@ -119,6 +148,7 @@ class UpdateChannelRequest(BaseModel):
     name_ciphertext: str | None = None
     position: int | None = Field(default=None, ge=0, le=10_000)
     is_private: bool | None = None
+    is_listed: bool | None = None
     federation_access: FederationAccessType | None = None
     theme_tag: str | None = Field(default=None, max_length=64)
     scene_id: str | None = Field(default=None, max_length=64)
@@ -141,6 +171,14 @@ class ChannelMemberPublic(BaseModel):
     role: RoleType
     is_bot: bool
     added_at: datetime
+
+
+class ChannelMemberPageResponse(BaseModel):
+    """Cursor-paginated channel member envelope returned when ``?paginated=true``."""
+
+    items: list[ChannelMemberPublic]
+    has_more: bool
+    next_cursor: str | None = None
 
 
 class AddChannelMemberRequest(BaseModel):
@@ -234,13 +272,57 @@ async def _load_channel_bots_map(
     return mapping
 
 
+async def _load_channel_ai_agents_map(
+    db: AsyncSession,
+    channel_ids: list[UUID],
+) -> dict[UUID, list[AiAgentBadgePublic]]:
+    """Return active, non-banned AI agent badge metadata granted to each channel."""
+    if not channel_ids:
+        return {}
+    rows = (
+        await db.execute(
+            select(
+                BotChannelGrant.channel_id,
+                User.id,
+                User.username,
+                User.display_name,
+                AiAgentConfig.provider_type,
+                AiAgentConfig.provider_label,
+            )
+            .join(User, User.id == BotChannelGrant.bot_user_id)
+            .join(AiAgentConfig, AiAgentConfig.bot_user_id == User.id)
+            .where(
+                BotChannelGrant.channel_id.in_(channel_ids),
+                User.is_bot.is_(True),
+                User.status == "active",
+                User.is_banned.is_(False),
+            )
+            .order_by(User.display_name.asc(), User.username.asc())
+        )
+    ).all()
+    mapping: dict[UUID, list[AiAgentBadgePublic]] = {}
+    for ch_id, bot_uid, username, display_name, provider_type, provider_label in rows:
+        mapping.setdefault(ch_id, []).append(
+            AiAgentBadgePublic(
+                bot_user_id=bot_uid,
+                username=username,
+                display_name=display_name,
+                provider_type=provider_type,  # type: ignore[arg-type]
+                provider_label=provider_label,
+            )
+        )
+    return mapping
+
+
 def _channel_to_public(
     row: Channel,
     *,
     occupant_count: int = 0,
     bot_names: list[str] | None = None,
+    ai_agents: list[AiAgentBadgePublic] | None = None,
 ) -> ChannelPublic:
     names = list(bot_names) if bot_names else []
+    badges = list(ai_agents) if ai_agents else []
     return ChannelPublic(
         id=row.id,
         name=row.name,
@@ -248,16 +330,21 @@ def _channel_to_public(
         type=row.type,  # type: ignore[arg-type]
         position=row.position,
         is_private=row.is_private,
+        is_listed=bool(row.is_listed),
         federation_access=row.federation_access,  # type: ignore[arg-type]
         current_key_epoch=row.current_key_epoch,
         cek_rotation_pending=row.cek_rotation_pending,
         theme_tag=row.theme_tag,
         scene_id=row.scene_id,
+        scene_source=row.scene_source or "builtin",
+        scene_sha384=row.scene_sha384,
+        workshop_id=row.workshop_id,
         max_occupants=row.max_occupants,
         occupant_count=occupant_count,
         has_bots=bool(names),
         bot_count=len(names),
         bot_names=names,
+        ai_agents=badges,
         created_at=row.created_at,
     )
 
@@ -268,6 +355,7 @@ async def ensure_channel_access(
     user_id: UUID,
     *,
     is_bot: bool | None = None,
+    scoped_channel_id: UUID | None = None,
 ) -> Channel:
     """Load a channel and enforce bot default-deny + membership for private/DM channels."""
     channel = await db.get(Channel, channel_id)
@@ -279,6 +367,8 @@ async def ensure_channel_access(
     if is_bot is None:
         user = await db.get(User, user_id)
         is_bot = bool(user is not None and user.is_bot)
+    else:
+        user = None
     if is_bot:
         if channel.type == "dm":
             raise HTTPException(
@@ -290,6 +380,20 @@ async def ensure_channel_access(
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Bot is not granted access to this channel",
+            )
+        return channel
+    if user is None:
+        user = await db.get(User, user_id)
+    if user is not None and (user.is_remote or user.role == "guest"):
+        if scoped_channel_id is not None and channel.id != scoped_channel_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="passport_channel_scope_mismatch",
+            )
+        if not await can_guest_access_channel(db, user, channel):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Guest access to this channel is not permitted",
             )
         return channel
     if channel.is_private or channel.type == "dm":
@@ -341,6 +445,11 @@ async def list_channels(
             )
             .order_by(Channel.position.asc(), Channel.created_at.asc())
         )
+        rows = (await db.execute(stmt)).scalars().all()
+    elif auth.role == "guest" or auth.user.is_remote:
+        rows = await list_guest_accessible_channels(db, auth.user)
+        if auth.scoped_channel_id is not None:
+            rows = [ch for ch in rows if ch.id == auth.scoped_channel_id]
     else:
         member_channel_ids = select(ChannelMember.channel_id).where(
             ChannelMember.user_id == auth.user.id
@@ -353,14 +462,17 @@ async def list_channels(
             )
             .order_by(Channel.position.asc(), Channel.created_at.asc())
         )
-    rows = (await db.execute(stmt)).scalars().all()
-    bots_by_channel = await _load_channel_bots_map(db, [row.id for row in rows])
+        rows = (await db.execute(stmt)).scalars().all()
+    row_ids = [row.id for row in rows]
+    bots_by_channel = await _load_channel_bots_map(db, row_ids)
+    ai_agents_by_channel = await _load_channel_ai_agents_map(db, row_ids)
     room_state = getattr(request.app.state, "room_state", None)
     return [
         _channel_to_public(
             row,
             occupant_count=room_state.occupancy_count(row.id) if room_state is not None else 0,
             bot_names=bots_by_channel.get(row.id),
+            ai_agents=ai_agents_by_channel.get(row.id),
         )
         for row in rows
     ]
@@ -379,13 +491,30 @@ async def get_channel(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Channel not found",
         )
-    channel = await ensure_channel_access(db, channel_id, auth.user.id, is_bot=auth.user.is_bot)
+    if (
+        (auth.role == "guest" or auth.user.is_remote)
+        and auth.scoped_channel_id is not None
+        and channel_id != auth.scoped_channel_id
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="passport_channel_scope_mismatch",
+        )
+    channel = await ensure_channel_access(
+        db,
+        channel_id,
+        auth.user.id,
+        is_bot=auth.user.is_bot,
+        scoped_channel_id=auth.scoped_channel_id,
+    )
     bots_by_channel = await _load_channel_bots_map(db, [channel.id])
+    ai_agents_by_channel = await _load_channel_ai_agents_map(db, [channel.id])
     room_state = getattr(request.app.state, "room_state", None)
     return _channel_to_public(
         channel,
         occupant_count=room_state.occupancy_count(channel.id) if room_state is not None else 0,
         bot_names=bots_by_channel.get(channel.id),
+        ai_agents=ai_agents_by_channel.get(channel.id),
     )
 
 
@@ -416,6 +545,7 @@ async def create_channel(
                 select(User.id).where(
                     User.id.in_(member_set),
                     User.is_banned.is_(False),
+                    User.is_remote.is_(False),
                     User.status == "active",
                 )
             )
@@ -428,6 +558,9 @@ async def create_channel(
 
     manifests: RoomManifestRegistry = request.app.state.room_manifests
     scene_id = payload.scene_id
+    scene_source = "builtin"
+    scene_sha384: str | None = None
+    workshop_id: str | None = None
     theme_tag = payload.theme_tag
     if payload.type == "campfire":
         if scene_id is None:
@@ -443,6 +576,9 @@ async def create_channel(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail=f"Unknown campfire scene_id '{scene_id}'",
             )
+        scene_source = manifest.scene_source
+        scene_sha384 = manifest.scene_sha384
+        workshop_id = manifest.workshop_id
         if "theme_tag" not in payload.model_fields_set and manifest.theme_tag:
             theme_tag = manifest.theme_tag
     elif scene_id is not None:
@@ -451,16 +587,31 @@ async def create_channel(
             detail="scene_id is only allowed on campfire channels",
         )
 
+    if payload.is_listed and (
+        payload.is_private or payload.type == "dm" or payload.federation_access == "local_only"
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=(
+                "is_listed may only be enabled on public, non-DM channels with "
+                "federation_access set to federated_public or federated_allowlist"
+            ),
+        )
+
     channel = Channel(
         name=payload.name.strip(),
         name_ciphertext=name_ct,
         type=payload.type,
         position=payload.position,
         is_private=payload.is_private,
+        is_listed=payload.is_listed,
         federation_access=payload.federation_access,
         current_key_epoch=1,
         theme_tag=theme_tag,
         scene_id=scene_id,
+        scene_source=scene_source,
+        scene_sha384=scene_sha384,
+        workshop_id=workshop_id,
         max_occupants=payload.max_occupants,
     )
     db.add(channel)
@@ -535,8 +686,21 @@ async def update_channel(
             )
     if "position" in fields and payload.position is not None:
         channel.position = payload.position
+    was_fed_access = channel.federation_access
     if "federation_access" in fields and payload.federation_access is not None:
         channel.federation_access = payload.federation_access
+    fed_access_narrowed = (
+        "federation_access" in fields
+        and payload.federation_access is not None
+        and (
+            payload.federation_access == "local_only"
+            and was_fed_access != "local_only"
+            or (
+                payload.federation_access == "federated_allowlist"
+                and was_fed_access == "federated_public"
+            )
+        )
+    )
     if "theme_tag" in fields:
         channel.theme_tag = payload.theme_tag
     if "max_occupants" in fields and payload.max_occupants is not None:
@@ -556,11 +720,18 @@ async def update_channel(
                 )
             if payload.scene_id != channel.scene_id and "theme_tag" not in fields:
                 channel.theme_tag = manifest.theme_tag or None
+            channel.scene_source = manifest.scene_source
+            channel.scene_sha384 = manifest.scene_sha384
+            channel.workshop_id = manifest.workshop_id
         elif payload.scene_id is not None:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail="scene_id is only allowed on campfire channels",
             )
+        else:
+            channel.scene_source = "builtin"
+            channel.scene_sha384 = None
+            channel.workshop_id = None
         channel.scene_id = payload.scene_id
 
     was_private = channel.is_private
@@ -570,9 +741,53 @@ async def update_channel(
         if not was_private and channel.is_private:
             flipped_to_private = True
             channel.cek_rotation_pending = True
-            existing_member = await db.get(ChannelMember, (channel.id, auth.user.id))
-            if existing_member is None:
-                db.add(ChannelMember(channel_id=channel.id, user_id=auth.user.id))
+
+    if "is_listed" in fields and payload.is_listed is not None:
+        if payload.is_listed and (
+            channel.is_private
+            or channel.type == "dm"
+            or channel.federation_access == "local_only"
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=(
+                    "is_listed may only be enabled on public, non-DM channels with "
+                    "federation_access set to federated_public or federated_allowlist"
+                ),
+            )
+        channel.is_listed = payload.is_listed
+    elif (
+        channel.is_private
+        or channel.type == "dm"
+        or channel.federation_access == "local_only"
+    ):
+        channel.is_listed = False
+
+    if flipped_to_private:
+        existing_member = await db.get(ChannelMember, (channel.id, auth.user.id))
+        if existing_member is None:
+            db.add(ChannelMember(channel_id=channel.id, user_id=auth.user.id))
+
+    guest_eviction_plan: GuestEvictionPlan | None = None
+    if flipped_to_private or (
+        fed_access_narrowed and channel.federation_access == "local_only"
+    ):
+        guest_eviction_plan = await revoke_guest_grants_matching(db, channel=channel)
+    elif fed_access_narrowed and channel.federation_access == "federated_allowlist":
+        allowed_doms = set(
+            (
+                await db.execute(
+                    select(ChannelFederationPeer.peer_domain).where(
+                        ChannelFederationPeer.channel_id == channel.id
+                    )
+                )
+            ).scalars().all()
+        )
+        guest_eviction_plan = await revoke_guest_grants_matching(
+            db,
+            channel=channel,
+            exclude_peer_domains=allowed_doms,
+        )
 
     await db.commit()
     await db.refresh(channel)
@@ -595,13 +810,24 @@ async def update_channel(
     lk_service: LiveKitServiceProtocol | None = getattr(request.app.state, "livekit_service", None)
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
     bots_by_channel = await _load_channel_bots_map(db, [ch_id])
+    ai_agents_by_channel = await _load_channel_ai_agents_map(db, [ch_id])
     ch_public = _channel_to_public(
         channel,
         occupant_count=room_state.occupancy_count(ch_id) if room_state is not None else 0,
         bot_names=bots_by_channel.get(ch_id),
+        ai_agents=ai_agents_by_channel.get(ch_id),
     )
     # Release DB connection before LiveKit RPCs and WS broadcasts.
     await db.close()
+
+    if guest_eviction_plan is not None and (
+        guest_eviction_plan.affected_channels or guest_eviction_plan.revoked_user_ids
+    ):
+        await execute_guest_eviction_post_commit(
+            request.app.state,
+            guest_eviction_plan,
+            reason="visibility_changed" if flipped_to_private else "federation_access_changed",
+        )
 
     if flipped_to_private and ch_type in ("campfire", "video") and room_state is not None:
         allowed_members = target_members or set()
@@ -760,6 +986,18 @@ async def delete_channel(
         if preview_path:
             files_to_unlink.append(preview_path)
 
+    jukebox_paths = (
+        await db.execute(
+            select(CustomJukeboxTrack.storage_uuid_path).where(
+                CustomJukeboxTrack.channel_id == channel.id,
+                CustomJukeboxTrack.storage_uuid_path.is_not(None),
+            )
+        )
+    ).scalars().all()
+    for jb_path in jukebox_paths:
+        if jb_path:
+            files_to_unlink.append(jb_path)
+
     cfg: Settings = request.app.state.settings
     await db.delete(channel)
     await db.commit()
@@ -828,32 +1066,54 @@ async def delete_channel(
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
-@router.get("/{channel_id}/members", response_model=list[ChannelMemberPublic])
+@router.get(
+    "/{channel_id}/members",
+    response_model=list[ChannelMemberPublic] | ChannelMemberPageResponse,
+)
 async def list_channel_members(
     channel_id: UUID,
+    paginated: bool = Query(default=False),
+    limit: int = Query(default=200, ge=1, le=200),
+    after_id: UUID | None = Query(default=None),  # noqa: B008
     auth: AuthContext = Depends(require_role("owner", "admin", "moderator")),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
-) -> list[ChannelMemberPublic]:
+) -> list[ChannelMemberPublic] | ChannelMemberPageResponse:
     channel = await db.get(Channel, channel_id)
     if channel is None or channel.type == "dm":
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Channel not found",
         )
-    channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    channel = await ensure_channel_access(
+        db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
+    has_more = False
+    next_cursor: str | None = None
     if channel.is_private:
-        rows = (
-            await db.execute(
-                select(User, ChannelMember.added_at)
-                .join(ChannelMember, ChannelMember.user_id == User.id)
-                .where(ChannelMember.channel_id == channel.id)
-                .order_by(ChannelMember.added_at.asc())
+        stmt = (
+            select(User, ChannelMember.added_at)
+            .join(ChannelMember, ChannelMember.user_id == User.id)
+            .where(
+                ChannelMember.channel_id == channel.id,
+                User.is_remote.is_(False),
             )
-        ).all()
-        return [
+        )
+        if paginated:
+            if after_id is not None:
+                stmt = stmt.where(User.id > after_id)
+            stmt = stmt.order_by(User.id.asc()).limit(limit + 1)
+        else:
+            stmt = stmt.order_by(ChannelMember.added_at.asc())
+        rows = list((await db.execute(stmt)).all())
+        if paginated and len(rows) > limit:
+            has_more = True
+            rows = rows[:limit]
+        if paginated and has_more and rows:
+            next_cursor = str(rows[-1][0].id)
+        items = [
             ChannelMemberPublic(
                 user_id=user.id,
-                username=user.username,
+                username=effective_username(user),
                 display_name=user.display_name,
                 role=user.role,  # type: ignore[arg-type]
                 is_bot=user.is_bot,
@@ -861,18 +1121,35 @@ async def list_channel_members(
             )
             for user, added_at in rows
         ]
+        if paginated:
+            return ChannelMemberPageResponse(
+                items=items,
+                has_more=has_more,
+                next_cursor=next_cursor,
+            )
+        return items
 
-    users = (
-        await db.execute(
-            select(User)
-            .where(User.is_banned.is_(False), User.status == "active")
-            .order_by(User.created_at.asc())
-        )
-    ).scalars().all()
-    return [
+    stmt_pub = select(User).where(
+        User.is_banned.is_(False),
+        User.is_remote.is_(False),
+        User.status == "active",
+    )
+    if paginated:
+        if after_id is not None:
+            stmt_pub = stmt_pub.where(User.id > after_id)
+        stmt_pub = stmt_pub.order_by(User.id.asc()).limit(limit + 1)
+    else:
+        stmt_pub = stmt_pub.order_by(User.created_at.asc())
+    users = list((await db.execute(stmt_pub)).scalars().all())
+    if paginated and len(users) > limit:
+        has_more = True
+        users = users[:limit]
+    if paginated and has_more and users:
+        next_cursor = str(users[-1].id)
+    items = [
         ChannelMemberPublic(
             user_id=user.id,
-            username=user.username,
+            username=effective_username(user),
             display_name=user.display_name,
             role=user.role,  # type: ignore[arg-type]
             is_bot=user.is_bot,
@@ -880,6 +1157,13 @@ async def list_channel_members(
         )
         for user in users
     ]
+    if paginated:
+        return ChannelMemberPageResponse(
+            items=items,
+            has_more=has_more,
+            next_cursor=next_cursor,
+        )
+    return items
 
 
 @router.post(
@@ -900,7 +1184,9 @@ async def add_channel_member(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Channel not found",
         )
-    channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    channel = await ensure_channel_access(
+        db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
     if not channel.is_private:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -911,6 +1197,11 @@ async def add_channel_member(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Active user not found",
+        )
+    if target.is_remote:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Remote federated shadow users cannot be added as channel members",
         )
     existing = await db.get(ChannelMember, (channel.id, target.id))
     if existing is not None:
@@ -970,7 +1261,9 @@ async def remove_channel_member(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Channel not found",
         )
-    channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    channel = await ensure_channel_access(
+        db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
     if not channel.is_private:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -1147,7 +1440,9 @@ async def list_channel_epochs(
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> ChannelEpochsResponse:
-    channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    channel = await ensure_channel_access(
+        db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
     rows = (
         await db.execute(
             select(ChannelKeyEpoch)
@@ -1194,7 +1489,10 @@ async def create_channel_epoch(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="sender_device_id must match the authenticated device",
         )
-    channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    ensure_not_guest(auth, "Guests cannot create channel key epochs")
+    channel = await ensure_channel_access(
+        db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
     if channel.type == "dm":
         await ensure_dm_not_blocked(db, channel, auth.user.id)
     else:
@@ -1293,7 +1591,7 @@ async def upload_cek_envelopes(
     check_rate_limit(
         request,
         "cek_envelopes_upload",
-        limit=30,
+        limit=120,
         window_seconds=60,
         extra_key=f"{auth.user.id}:{channel_id}",
     )
@@ -1302,7 +1600,10 @@ async def upload_cek_envelopes(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="sender_device_id must match the authenticated device",
         )
-    channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    ensure_not_guest(auth, "Guests cannot upload channel key envelopes")
+    channel = await ensure_channel_access(
+        db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
     if channel.type == "dm":
         await ensure_dm_not_blocked(db, channel, auth.user.id)
     else:
@@ -1466,6 +1767,51 @@ async def upload_cek_envelopes(
                         detail="Bot recipient is not granted access to this channel",
                     )
 
+    # Zero-history floor for visiting federated guests: reject wrapping below min_epoch
+    # or for guests without an active channel grant.
+    all_rec_user_ids = {row.user_id for row in recipient_keys_by_device.values()}
+    guest_rec_ids = set(
+        (
+            await db.execute(
+                select(User.id).where(
+                    User.id.in_(all_rec_user_ids),
+                    (User.is_remote.is_(True)) | (User.role == "guest"),
+                )
+            )
+        ).scalars().all()
+    )
+    if guest_rec_ids and channel.type != "dm":
+        now_utc = datetime.now(UTC)
+        grant_rows = (
+            await db.execute(
+                select(FederatedGuestGrant).where(
+                    FederatedGuestGrant.channel_id == channel.id,
+                    FederatedGuestGrant.user_id.in_(guest_rec_ids),
+                )
+            )
+        ).scalars().all()
+        grants_by_uid = {g.user_id: g for g in grant_rows}
+        for rec_id in recipient_device_ids:
+            rec_uid = recipient_keys_by_device[rec_id].user_id
+            if rec_uid not in guest_rec_ids:
+                continue
+            grant = grants_by_uid.get(rec_uid)
+            if grant is None or grant.expires_at.replace(
+                tzinfo=UTC if grant.expires_at.tzinfo is None else grant.expires_at.tzinfo
+            ) <= now_utc:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Guest recipient does not have an active grant for this channel",
+                )
+            if payload.epoch < int(grant.min_epoch):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=(
+                        f"Cannot wrap envelope for guest at epoch {payload.epoch} "
+                        f"below guest min_epoch {grant.min_epoch}"
+                    ),
+                )
+
     # Bulk query 3: reject duplicates already stored for (channel_id, epoch).
     existing_rec_rows = (
         await db.execute(
@@ -1524,6 +1870,90 @@ async def upload_cek_envelopes(
     ]
 
     db.add_all(to_insert)
+    fed_outbox_ids: set[UUID] = set()
+    if channel.type == "dm":
+        remote_peer = (
+            await db.execute(
+                select(User)
+                .join(DmParticipant, DmParticipant.user_id == User.id)
+                .join(DmThread, DmThread.id == DmParticipant.dm_thread_id)
+                .where(
+                    DmParticipant.dm_thread_id == channel.id,
+                    DmThread.is_group.is_(False),
+                    User.id != auth.user.id,
+                    User.is_remote.is_(True),
+                )
+            )
+        ).scalar_one_or_none()
+        if remote_peer is not None:
+            caller_keys = (
+                await db.execute(
+                    select(UserIdentityKey).where(
+                        UserIdentityKey.user_id == auth.user.id,
+                        UserIdentityKey.revoked_at.is_(None),
+                    )
+                )
+            ).scalars().all()
+            devices_payload = [
+                {
+                    "device_id": str(k.device_id),
+                    "ik_sig_pub": b64_encode(k.ik_sig_pub),
+                    "dk_kem_pub": b64_encode(k.dk_kem_pub),
+                    "device_self_sig": b64_encode(k.device_self_sig),
+                    "fingerprint_sha384": k.fingerprint_sha384,
+                }
+                for k in caller_keys
+            ]
+            for rec_id, kem_ct, wrapped_cek, sender_sig, _ in decoded_items:
+                if recipient_keys_by_device[rec_id].user_id != remote_peer.id:
+                    continue
+                ob_row = await enqueue_federation_outbox(
+                    db,
+                    target_domain=remote_peer.home_domain.lower(),
+                    endpoint_path="/api/v1/federation/dm/deliver",
+                    payload={
+                        "kind": "cek_envelope",
+                        "dm_id": str(channel.id),
+                        "epoch": int(payload.epoch),
+                        "from_user_id": str(auth.user.id),
+                        "from_username": auth.user.username.lower(),
+                        "from_domain": auth.user.home_domain.lower(),
+                        "from_display_name": auth.user.display_name,
+                        "avatar_sha256": auth.user.avatar_sha256,
+                        "to_username": effective_username(remote_peer).lower(),
+                        "sender_device_id": str(payload.sender_device_id),
+                        "recipient_device_id": str(rec_id),
+                        "kem_ciphertext": b64_encode(kem_ct),
+                        "wrapped_cek": b64_encode(wrapped_cek),
+                        "sender_sig": b64_encode(sender_sig),
+                        "rotation_reason": epoch_row.rotation_reason,
+                        "devices": devices_payload,
+                    },
+                )
+                fed_outbox_ids.add(ob_row.id)
+    # Build post-commit recipient wake-up list (for non-DM envelopes & waiting guests).
+    recipient_user_info: list[tuple[UUID, str]] = []
+    if channel.type != "dm":
+        seen_rec_uids: set[UUID] = set()
+        for rec_id, *_ in decoded_items:
+            rec_uid = recipient_keys_by_device[rec_id].user_id
+            if rec_uid not in seen_rec_uids:
+                seen_rec_uids.add(rec_uid)
+                recipient_user_info.append((rec_uid, ""))
+    guests_to_grant_ws: list[tuple[UUID, str]] = []
+    if guest_rec_ids and channel.type != "dm":
+        now_wake = datetime.now(UTC)
+        wake_grants = (
+            await db.execute(
+                select(FederatedGuestGrant.user_id, FederatedGuestGrant.peer_domain).where(
+                    FederatedGuestGrant.channel_id == channel.id,
+                    FederatedGuestGrant.user_id.in_(guest_rec_ids),
+                    FederatedGuestGrant.min_epoch <= payload.epoch,
+                    FederatedGuestGrant.expires_at > now_wake,
+                )
+            )
+        ).all()
+        guests_to_grant_ws = [(uid, dom) for uid, dom in wake_grants]
     try:
         await db.commit()
     except IntegrityError as exc:
@@ -1532,9 +1962,38 @@ async def upload_cek_envelopes(
             status_code=status.HTTP_409_CONFLICT,
             detail="One or more envelopes already exist for this epoch",
         ) from exc
+    ch_id = channel.id
+    env_epoch = int(payload.epoch)
+    is_dm_channel = channel.type == "dm"
+    if fed_outbox_ids and getattr(request.app.state, "db_session_factory", None):
+        await db.close()
+        try:
+            await flush_federation_outbox(
+                request.app.state,
+                request.app.state.db_session_factory,
+                only_ids=fed_outbox_ids,
+            )
+        except Exception as exc:
+            logger.debug(
+                "best-effort federated CEK envelope flush deferred",
+                extra={"error": type(exc).__name__},
+            )
+    elif not is_dm_channel:
+        await db.close()
+
+    if not is_dm_channel:
+        ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
+        if ws_hub is not None:
+            for g_uid, g_dom in guests_to_grant_ws:
+                ws_hub.grant_guest_channel(g_uid, ch_id, home_domain=g_dom)
+            await ws_hub.send_to_users(
+                [rec_uid for rec_uid, _ in recipient_user_info],
+                "cek_envelope_available",
+                {"channel_id": str(ch_id), "epoch": env_epoch},
+            )
     return UploadEnvelopesResponse(
-        channel_id=channel.id,
-        epoch=payload.epoch,
+        channel_id=ch_id,
+        epoch=env_epoch,
         stored_count=len(to_insert),
     )
 
@@ -1545,10 +2004,24 @@ async def get_my_envelopes(
     device_id: UUID | None = None,
     epoch: int | None = Query(default=None, ge=1),
     since_epoch: int | None = Query(default=None, ge=1),
+    limit: int = Query(default=500, ge=1, le=1000),
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> list[EnvelopePublic]:
-    channel = await ensure_channel_access(db, channel_id, auth.user.id)
+    channel = await ensure_channel_access(
+        db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
+    guest_min_epoch: int | None = None
+    if auth.role == "guest" or auth.user.is_remote:
+        grant = await get_active_guest_grant(db, auth.user.id, channel.id)
+        if grant is None:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Active guest grant required to fetch channel key envelopes",
+            )
+        guest_min_epoch = int(grant.min_epoch)
+        if epoch is not None and (epoch < guest_min_epoch or epoch != channel.current_key_epoch):
+            return []
     target_device_id = device_id or auth.device_id
 
     # Enforce that callers can only fetch envelopes addressed to their own device.
@@ -1581,11 +2054,16 @@ async def get_my_envelopes(
             ChannelKeyEnvelope.recipient_device_id == target_device_id,
         )
     )
+    if guest_min_epoch is not None:
+        stmt = stmt.where(
+            ChannelKeyEnvelope.epoch >= guest_min_epoch,
+            ChannelKeyEnvelope.epoch == channel.current_key_epoch,
+        )
     if epoch is not None:
         stmt = stmt.where(ChannelKeyEnvelope.epoch == epoch)
     elif since_epoch is not None:
         stmt = stmt.where(ChannelKeyEnvelope.epoch >= since_epoch)
-    stmt = stmt.order_by(ChannelKeyEnvelope.epoch.asc())
+    stmt = stmt.order_by(ChannelKeyEnvelope.epoch.asc()).limit(limit)
 
     rows = (await db.execute(stmt)).all()
     return [

@@ -17,22 +17,33 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from campfire_server.config import Settings
 from campfire_server.db.models import (
+    AiAgentConfig,
+    AiMemoryRequest,
     BotChannelGrant,
     BotCommand,
     BotToken,
     Channel,
     ChannelMember,
     ModerationLog,
+    ServerSettings,
     User,
     UserIdentityKey,
 )
 from campfire_server.pqc import ARGON2_SALT_LEN
 from campfire_server.routers.channels import (
     _channel_to_public,
+    _load_channel_ai_agents_map,
     _load_channel_bots_map,
     ensure_channel_access,
 )
-from campfire_server.security.deps import AuthContext, get_current_auth, get_db, require_role
+from campfire_server.routers.schemas import AiAgentBadgePublic
+from campfire_server.security.deps import (
+    AuthContext,
+    ensure_not_guest,
+    get_current_auth,
+    get_db,
+    require_role,
+)
 from campfire_server.security.rate_limit import check_rate_limit
 from campfire_server.security.server_secrets import encrypt_mod_log_note
 from campfire_server.security.tokens import generate_bot_token
@@ -108,6 +119,7 @@ class BotListItem(BaseModel):
     tokens: list[BotTokenMetadata] = Field(default_factory=list)
     granted_channel_ids: list[UUID] = Field(default_factory=list)
     commands: list[BotCommandPublic] = Field(default_factory=list)
+    ai_agent: AiAgentBadgePublic | None = None
 
 
 class CreateBotRequest(BaseModel):
@@ -454,6 +466,11 @@ async def list_bots(
     for k in keys:
         active_key_by_bot.setdefault(k.user_id, k)
 
+    ai_configs = (
+        await db.execute(select(AiAgentConfig).where(AiAgentConfig.bot_user_id.in_(bot_ids)))
+    ).scalars().all()
+    ai_by_bot = {cfg.bot_user_id: cfg for cfg in ai_configs}
+
     items: list[BotListItem] = []
     for bot in bots:
         active_key = active_key_by_bot.get(bot.id)
@@ -462,6 +479,18 @@ async def list_bots(
             active_key.device_id
             if active_key is not None
             else (bot_tokens[0].device_id if bot_tokens else None)
+        )
+        ai_cfg = ai_by_bot.get(bot.id)
+        ai_badge = (
+            AiAgentBadgePublic(
+                bot_user_id=bot.id,
+                username=bot.username,
+                display_name=bot.display_name,
+                provider_type=ai_cfg.provider_type,  # type: ignore[arg-type]
+                provider_label=ai_cfg.provider_label,
+            )
+            if ai_cfg is not None
+            else None
         )
         items.append(
             BotListItem(
@@ -473,6 +502,7 @@ async def list_bots(
                 tokens=[_token_to_meta(t) for t in bot_tokens],
                 granted_channel_ids=grants_by_bot.get(bot.id, []),
                 commands=[_cmd_to_public(c) for c in cmds_by_bot.get(bot.id, [])],
+                ai_agent=ai_badge,
             )
         )
     return items
@@ -659,6 +689,19 @@ async def grant_bot_channel(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Channel not found",
         )
+    ai_cfg = await db.get(AiAgentConfig, bot.id)
+    if ai_cfg is not None:
+        settings_row = await db.get(ServerSettings, 1)
+        if settings_row is None or not settings_row.ai_agents_enabled:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="AI agents are disabled on this server",
+            )
+        if channel.type != "text":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="AI agents may only be invited to text channels",
+            )
 
     existing = await db.get(BotChannelGrant, (bot.id, channel.id))
     created = False
@@ -694,11 +737,13 @@ async def grant_bot_channel(
     granted_at = existing.granted_at
     target_members = await _channel_target_members(db, channel)
     bots_by_channel = await _load_channel_bots_map(db, [channel.id])
+    ai_by_channel = await _load_channel_ai_agents_map(db, [channel.id])
     room_state = getattr(request.app.state, "room_state", None)
     ch_public = _channel_to_public(
         channel,
         occupant_count=room_state.occupancy_count(channel.id) if room_state is not None else 0,
         bot_names=bots_by_channel.get(channel.id),
+        ai_agents=ai_by_channel.get(channel.id),
     )
     await db.close()
 
@@ -781,11 +826,13 @@ async def revoke_bot_channel(
     ch_current_epoch = channel.current_key_epoch
     target_members = await _channel_target_members(db, channel)
     bots_by_channel = await _load_channel_bots_map(db, [channel.id])
+    ai_by_channel = await _load_channel_ai_agents_map(db, [channel.id])
     room_state = getattr(request.app.state, "room_state", None)
     ch_public = _channel_to_public(
         channel,
         occupant_count=room_state.occupancy_count(channel.id) if room_state is not None else 0,
         bot_names=bots_by_channel.get(channel.id),
+        ai_agents=ai_by_channel.get(channel.id),
     )
     await db.close()
 
@@ -873,6 +920,12 @@ async def delete_bot(
     )
     await db.execute(delete(BotChannelGrant).where(BotChannelGrant.bot_user_id == bot.id))
     await db.execute(delete(BotCommand).where(BotCommand.bot_user_id == bot.id))
+    await db.execute(
+        update(AiMemoryRequest)
+        .where(AiMemoryRequest.bot_user_id == bot.id)
+        .values(response_json=None)
+    )
+    await db.execute(delete(AiAgentConfig).where(AiAgentConfig.bot_user_id == bot.id))
 
     bot.status = "deleted"
     bot.is_banned = False
@@ -898,12 +951,16 @@ async def delete_bot(
     )
     await db.commit()
 
-    channel_broadcasts: list[tuple[Channel, set[str] | None, list[str]]] = []
-    bots_map = await _load_channel_bots_map(db, [ch.id for ch in affected_channels])
+    channel_broadcasts: list[
+        tuple[Channel, set[str] | None, list[str], list[AiAgentBadgePublic]]
+    ] = []
+    affected_ids = [ch.id for ch in affected_channels]
+    bots_map = await _load_channel_bots_map(db, affected_ids)
+    ai_map = await _load_channel_ai_agents_map(db, affected_ids)
     for ch in affected_channels:
         ch.cek_rotation_pending = True
         members = await _channel_target_members(db, ch)
-        channel_broadcasts.append((ch, members, bots_map.get(ch.id, [])))
+        channel_broadcasts.append((ch, members, bots_map.get(ch.id, []), ai_map.get(ch.id, [])))
     await db.close()
 
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
@@ -911,11 +968,12 @@ async def delete_bot(
     if ws_hub is not None:
         ws_hub.clear_bot_channels(bot_id)
         await ws_hub.disconnect_user(bot_id, code=4401, reason="bot_deleted")
-        for ch, target_members, bot_names in channel_broadcasts:
+        for ch, target_members, bot_names, ai_badges in channel_broadcasts:
             ch_public = _channel_to_public(
                 ch,
                 occupant_count=room_state.occupancy_count(ch.id) if room_state is not None else 0,
                 bot_names=bot_names,
+                ai_agents=ai_badges,
             )
             await ws_hub.broadcast_channel(
                 ch.id,
@@ -1075,7 +1133,14 @@ async def get_channel_commands(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> ChannelCommandsResponse:
     """Return active granted bots and their merged ``/command`` manifests for a channel."""
-    channel = await ensure_channel_access(db, channel_id, auth.user.id, is_bot=auth.user.is_bot)
+    ensure_not_guest(auth, "Guests cannot query bot command manifests")
+    channel = await ensure_channel_access(
+        db,
+        channel_id,
+        auth.user.id,
+        is_bot=auth.user.is_bot,
+        scoped_channel_id=auth.scoped_channel_id,
+    )
     if channel.type == "dm":
         return ChannelCommandsResponse(channel_id=channel.id, bots=[])
 

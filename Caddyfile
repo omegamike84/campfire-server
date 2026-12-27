@@ -35,7 +35,7 @@
 	# Encrypted attachment uploads allow larger request bodies than general JSON APIs.
 	@attachment_uploads {
 		method POST
-		path /api/v1/channels/*/attachments /api/v1/attachments/*/preview
+		path /api/v1/channels/*/attachments /api/v1/attachments/*/preview /api/v1/admin/custom-rooms/*/blob /api/v1/admin/jukebox/tracks/*/blob /api/v1/avatars/assets/*/blob
 	}
 	handle @attachment_uploads {
 		request_body {
@@ -45,7 +45,7 @@
 	}
 
 	@api_paths {
-		path /api/* /healthz
+		path /api/* /healthz /.well-known/campfire-server
 	}
 	handle @api_paths {
 		request_body {
@@ -60,7 +60,7 @@
 	}
 
 	handle {
-		header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' wss:; worker-src 'self'; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'none'"
+		header Content-Security-Policy "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' https: wss:; worker-src 'self'; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'none'"
 		root * /srv/web
 		try_files {path} /index.html
 		file_server
