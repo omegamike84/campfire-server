@@ -160,6 +160,110 @@ except Exception:
     return 1
 }
 
+reject_control_chars() {
+    local label="$1"
+    local val="$2"
+    if [[ "${val}" == *$'\r'* || "${val}" == *$'\n'* ]]; then
+        echo "Error: ${label} must not contain CR/LF/NUL characters" >&2
+        exit 2
+    fi
+    if [[ "${val}" =~ [[:cntrl:]] ]]; then
+        echo "Error: ${label} must not contain control characters" >&2
+        exit 2
+    fi
+}
+
+validate_ip_literal() {
+    local label="$1"
+    local val="$2"
+    reject_control_chars "${label}" "${val}"
+    if [[ -z "${val}" || "${val}" =~ [[:space:]] ]]; then
+        echo "Error: ${label} must be a valid IP literal" >&2
+        exit 2
+    fi
+    if command -v python3 >/dev/null 2>&1; then
+        if ! python3 -c 'import ipaddress, sys; ipaddress.ip_address(sys.argv[1])' "${val}" 2>/dev/null; then
+            echo "Error: ${label} must be a valid IPv4 or IPv6 literal" >&2
+            exit 2
+        fi
+    else
+        # Pure bash fallback for IPv4 dotted quad.
+        if ! [[ "${val}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+            echo "Error: ${label} must be a valid IP literal" >&2
+            exit 2
+        fi
+        local IFS='.'
+        local -a octets=(${val})
+        local oct
+        for oct in "${octets[@]}"; do
+            if (( 10#${oct} < 0 || 10#${oct} > 255 )); then
+                echo "Error: ${label} must be a valid IP literal" >&2
+                exit 2
+            fi
+        done
+    fi
+}
+
+validate_domain() {
+    local val="$1"
+    reject_control_chars "--domain" "${val}"
+    if [[ -z "${val}" || "${val}" =~ [[:space:]] ]]; then
+        echo "Error: --domain must not be empty or contain whitespace" >&2
+        exit 2
+    fi
+    if [[ "${val}" == -* ]]; then
+        echo "Error: --domain must not start with '-'" >&2
+        exit 2
+    fi
+    if [[ "${val}" == *..* ]]; then
+        echo "Error: --domain must not contain '..'" >&2
+        exit 2
+    fi
+    if command -v python3 >/dev/null 2>&1; then
+        if ! python3 - "${val}" <<'PYEOF'
+import ipaddress, re, sys
+val = sys.argv[1]
+if any(ord(c) < 0x20 or ord(c) == 0x7F or c.isspace() for c in val):
+    sys.exit(1)
+if val.startswith("[") and val.endswith("]"):
+    inner = val[1:-1]
+    try:
+        ipaddress.IPv6Address(inner)
+    except ValueError:
+        sys.exit(1)
+    sys.exit(0)
+try:
+    ipaddress.IPv4Address(val)
+    sys.exit(0)
+except ValueError:
+    pass
+if len(val) > 253 or val.startswith("-") or ".." in val:
+    sys.exit(1)
+label_re = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+labels = val.split(".")
+if not labels or not all(label_re.match(lbl) for lbl in labels):
+    sys.exit(1)
+PYEOF
+        then
+            echo "Error: --domain '${val}' must be a valid RFC-1123 hostname, IPv4, or bracketed IPv6 literal" >&2
+            exit 2
+        fi
+    else
+        # Pure bash fallback
+        if [[ "${val}" =~ ^\[[0-9A-Fa-f:]+\]$ ]]; then
+            return 0
+        fi
+        if [[ ${#val} -gt 253 ]]; then
+            echo "Error: --domain exceeds 253 characters" >&2
+            exit 2
+        fi
+        if ! [[ "${val}" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$ ]]; then
+            echo "Error: --domain '${val}' must be a valid RFC-1123 hostname, IPv4, or bracketed IPv6 literal" >&2
+            exit 2
+        fi
+    fi
+}
+
 if [[ -z "${MODE}" ]]; then
     if [[ "${NON_INTERACTIVE}" == "true" ]]; then
         echo "Error: --mode acme|tailscale|lan is required in --non-interactive mode" >&2
@@ -194,8 +298,18 @@ if [[ -z "${DOMAIN}" ]]; then
     read -r -p "Server domain / hostname: " DOMAIN
 fi
 
+reject_control_chars "--community-name" "${COMMUNITY_NAME}"
+validate_ip_literal "--bind-addr" "${BIND_ADDR}"
+
 if [[ -z "${DOMAIN}" ]]; then
     echo "Error: domain cannot be empty" >&2
+    exit 2
+fi
+
+# Reject CR/LF/control chars and whitespace before stripping scheme/path.
+reject_control_chars "--domain" "${DOMAIN}"
+if [[ "${DOMAIN}" =~ [[:space:]] ]]; then
+    echo "Error: --domain must not contain whitespace" >&2
     exit 2
 fi
 
@@ -204,6 +318,8 @@ DOMAIN="${DOMAIN#https://}"
 DOMAIN="${DOMAIN#http://}"
 DOMAIN="${DOMAIN%%/*}"
 DOMAIN="${DOMAIN%.}"
+
+validate_domain "${DOMAIN}"
 
 mkdir -p "${OUTPUT_DIR}"
 OUTPUT_DIR="$(cd "${OUTPUT_DIR}" && pwd)"
@@ -315,7 +431,7 @@ if [[ "${MODE}" == "tailscale" && "${DRY_RUN}" != "true" ]]; then
         tailscale cert \
             --cert-file "${CERT_DIR}/${DOMAIN}.crt" \
             --key-file "${CERT_DIR}/${DOMAIN}.key" \
-            "${DOMAIN}"
+            -- "${DOMAIN}"
         chmod 600 "${CERT_DIR}/${DOMAIN}.key"
     )
 fi

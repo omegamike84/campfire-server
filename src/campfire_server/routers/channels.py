@@ -1519,6 +1519,7 @@ async def remove_channel_member(
                 )
 
     if ws_hub is not None:
+        ws_hub.clear_channel_subscription(user_id, ch_id)
         await ws_hub.broadcast_channel(
             ch_id,
             remaining_members,

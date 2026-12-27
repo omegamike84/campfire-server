@@ -35,4 +35,4 @@ runcmd:
   - ufw allow in on tailscale0 to any port 7882 proto udp
   - ufw --force enable
   - git clone --branch main https://github.com/campfire/campfire-server.git /opt/campfire-server
-  - bash -lc 'source /etc/campfire/bootstrap.env && tailscale up --authkey="$TAILSCALE_AUTHKEY" --hostname="campfire" && /opt/campfire-server/scripts/bootstrap_campfire.sh --non-interactive --mode tailscale --community-name "$CAMPFIRE_COMMUNITY_NAME" --owner-username "$CAMPFIRE_OWNER_USERNAME" --owner-display-name "$CAMPFIRE_OWNER_DISPLAY_NAME" | tee /root/campfire-bootstrap.log && chmod 600 /root/campfire-bootstrap.log'
+  - bash -lc 'umask 077 && install -m 600 /dev/null /root/campfire-bootstrap.log && source /etc/campfire/bootstrap.env && tailscale up --authkey="$TAILSCALE_AUTHKEY" --hostname="campfire" && /opt/campfire-server/scripts/bootstrap_campfire.sh --non-interactive --mode tailscale --community-name "$CAMPFIRE_COMMUNITY_NAME" --owner-username "$CAMPFIRE_OWNER_USERNAME" --owner-display-name "$CAMPFIRE_OWNER_DISPLAY_NAME" | tee /root/campfire-bootstrap.log'

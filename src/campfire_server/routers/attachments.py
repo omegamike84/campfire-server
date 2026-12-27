@@ -14,7 +14,7 @@ import os
 import uuid
 from collections import defaultdict
 from collections.abc import AsyncIterator, Iterator
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import BinaryIO, Final
 from uuid import UUID
@@ -232,8 +232,9 @@ async def get_user_used_bytes(
     user_id: UUID,
     *,
     exclude_avatar_asset_id: UUID | None = None,
+    exclude_trace_id: UUID | None = None,
 ) -> int:
-    """Return total stored ciphertext bytes across attachments, avatars, and hearth traces."""
+    """Return total stored & reserved ciphertext bytes across attachments, avatars, and traces."""
     att_total = (
         await db.execute(
             select(func.coalesce(func.sum(Attachment.ciphertext_byte_size), 0)).where(
@@ -247,14 +248,25 @@ async def get_user_used_bytes(
     if exclude_avatar_asset_id is not None:
         asset_stmt = asset_stmt.where(CustomAvatarAsset.id != exclude_avatar_asset_id)
     asset_total = (await db.execute(asset_stmt)).scalar_one()
-    trace_total = (
-        await db.execute(
-            select(func.coalesce(func.sum(HearthTrace.ciphertext_byte_size), 0)).where(
-                HearthTrace.author_id == user_id
-            )
-        )
-    ).scalar_one()
-    return int(att_total or 0) + int(asset_total or 0) + int(trace_total or 0)
+    trace_stmt = select(func.coalesce(func.sum(HearthTrace.ciphertext_byte_size), 0)).where(
+        HearthTrace.author_id == user_id
+    )
+    pending_trace_stmt = select(func.coalesce(func.sum(HearthTrace.expected_blob_bytes), 0)).where(
+        HearthTrace.author_id == user_id,
+        HearthTrace.blob_uploaded.is_(False),
+        HearthTrace.expires_at > datetime.now(UTC),
+    )
+    if exclude_trace_id is not None:
+        trace_stmt = trace_stmt.where(HearthTrace.id != exclude_trace_id)
+        pending_trace_stmt = pending_trace_stmt.where(HearthTrace.id != exclude_trace_id)
+    trace_total = (await db.execute(trace_stmt)).scalar_one()
+    pending_trace_total = (await db.execute(pending_trace_stmt)).scalar_one()
+    return (
+        int(att_total or 0)
+        + int(asset_total or 0)
+        + int(trace_total or 0)
+        + int(pending_trace_total or 0)
+    )
 
 
 async def _get_user_used_bytes(db: AsyncSession, user_id: UUID) -> int:

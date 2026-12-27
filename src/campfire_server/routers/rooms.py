@@ -21,7 +21,9 @@ from campfire_server.db.models import (
     DmParticipant,
     DmThread,
     FederatedPeer,
+    HearthSpark,
     ModerationLog,
+    PushSubscription,
     ServerSettings,
     Session,
     User,
@@ -62,6 +64,7 @@ from campfire_server.security.deps import (
     ensure_staff_mfa_enrolled,
     get_current_auth,
     get_db,
+    invalidate_auth_cache,
     require_role,
 )
 from campfire_server.security.rate_limit import check_rate_limit
@@ -1161,6 +1164,8 @@ async def kick_member(
                 seen_ids.add(r_id)
 
         await db.execute(delete(ChannelMember).where(ChannelMember.user_id == target_id))
+        await db.execute(delete(HearthSpark).where(HearthSpark.user_id == target_id))
+        await db.execute(delete(PushSubscription).where(PushSubscription.user_id == target_id))
     elif ch_is_private:
         # Remove kicked user from private channel allowlist so they don't keep access on re-login.
         await db.execute(
@@ -1363,12 +1368,15 @@ async def kick_member(
                 exclude_user_id=target_id,
             )
 
-    # 4. Close target's active App WebSocket connections & revoke guest WS grants.
+    # 4. Invalidate auth cache, close target's active App WS connections & revoke guest WS grants.
+    invalidate_auth_cache(request, user_id=target_id)
     if target_is_guest:
         if payload.ban:
             ws_hub.clear_guest_channels(target_id)
         else:
             ws_hub.revoke_guest_channel(target_id, ch_id)
+    elif ch_is_private:
+        ws_hub.clear_channel_subscription(target_id, ch_id)
     await ws_hub.disconnect_user(
         target_id,
         code=4403,

@@ -108,6 +108,7 @@ class AppWsHub:
         grants = self._bot_channel_grants.get(bkey)
         if grants is not None:
             grants.discard(_norm_id(channel_id))
+        self.clear_channel_subscription(bkey, channel_id)
 
     def clear_bot_channels(self, bot_user_id: str | UUID) -> None:
         """Clear all cached WS channel grants for a deleted/revoked bot."""
@@ -144,6 +145,7 @@ class AppWsHub:
         grants = self._guest_channel_grants.get(gkey)
         if grants is not None:
             grants.discard(_norm_id(channel_id))
+        self.clear_channel_subscription(gkey, channel_id)
 
     def clear_guest_channels(self, guest_user_id: str | UUID) -> None:
         """Clear cached WS channel grants for a guest user."""
@@ -174,6 +176,25 @@ class AppWsHub:
         ckey = _norm_id(channel_id)
         self._conn_channel[conn] = ckey
         self._channel_subscribers.setdefault(ckey, set()).add(conn.user_id)
+
+    def clear_channel_subscription(
+        self,
+        user_id: str | UUID,
+        channel_id: str | UUID,
+    ) -> None:
+        """Remove any active channel presence subscription matching ``(user_id, channel_id)``."""
+        ukey = _norm_id(user_id)
+        ckey = _norm_id(channel_id)
+        bucket = self._connections.get(ukey)
+        if bucket:
+            for conn in list(bucket):
+                if self._conn_channel.get(conn) == ckey:
+                    self._remove_conn_channel(conn)
+        subs = self._channel_subscribers.get(ckey)
+        if subs is not None:
+            subs.discard(ukey)
+            if not subs:
+                del self._channel_subscribers[ckey]
 
     def channel_peer_user_ids(self, user_id: str | UUID) -> set[str]:
         """Return normalized user IDs actively viewing any channel that ``user_id`` views."""

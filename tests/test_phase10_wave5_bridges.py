@@ -706,7 +706,8 @@ def test_bridge_default_deny_grant_update_revoke_and_delete(tmp_path: Path) -> N
             f"/api/v1/channels/{ch_id}/messages", headers=_bearer(bot_token)
         ).status_code == 403
 
-        # Re-grant, then delete bridge badge -> broadcasts active_bridges=[] while keeping grant
+        # Re-grant, then delete bridge badge -> revokes grant, emits cek_rotation_required
+        # and broadcasts active_bridges=[] (QA #3 remediation)
         assert client.post(
             f"/api/v1/admin/bots/{bot_id}/channels/{ch_id}",
             headers=_bearer(owner["access_token"]),
@@ -716,16 +717,24 @@ def test_bridge_default_deny_grant_update_revoke_and_delete(tmp_path: Path) -> N
             f"/api/v1/admin/bots/{bot_id}/bridge",
             headers=_bearer(owner["access_token"]),
         ).status_code == 204
+        assert any(
+            et == "cek_rotation_required" and p["reason"] == "bot_removed"
+            for et, p in ws_hub.events
+        )
         ch_updated4 = [p for et, p in ws_hub.events if et == "channel_updated"]
         assert len(ch_updated4) == 1
         assert ch_updated4[0]["channel"]["active_bridges"] == []
 
-        # Re-attach bridge config, then delete bot -> BridgeBotConfig cleaned up
+        # Re-attach bridge config and re-grant, then delete bot -> BridgeBotConfig cleaned up
         assert client.put(
             f"/api/v1/admin/bots/{bot_id}/bridge",
             headers=_bearer(owner["access_token"]),
             json={"network": "discord"},
         ).status_code == 200
+        assert client.post(
+            f"/api/v1/admin/bots/{bot_id}/channels/{ch_id}",
+            headers=_bearer(owner["access_token"]),
+        ).status_code == 201
         ws_hub.events.clear()
         assert client.delete(
             f"/api/v1/admin/bots/{bot_id}",

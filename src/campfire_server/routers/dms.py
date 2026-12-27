@@ -932,6 +932,7 @@ async def remove_group_dm_member(
         await db.commit()
         await db.close()
         if ws_hub is not None:
+            ws_hub.clear_channel_subscription(target_user_id, dm_id)
             await ws_hub.send_to_user(
                 target_user_id,
                 "dm_removed",
@@ -944,6 +945,9 @@ async def remove_group_dm_member(
     channel.cek_rotation_pending = True
     current_epoch = int(channel.current_key_epoch)
     await db.commit()
+
+    if ws_hub is not None:
+        ws_hub.clear_channel_subscription(target_user_id, dm_id)
 
     summaries = await _load_dm_summaries_for_users(db, dm_id, remaining_ids, ws_hub)
     await db.close()

@@ -54,8 +54,8 @@ from campfire_server.security.webpush import (
     MAX_PUSH_ENDPOINT_LEN,
     WebPushError,
     _b64_decode_flexible,
-    dispatch_push_wakeups,
     ensure_vapid_keypair,
+    schedule_push_wakeups,
     validate_push_endpoint,
 )
 from campfire_server.ws_hub import AppWsHub
@@ -203,7 +203,7 @@ async def evaluate_campfire_lit_trigger(
             },
         )
 
-    await dispatch_push_wakeups(
+    schedule_push_wakeups(
         app_state,
         db_session_factory,
         target_user_ids=target_user_ids,
@@ -668,6 +668,11 @@ async def create_spark(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail="Sparks cannot target DM channels",
             )
+        if channel.is_archived:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="channel_archived",
+            )
         channel_is_private = bool(channel.is_private)
         if channel_is_private:
             membership = await db.get(ChannelMember, (channel.id, auth.user.id))
@@ -828,7 +833,7 @@ async def create_spark(
 
     db_factory = getattr(request.app.state, "db_session_factory", None)
     if db_factory is not None:
-        await dispatch_push_wakeups(
+        schedule_push_wakeups(
             request.app.state,
             db_factory,
             target_user_ids=audience_ids,
@@ -1080,6 +1085,23 @@ async def create_push_subscription(
         p256dh_clean = payload.p256dh_b64.strip()
         auth_clean = payload.auth_b64.strip()
 
+    target_device_id = payload.device_id or auth.device_id
+    if payload.device_id is not None:
+        owned_key = (
+            await db.execute(
+                select(UserIdentityKey.id).where(
+                    UserIdentityKey.user_id == auth.user.id,
+                    UserIdentityKey.device_id == payload.device_id,
+                    UserIdentityKey.revoked_at.is_(None),
+                )
+            )
+        ).scalar_one_or_none()
+        if owned_key is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Unknown or revoked device_id",
+            )
+
     existing = (
         await db.execute(
             select(PushSubscription).where(
@@ -1091,7 +1113,7 @@ async def create_push_subscription(
 
     if existing is not None:
         existing.kind = payload.kind
-        existing.device_id = payload.device_id or auth.device_id
+        existing.device_id = target_device_id
         existing.p256dh_b64 = p256dh_clean
         existing.auth_b64 = auth_clean
         await db.commit()
@@ -1117,7 +1139,7 @@ async def create_push_subscription(
     sub = PushSubscription(
         id=uuid4(),
         user_id=auth.user.id,
-        device_id=payload.device_id or auth.device_id,
+        device_id=target_device_id,
         kind=payload.kind,
         endpoint_url=normalized_url,
         p256dh_b64=p256dh_clean,

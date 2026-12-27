@@ -617,9 +617,9 @@ async def ring_dm_call(
     session_factory = getattr(request.app.state, "db_session_factory", None)
     callee_ids = [uid for uid in local_member_ids if uid != auth.user.id]
     if session_factory is not None and callee_ids:
-        from campfire_server.security.webpush import dispatch_push_wakeups
+        from campfire_server.security.webpush import schedule_push_wakeups
 
-        await dispatch_push_wakeups(
+        schedule_push_wakeups(
             request.app.state,
             session_factory,
             target_user_ids=callee_ids,

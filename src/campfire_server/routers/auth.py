@@ -1134,6 +1134,7 @@ async def refresh_session(
             .values(revoked_at=now)
         )
         await db.commit()
+        invalidate_auth_cache(request, user_id=session_row.user_id)
         logger.warning(
             "refresh token replay detected; revoked token family",
             extra={

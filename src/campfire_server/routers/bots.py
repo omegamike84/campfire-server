@@ -720,7 +720,7 @@ async def delete_bot_bridge(
     auth: AuthContext = Depends(require_role("owner", "admin")),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> Response:
-    """Remove a bot's sidecar bridge badge and broadcast ``channel_updated``."""
+    """Remove a bot's sidecar bridge config, revoke all channel grants, and trigger CEK rotation."""
     bot = await db.get(User, bot_id)
     if bot is None or not bot.is_bot or bot.status == "deleted":
         raise HTTPException(
@@ -734,6 +734,42 @@ async def delete_bot_bridge(
             detail="Bridge config not found",
         )
     removed_network = existing.network
+    granted_channel_ids = list(
+        (
+            await db.execute(
+                select(BotChannelGrant.channel_id).where(BotChannelGrant.bot_user_id == bot.id)
+            )
+        ).scalars().all()
+    )
+    active_dev_id = (
+        await db.execute(
+            select(UserIdentityKey.device_id)
+            .where(UserIdentityKey.user_id == bot.id)
+            .order_by(UserIdentityKey.created_at.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+
+    affected_channels: list[Channel] = []
+    if granted_channel_ids:
+        affected_channels = list(
+            (
+                await db.execute(select(Channel).where(Channel.id.in_(granted_channel_ids)))
+            ).scalars().all()
+        )
+        await db.execute(
+            update(Channel)
+            .where(Channel.id.in_(granted_channel_ids))
+            .values(cek_rotation_pending=True)
+        )
+        await db.execute(
+            delete(BotCommand).where(
+                BotCommand.bot_user_id == bot.id,
+                BotCommand.channel_id.in_(granted_channel_ids),
+            )
+        )
+        await db.execute(delete(BotChannelGrant).where(BotChannelGrant.bot_user_id == bot.id))
+
     await db.delete(existing)
     cfg: Settings = request.app.state.settings
     db.add(
@@ -744,19 +780,15 @@ async def delete_bot_bridge(
             target_user_id=bot.id,
             notes_encrypted=encrypt_mod_log_note(
                 cfg.secret_key_bytes,
-                {"network": removed_network},
+                {
+                    "network": removed_network,
+                    "revoked_channels": [str(cid) for cid in granted_channel_ids],
+                },
             ),
         )
     )
     await db.commit()
 
-    granted_channel_ids = list(
-        (
-            await db.execute(
-                select(BotChannelGrant.channel_id).where(BotChannelGrant.bot_user_id == bot.id)
-            )
-        ).scalars().all()
-    )
     channel_broadcasts: list[
         tuple[
             Channel,
@@ -767,15 +799,11 @@ async def delete_bot_bridge(
         ]
     ] = []
     if granted_channel_ids:
-        channels = list(
-            (
-                await db.execute(select(Channel).where(Channel.id.in_(granted_channel_ids)))
-            ).scalars().all()
-        )
         bots_map = await _load_channel_bots_map(db, granted_channel_ids)
         ai_map = await _load_channel_ai_agents_map(db, granted_channel_ids)
         bridges_map = await _load_channel_bridges_map(db, granted_channel_ids)
-        for ch in channels:
+        for ch in affected_channels:
+            ch.cek_rotation_pending = True
             members = await _channel_target_members(db, ch)
             channel_broadcasts.append(
                 (
@@ -790,7 +818,9 @@ async def delete_bot_bridge(
 
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
     room_state = getattr(request.app.state, "room_state", None)
-    if ws_hub is not None and channel_broadcasts:
+    if ws_hub is not None:
+        for ch_id in granted_channel_ids:
+            ws_hub.revoke_bot_channel(bot.id, ch_id)
         for ch, target_members, bot_names, ai_badges, bridges in channel_broadcasts:
             ch_public = _channel_to_public(
                 ch,
@@ -798,6 +828,19 @@ async def delete_bot_bridge(
                 bot_names=bot_names,
                 ai_agents=ai_badges,
                 active_bridges=bridges,
+            )
+            await ws_hub.broadcast_channel(
+                ch.id,
+                target_members,
+                "cek_rotation_required",
+                {
+                    "channel_id": str(ch.id),
+                    "current_epoch": ch.current_key_epoch,
+                    "next_epoch": ch.current_key_epoch + 1,
+                    "reason": "bot_removed",
+                    "excluded_user_id": str(bot.id),
+                    "excluded_device_id": str(active_dev_id) if active_dev_id is not None else None,
+                },
             )
             await ws_hub.broadcast_channel(
                 ch.id,

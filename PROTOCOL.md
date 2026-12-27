@@ -1,10 +1,10 @@
-# Campfire Protocol Specification — v0.12 (Phase 9.8 DM Calling, Federated DM Attachments & P2P File Transfer)
+# Campfire Protocol Specification — v0.13 (Phase 10 — "The Living Hearth" Rituals, Async Traces, Archive Imports & Open Bridges)
 
-> **Status:** Draft v0.12 (Phase 9.8: LiveKit DM Calling for 1:1/Group/Federated DMs, Blind Proxied Federated DM Attachments, and Ephemeral PQ-Signed `campfire-p2p-file-v1` Signaling)  
+> **Status:** Draft v0.13 (Phase 10: Hearth Rituals & Zero-Metadata Push, Async E2EE Traces & Living Ember Warmth, Archived Channels & Batch E2EE Imports, Open Sidecar Bridges, and Wave 6 Audit Remediation)  
 > **Suite Version:** `mlkem768-mldsa65-aes256gcm-v1`  
 > **Transport Baseline:** TLS 1.3 with Post-Quantum Hybrid Key Exchange (`X25519MLKEM768`)
 
-This document defines the public wire contract between `campfire-server` and native clients (`campfire-client` or compatible third-party clients/bots) for Phase 0, Phase 1, Phase 2, Phase 3 Wave 1, Phase 5, Phase 5.1, Phase 5.5, Phase 6 Wave 1, Phase 7 Wave 1, Phase 8, Phase 9, Phase 9.1, and Phase 9.8. All byte layouts, domain-separation labels, and HTTP/WebSocket schemas in this spec are normative and verified by cross-language test vectors in `tests/vectors/pqc_v1_vectors.json`.
+This document defines the public wire contract between `campfire-server` and native clients (`campfire-client` or compatible third-party clients/bots) for Phase 0, Phase 1, Phase 2, Phase 3 Wave 1, Phase 5, Phase 5.1, Phase 5.5, Phase 6 Wave 1, Phase 7 Wave 1, Phase 8, Phase 9, Phase 9.1, Phase 9.8, and Phase 10. All byte layouts, domain-separation labels, and HTTP/WebSocket schemas in this spec are normative and verified by cross-language test vectors in `tests/vectors/pqc_v1_vectors.json`.
 
 ---
 
@@ -1463,3 +1463,79 @@ Cross-language canonical test vectors: **`campfire-sdk/vectors/p2p_file_v1_vecto
 | `POST /api/v1/federation/dm/call/signal` | S2S signed | Relay federated 1:1 DM call signals (`ring`, `accept`, `decline`, `end`, `timeout`). |
 | `POST /api/v1/federation/dm/p2p/signal` | S2S signed | Relay ephemeral PQ-signed `campfire-p2p-file-v1` signaling frame (friends only). |
 | `POST /api/v1/federation/guest/exchange` | Guest Passport `cfp1` | Extended to issue `gch = dm_id` scoped guest JWT for an active federated DM call with active `FederatedGuestGrant`. |
+
+---
+
+## 14. Phase 10 — "The Living Hearth" (v0.13)
+
+### 14.1 Discovery Capabilities (`GET /api/v1/info`)
+
+Phase 10 appends the following capability strings to `capabilities`:
+* `hearth_rituals` — Hearth Sparks, `campfire_lit` thresholds, and `/api/v1/hearth/status`.
+* `webpush_wakeup` — Zero-metadata RFC 8291/8292 WebPush & UnifiedPush wakeup engine.
+* `hearth_traces` — Expiring E2EE surface-pinned Traces and coarse decayed `ember_warmth`.
+* `archive_import` — Read-only archived channels (`is_archived`) and `import-batch`.
+* `sidecar_bridges` — Opt-in external bridge bot configs and `active_bridges` channel badges.
+
+### 14.2 Wave 1: Scoped Presence (`subscribe_channel`) & O(1) Seq Unreads
+
+* **WebSocket Control Frame:** Clients send `{"type":"subscribe_channel","channel_id":"<uuid>|null"}` to bind their connection to a single actively viewed channel (or `null` to unsubscribe). Server verifies channel access (`ChannelMember` for private channels, `DmParticipant` for DMs where `DmThread.id == channels.id`, `BotChannelGrant` for bots, active `FederatedGuestGrant` for guests) and responds with `{"type":"subscribed","channel_id":"<uuid>|null"}` or `{"type":"error","code":"forbidden"}`.
+* **Scoped `presence_update` Fanout:** Broadcast strictly to accepted friends, DM/private-channel peers, active room co-occupants, and users subscribed to the same channel (excluding blocked peers, bots, and guests outside shared active rooms). Removing a private-channel member, DM participant, or revoking a guest/bot grant immediately clears any stale subscription.
+* **O(1) Unreads:** Channels maintain monotonic message `seq` counters; read states compare `last_read_seq` against the channel's head sequence rather than running full-table `COUNT(*)` scans.
+
+### 14.3 Wave 2: Hearth Sparks & Zero-Metadata Push Wakeups
+
+* **Hearth Status & Sparks:**
+  * `GET /api/v1/hearth/status` returns active non-expired `sparks`, `lit_channels` (`occupant_count >= 2` with coarse `ember_warmth` and `ember_tier`), and `server_time`.
+  * `POST /api/v1/sparks` (rate-limited `10/min/user`, non-bot, non-guest) replaces the caller's active Spark (`eta_minutes` `0..120`, `ttl_minutes` `5..180`). Rejects DM channels (`422`) and archived channels (`403 channel_archived`).
+  * Optional E2EE note bundle is **all-or-nothing** (`epoch`, `sender_device_id`, `note_nonce` 12 B, `note_ciphertext` `16..2048` B, `sender_sig` `3373` B). Requires `channel_id` and `epoch <= current_key_epoch`.
+  * **AAD & Signature:** `build_spark_note_aad` = `b"campfire-spark-note-v1|" + lower(channel_id) + b"|" + lower(spark_id) + b"|" + lower(author_id) + b"|" + str(epoch)`. Hybrid `Ed25519 + ML-DSA-65` `sender_sig` signs `aad + b"|" + note_nonce + note_ciphertext` under `SPARK_SIG_DOMAIN = b"campfire-spark-sig-v1|"`.
+  * `DELETE /api/v1/sparks/me` extinguishes the caller's Spark and emits WS `spark_extinguished`.
+* **`campfire_lit` Gathering Trigger:** Cooldown `900s` per `campfire`/`video` channel (resets when occupancy drops to `0`), emitted when occupancy crosses `>= 2`.
+* **Zero-Metadata WebPush / UnifiedPush:**
+  * Endpoints: `GET /api/v1/push/vapid-public-key`, `GET/PUT /api/v1/push/preferences`, `GET/POST /api/v1/push/subscriptions` (max `8`/user, SSRF-validated via federation guard), `DELETE /api/v1/push/subscriptions/{sub_id}`.
+  * When `device_id` is supplied on `POST /api/v1/push/subscriptions`, the server verifies it belongs to an **active, unrevoked** `user_identity_keys` row owned by the caller (`400` otherwise); if omitted, binds to `auth.device_id`.
+  * **Zero-Metadata Payload Invariant:** Push relays receive ONLY opaque wakeup tickles — WebPush (RFC 8291 `aes128gcm` + RFC 8292 VAPID ES256): `{"v":1,"t":"wakeup","ts":<unix_s>,"n":"<16_hex>"}`; UnifiedPush (plain): `{"v":1,"t":"wakeup"}`.
+  * Outbound deliveries run asynchronously via `schedule_push_wakeups(...)` (never stalling HTTP responses) with concurrency bounded by `asyncio.Semaphore(8)` and automatic pruning on `404`/`410`.
+
+### 14.4 Wave 3: Async E2EE Hearth Traces & Living Ember Warmth
+
+* **Endpoints:**
+  * `GET /api/v1/channels/{channel_id}/traces` — returns active non-expired traces (excluding blocked authors) plus coarsely decayed `ember_warmth` and `ember_tier`.
+  * `POST /api/v1/channels/{channel_id}/traces` (`20/min/user`, non-DM, non-bot, non-guest, rejects archived channels with `403 channel_archived`) — max `24` active traces per channel, `ttl_hours` `24..168` (default `72`).
+  * `PUT /api/v1/channels/{channel_id}/traces/{trace_id}/blob` (`20/min/user`, author-only, rejects archived channels with `403 channel_archived`, Caddy body cap `6MB`) — streams raw ciphertext bytes matching `expected_blob_bytes` (`pin_image <= 5 MiB`, `audio_postcard <= 512 KiB`, `pin_note == 0`). Uses a unique temp file + atomic conditional `UPDATE ... WHERE blob_uploaded = false` (returning `409` on concurrent duplicates without clobbering the winning file) and emits WS `trace_updated` after commit.
+  * `GET /api/v1/channels/{channel_id}/traces/{trace_id}/blob` — streams opaque ciphertext with `Content-Disposition: attachment; filename="blob.enc"`, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'`, `Cache-Control: no-store`.
+  * `DELETE /api/v1/channels/{channel_id}/traces/{trace_id}` — author or staff only; unlinks blob and emits WS `trace_deleted`.
+* **Quota Accounting:** `get_user_used_bytes()` includes both uploaded `ciphertext_byte_size` and pending `expected_blob_bytes` for unexpired traces (`blob_uploaded == false`).
+* **Surface Validation & Case-Preservation:** `surface_id` MUST match an exact entry from the channel scene manifest's `valid_trace_ids(scene_id)` and MUST NOT contain `|`. **Case is strictly preserved** (never lowercased) in both storage and cryptographic AADs.
+* **Trace AAD, Signature & Encrypted Metadata Payload:**
+  * `TRACE_META_AAD_PREFIX = b"campfire-trace-meta-v1|"`
+  * `meta_aad = b"campfire-trace-meta-v1|" + lower(channel_id) + b"|" + lower(trace_id) + b"|" + surface_id + b"|" + lower(author_id) + b"|" + str(epoch)`
+  * `TRACE_SIG_DOMAIN = b"campfire-trace-sig-v1|"` — `sender_sig` (`3373` B) signs `meta_aad + b"|" + meta_nonce + meta_ciphertext + b"|" + str(expected_blob_bytes)`.
+  * `TRACE_BLOB_AAD_PREFIX = b"campfire-trace-blob-v1|"`
+  * `blob_aad = b"campfire-trace-blob-v1|" + lower(channel_id) + b"|" + lower(trace_id) + b"|" + surface_id`
+  * For media traces (`pin_image`, `audio_postcard`), the client-decrypted `meta_ciphertext` JSON carries `fek_b64` (per-trace AES-256-GCM file encryption key), `blob_nonce_b64` (12 B nonce), and `blob_sha384` (**lowercase hex `SHA-384(plaintext)`**, verified after decryption).
+* **Living Ember Warmth:** Decays exponentially (`half_life_hours = 6.0`) and is coarsely quantized down to `0.05` steps (`< 0.05` snaps to `0.0`, tiers: `cold`, `smoldering`, `warm`, `glowing`, `blazing`) to prevent high-precision activity timing fingerprinting. WS event `ember_warmth_updated` fires only when the quantized step changes.
+
+### 14.5 Wave 4: Archived Read-Only Channels & Batch E2EE Imports
+
+* **Archived Channels:** Channels expose `is_archived: bool`. Archived channels remain readable for history and key rotation but reject new live messages, Spark creation, Trace creation, and Trace blob uploads with `403 channel_archived`.
+* **Batch E2EE Import (`POST /api/v1/channels/{channel_id}/messages/import-batch`, `owner`/`admin` + MFA required, `300/min/user`, non-DM, Caddy body cap `10MB`):**
+  * Accepts `{ "sender_device_id": "<uuid>", "messages": [1..100 strict ciphertext-only items] }` (`extra="forbid"`).
+  * Each item carries `id`, `epoch` (must match `current_key_epoch`; `409` on stale, `400` on future), optional `reply_to_id`, `message_type` (`"default"|"system"`), `nonce`, `ciphertext`, `sender_sig`, optional timezone-aware historical `created_at`, and `attachment_ids` (unique across the batch, max `10`/message).
+  * Idempotent on message `id`; returns `{ "channel_id", "imported_count", "skipped_duplicate_count", "imported_ids" }`.
+  * **Client-Side `archived_origin` Anti-Spoofing:** Any historical provenance metadata (e.g., `archived_origin`) travels **inside the E2EE ciphertext** and MUST only be rendered by clients when the message author holds server-verified `owner`/`admin` authority (or was imported via an admin-only historical archive channel).
+
+### 14.6 Wave 5: Open Sidecar Bridges & Canonical `bridged_author` Anti-Spoofing
+
+* **Bridge Bot Metadata (`bridge_bot_configs`):** Bound 1:1 to a `users(is_bot=true)` row with `network` in `('matrix','xmpp','discord','irc')` and `network_label` (`1..48` chars).
+  * `PUT /api/v1/admin/bots/{bot_id}/bridge` (`owner`/`admin`): upserts bridge config and emits `channel_updated` with updated `active_bridges` on all granted channels.
+  * `DELETE /api/v1/admin/bots/{bot_id}/bridge` (`owner`/`admin`): **atomically** deletes all `BotChannelGrant` rows and channel-scoped `BotCommand` rows for the bot, marks affected channels `cek_rotation_pending = true`, deletes `BridgeBotConfig`, logs `bot_bridge_removed`, emits `cek_rotation_required` (`reason="bot_removed"`, `excluded_user_id=bot.id`) and `channel_updated` (with `active_bridges` emptied) on every affected channel.
+* **Channel Badge Exposure:** Channels include `active_bridges: list[BridgeBadgePublic]` (`bot_user_id`, `username`, `display_name`, `network`, `network_label`) so clients visibly indicate active sidecar bridges.
+* **Canonical 4-Rule Client Anti-Spoofing for `bridged_author`:**
+  Clients displaying an E2EE `bridged_author` attribution label MUST only trust and render it when ALL four rules hold:
+  1. The message's verified `author_id` corresponds to a server-flagged **bot account** (`is_bot == true`).
+  2. That bot is currently registered in the channel's server-authoritative `active_bridges` list.
+  3. The message's Hybrid `Ed25519 + ML-DSA-65` `sender_sig` verifies against an active device key owned by that exact bridge bot.
+  4. The claimed bridge network/origin in the decrypted `bridged_author` payload matches the server-authoritative `network` recorded for that bot in `active_bridges`.
+  If any rule fails, clients MUST ignore `bridged_author` and display the message as authored directly by the underlying sender account.

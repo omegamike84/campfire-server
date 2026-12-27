@@ -304,6 +304,7 @@ async def _can_subscribe_channel(
             ).scalar_one_or_none()
             return g_row is not None
         if channel.type == "dm":
+            # DmThread.id is a 1:1 PK FK to channels.id; PK is (dm_thread_id, user_id).
             dm_part = await db.get(DmParticipant, (channel_id, user_id))
             return dm_part is not None
         if channel.is_private:

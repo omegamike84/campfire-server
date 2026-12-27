@@ -17,7 +17,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -83,6 +83,7 @@ EMBER_DELTA_SPARK: Final[float] = 0.10
 EMBER_DELTA_ROOM_JOIN: Final[float] = 0.18
 
 _BLOB_DOWNLOAD_HEADERS: Final[dict[str, str]] = {
+    "Content-Disposition": 'attachment; filename="blob.enc"',
     "X-Content-Type-Options": "nosniff",
     "Content-Security-Policy": "default-src 'none'",
     "Cache-Control": "no-store",
@@ -404,9 +405,9 @@ def _prepare_traces_dir(uploads_dir: Path) -> Path:
     return resolved
 
 
-def _open_temp_trace_file(uploads_dir: Path) -> tuple[Path, BinaryIO]:
+def _open_temp_trace_file(uploads_dir: Path, trace_id: UUID) -> tuple[Path, BinaryIO]:
     traces_dir = _prepare_traces_dir(uploads_dir)
-    tmp_path = traces_dir / f".tmp-{uuid.uuid4()}"
+    tmp_path = traces_dir / f".{trace_id}.{uuid.uuid4().hex}.tmp"
     open_flags = os.O_CREAT | os.O_WRONLY | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(tmp_path, open_flags, 0o600)
     return tmp_path, os.fdopen(fd, "wb")
@@ -678,6 +679,18 @@ async def upload_trace_blob(
 ) -> TracePublic:
     """Stream encrypted raw ciphertext bytes for a pending media Hearth Trace."""
     channel = await _require_non_dm_channel(db, channel_id, auth)
+    if channel.is_archived:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="channel_archived",
+        )
+    check_rate_limit(
+        request,
+        "hearth_trace_blob_upload",
+        limit=20,
+        window_seconds=60,
+        extra_key=str(auth.user.id),
+    )
     now = datetime.now(UTC)
 
     trace = await db.get(HearthTrace, trace_id)
@@ -711,7 +724,7 @@ async def upload_trace_blob(
         )
 
     _max_upload, user_quota_bytes = await get_upload_limits(db)
-    used_bytes = await get_user_used_bytes(db, auth.user.id)
+    used_bytes = await get_user_used_bytes(db, auth.user.id, exclude_trace_id=trace.id)
     if used_bytes + expected_bytes > user_quota_bytes:
         raise HTTPException(
             status_code=status.HTTP_507_INSUFFICIENT_STORAGE,
@@ -741,7 +754,7 @@ async def upload_trace_blob(
             detail="Unsafe trace storage path",
         )
 
-    tmp_path, handle = await asyncio.to_thread(_open_temp_trace_file, cfg.uploads_dir)
+    tmp_path, handle = await asyncio.to_thread(_open_temp_trace_file, cfg.uploads_dir, trace.id)
     total_bytes = 0
     write_buf = bytearray()
     moved = False
@@ -786,21 +799,47 @@ async def upload_trace_blob(
         finally:
             await asyncio.to_thread(handle.close)
 
+        claim_res = await db.execute(
+            update(HearthTrace)
+            .where(
+                HearthTrace.id == trace.id,
+                HearthTrace.blob_uploaded.is_(False),
+            )
+            .values(
+                blob_uploaded=True,
+                ciphertext_byte_size=total_bytes,
+                storage_uuid_path=rel_path,
+            )
+        )
+        if int(claim_res.rowcount or 0) != 1:
+            await db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Trace blob has already been uploaded",
+            )
+
         await asyncio.to_thread(_atomic_move_trace_blob, tmp_path, final_path)
         moved = True
-
-        trace.storage_uuid_path = rel_path
-        trace.ciphertext_byte_size = total_bytes
-        trace.blob_uploaded = True
         await db.commit()
     except BaseException:
-        if moved:
-            await asyncio.to_thread(safe_unlink_upload, cfg.uploads_dir, rel_path)
-        else:
+        if not moved:
             await asyncio.to_thread(_unlink_path, tmp_path)
         raise
 
-    return _trace_to_public(trace)
+    await db.refresh(trace)
+    public = _trace_to_public(trace)
+    member_ids = await get_channel_member_ids(db, channel)
+    await db.close()
+
+    ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
+    if ws_hub is not None:
+        await ws_hub.broadcast_channel(
+            public.channel_id,
+            member_ids,
+            "trace_updated",
+            public.model_dump(mode="json"),
+        )
+    return public
 
 
 @router.get("/channels/{channel_id}/traces/{trace_id}/blob")

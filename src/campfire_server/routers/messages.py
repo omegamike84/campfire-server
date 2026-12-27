@@ -665,9 +665,9 @@ async def post_message(
     if is_dm_channel and dm_push_target_ids:
         session_factory = getattr(request.app.state, "db_session_factory", None)
         if session_factory is not None:
-            from campfire_server.security.webpush import dispatch_push_wakeups
+            from campfire_server.security.webpush import schedule_push_wakeups
 
-            await dispatch_push_wakeups(
+            schedule_push_wakeups(
                 request.app.state,
                 session_factory,
                 target_user_ids=dm_push_target_ids,

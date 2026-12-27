@@ -51,7 +51,7 @@
 	}
 	handle @trace_blob_uploads {
 		request_body {
-			max_size {$CAMPFIRE_MAX_UPLOAD_BODY:55MB}
+			max_size 6MB
 		}
 		reverse_proxy api:8000
 	}

@@ -864,11 +864,16 @@ def test_campfire_lit_cooldown_reset_and_bot_guest_403(
         assert asyncio.run(tracker.record_and_should_fire(ch_id, 0, now_monotonic=40.0)) is False
         assert asyncio.run(tracker.record_and_should_fire(ch_id, 2, now_monotonic=50.0)) is True
 
+        async def _eval_and_drain(**kwargs: Any) -> bool:
+            fired = await evaluate_campfire_lit_trigger(app.state, session_factory, **kwargs)
+            tasks = list(getattr(app.state, "_push_tasks", ()))
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            return fired
+
         # Trigger at 2 occupants fires WS campfire_lit, does NOT wake Carol (threshold 3).
         fired_2 = asyncio.run(
-            evaluate_campfire_lit_trigger(
-                app.state,
-                session_factory,
+            _eval_and_drain(
                 channel_id=ch_id,
                 occupant_count=2,
                 actor_user_id=UUID(bob["user_id"]),
@@ -879,9 +884,7 @@ def test_campfire_lit_cooldown_reset_and_bot_guest_403(
 
         # Second trigger within cooldown does NOT double-fire.
         fired_dup = asyncio.run(
-            evaluate_campfire_lit_trigger(
-                app.state,
-                session_factory,
+            _eval_and_drain(
                 channel_id=ch_id,
                 occupant_count=3,
                 actor_user_id=UUID(bob["user_id"]),
@@ -891,17 +894,13 @@ def test_campfire_lit_cooldown_reset_and_bot_guest_403(
 
         # Reset when room empties, then 3 occupants wakes Carol.
         asyncio.run(
-            evaluate_campfire_lit_trigger(
-                app.state,
-                session_factory,
+            _eval_and_drain(
                 channel_id=ch_id,
                 occupant_count=0,
             )
         )
         fired_3 = asyncio.run(
-            evaluate_campfire_lit_trigger(
-                app.state,
-                session_factory,
+            _eval_and_drain(
                 channel_id=ch_id,
                 occupant_count=3,
                 actor_user_id=UUID(bob["user_id"]),

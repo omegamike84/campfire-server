@@ -63,6 +63,7 @@ PUSH_TRIGGER_KIND = Literal["spark", "campfire_lit", "dm_message", "dm_call"]
 MAX_PUSH_ENDPOINT_LEN: Final[int] = 1024
 WEBPUSH_RECORD_SIZE: Final[int] = 4096
 WEBPUSH_TIMEOUT_SECONDS: Final[float] = 5.0
+WEBPUSH_MAX_CONCURRENCY: Final[int] = 8
 WEBPUSH_DEFAULT_TTL_SECONDS: Final[int] = 300
 VAPID_JWT_EXP_SECONDS: Final[int] = 3600
 _VAPID_SECRET_KEY: Final[str] = "vapid_private_pem"  # noqa: S105
@@ -595,39 +596,61 @@ async def dispatch_push_wakeups(
 
     # DB session is closed before making outbound network calls.
     urgency = "high" if trigger_kind == "dm_call" else "normal"
-    sent_count = 0
-    succeeded_ids: list[UUID] = []
-    stale_ids: list[UUID] = []
+    sem = asyncio.Semaphore(WEBPUSH_MAX_CONCURRENCY)
 
-    for sub_id, sub_kind, endpoint_url, p256dh_b64, auth_b64 in deliveries:
-        try:
-            status_code = await _send_single_push(
-                app_state=app_state,
-                sub_kind=sub_kind,
-                endpoint_url=endpoint_url,
-                p256dh_b64=p256dh_b64,
-                auth_b64=auth_b64,
-                vapid_private_key=vapid_priv,
-                vapid_public_b64url=vapid_pub_b64url,
-                vapid_subject=vapid_subject,
-                now_unix=now_unix,
-                urgency=urgency,
-            )
-            if 200 <= status_code < 300:
-                sent_count += 1
-                succeeded_ids.append(sub_id)
-            elif status_code in (404, 410):
-                stale_ids.append(sub_id)
-            else:
+    async def _deliver_one(
+        sub_id: UUID,
+        sub_kind: str,
+        endpoint_url: str,
+        p256dh_b64: str | None,
+        auth_b64: str | None,
+    ) -> tuple[UUID, str]:
+        async with sem:
+            try:
+                status_code = await _send_single_push(
+                    app_state=app_state,
+                    sub_kind=sub_kind,
+                    endpoint_url=endpoint_url,
+                    p256dh_b64=p256dh_b64,
+                    auth_b64=auth_b64,
+                    vapid_private_key=vapid_priv,
+                    vapid_public_b64url=vapid_pub_b64url,
+                    vapid_subject=vapid_subject,
+                    now_unix=now_unix,
+                    urgency=urgency,
+                )
+                if 200 <= status_code < 300:
+                    return sub_id, "ok"
+                if status_code in (404, 410):
+                    return sub_id, "stale"
                 logger.debug(
                     "push relay returned non-2xx status",
                     extra={"subscription_id": str(sub_id), "status_code": status_code},
                 )
-        except Exception as exc:
-            logger.debug(
-                "push wakeup delivery failed",
-                extra={"subscription_id": str(sub_id), "error": type(exc).__name__},
-            )
+                return sub_id, "failed"
+            except Exception as exc:
+                logger.debug(
+                    "push wakeup delivery failed",
+                    extra={"subscription_id": str(sub_id), "error": type(exc).__name__},
+                )
+                return sub_id, "failed"
+
+    results = await asyncio.gather(
+        *(_deliver_one(*item) for item in deliveries),
+        return_exceptions=True,
+    )
+    sent_count = 0
+    succeeded_ids: list[UUID] = []
+    stale_ids: list[UUID] = []
+    for res in results:
+        if isinstance(res, BaseException):
+            continue
+        sub_id, outcome = res
+        if outcome == "ok":
+            sent_count += 1
+            succeeded_ids.append(sub_id)
+        elif outcome == "stale":
+            stale_ids.append(sub_id)
 
     if succeeded_ids or stale_ids:
         async with db_session_factory() as db:
@@ -644,3 +667,55 @@ async def dispatch_push_wakeups(
             await db.commit()
 
     return sent_count
+
+
+def schedule_push_wakeups(
+    app_state: Any,
+    db_session_factory: Any,
+    *,
+    target_user_ids: Iterable[UUID],
+    channel_id: UUID | None = None,
+    trigger_kind: PUSH_TRIGGER_KIND,
+    actor_user_id: UUID | None = None,
+    current_occupant_count: int | None = None,
+    now_utc: datetime | None = None,
+) -> asyncio.Task[int] | None:
+    """Schedule ``dispatch_push_wakeups`` as a tracked background task on ``app_state``."""
+    if db_session_factory is None:
+        return None
+    target_list = list(target_user_ids)
+    if not target_list:
+        return None
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+
+    tasks: set[asyncio.Task[Any]] | None = getattr(app_state, "_push_tasks", None)
+    if tasks is None:
+        tasks = set()
+        app_state._push_tasks = tasks
+
+    async def _runner() -> int:
+        try:
+            return await dispatch_push_wakeups(
+                app_state,
+                db_session_factory,
+                target_user_ids=target_list,
+                channel_id=channel_id,
+                trigger_kind=trigger_kind,
+                actor_user_id=actor_user_id,
+                current_occupant_count=current_occupant_count,
+                now_utc=now_utc,
+            )
+        except Exception as exc:
+            logger.debug(
+                "background push wakeup task failed",
+                extra={"trigger_kind": trigger_kind, "error": type(exc).__name__},
+            )
+            return 0
+
+    task = loop.create_task(_runner())
+    tasks.add(task)
+    task.add_done_callback(tasks.discard)
+    return task
