@@ -1,10 +1,10 @@
-# Campfire Protocol Specification — v0.13 (Phase 10 — "The Living Hearth" Rituals, Async Traces, Archive Imports & Open Bridges)
+# Campfire Protocol Specification — v0.14 (Phase 11 — Cryptographic Spatial Booths & Graduated Presence Postures)
 
-> **Status:** Draft v0.13 (Phase 10: Hearth Rituals & Zero-Metadata Push, Async E2EE Traces & Living Ember Warmth, Archived Channels & Batch E2EE Imports, Open Sidecar Bridges, and Wave 6 Audit Remediation)  
+> **Status:** Draft v0.14 (Phase 11: Cryptographic Spatial Booths, Graduated Presence Postures, and Wave 5 Audit Remediation)  
 > **Suite Version:** `mlkem768-mldsa65-aes256gcm-v1`  
 > **Transport Baseline:** TLS 1.3 with Post-Quantum Hybrid Key Exchange (`X25519MLKEM768`)
 
-This document defines the public wire contract between `campfire-server` and native clients (`campfire-client` or compatible third-party clients/bots) for Phase 0, Phase 1, Phase 2, Phase 3 Wave 1, Phase 5, Phase 5.1, Phase 5.5, Phase 6 Wave 1, Phase 7 Wave 1, Phase 8, Phase 9, Phase 9.1, Phase 9.8, and Phase 10. All byte layouts, domain-separation labels, and HTTP/WebSocket schemas in this spec are normative and verified by cross-language test vectors in `tests/vectors/pqc_v1_vectors.json`.
+This document defines the public wire contract between `campfire-server` and native clients (`campfire-client` or compatible third-party clients/bots) for Phase 0, Phase 1, Phase 2, Phase 3 Wave 1, Phase 5, Phase 5.1, Phase 5.5, Phase 6 Wave 1, Phase 7 Wave 1, Phase 8, Phase 9, Phase 9.1, Phase 9.8, Phase 10, and Phase 11. All byte layouts, domain-separation labels, and HTTP/WebSocket schemas in this spec are normative and verified by cross-language test vectors in `tests/vectors/pqc_v1_vectors.json`.
 
 ---
 
@@ -1539,3 +1539,47 @@ Phase 10 appends the following capability strings to `capabilities`:
   3. The message's Hybrid `Ed25519 + ML-DSA-65` `sender_sig` verifies against an active device key owned by that exact bridge bot.
   4. The claimed bridge network/origin in the decrypted `bridged_author` payload matches the server-authoritative `network` recorded for that bot in `active_bridges`.
   If any rule fails, clients MUST ignore `bridged_author` and display the message as authored directly by the underlying sender account.
+
+---
+
+## 15. Phase 11 — Cryptographic Spatial Booths & Graduated Presence Postures
+
+### 15.1 Capabilities & Scene Manifest Schema
+
+* `GET /api/v1/info` advertises `"crypto_booths"` and `"presence_postures"` in `capabilities`.
+* Scene manifests (`audio_zones[]`) support mutually exclusive `crypto_isolated: bool` and `acoustic_only: bool` flags (default `acoustic_only=true`, `crypto_isolated=false`; setting both `true` is rejected). Only `crypto_isolated=true` zones act as valid cryptographic booths.
+* Scene manifests expose optional `environment_cycle` (`default_mode`, `dusk_hour`, `midnight_hour`, `dawn_hour`, `weather_presets`) for client-side ambient lighting/weather progression.
+
+### 15.2 Booth Cryptographic Domains & Exact Case Preservation
+
+* **`BOOTH_KEY_AAD_PREFIX`:** `b"campfire-booth-key-v1|"`
+  * `aad = BOOTH_KEY_AAD_PREFIX + lower(channel_id) + "|" + booth_id + "|" + str(booth_epoch) + "|" + lower(sender_device_id) + "|" + lower(recipient_device_id)`
+  * **`booth_id` case is strictly preserved** (trimmed, never lowercased, and MUST NOT contain `|`).
+* **`BOOTH_KEY_SIG_DOMAIN`:** `b"campfire-booth-key-sig-v1|"`
+  * The booth leader's Hybrid `Ed25519 + ML-DSA-65` `sender_sig` (`3373` B) signs `aad + b"|" + kem_ciphertext + wrapped_booth_key`.
+* **`BOOTH_MEK_INFO_PREFIX`:** `b"campfire-booth-mek-v1|"`
+  * `MEK_booth = HKDF-SHA384(ikm=booth_secret, salt=b"", info=BOOTH_MEK_INFO_PREFIX + lower(channel_id) + "|" + booth_id + "|" + str(booth_epoch), len=32)` — preserving exact `booth_id` case and cryptographically isolating booth media from room-level `MEK`.
+
+### 15.3 Booth State Arbitration & Monotonic Epochs
+
+* `POST /api/v1/channels/{channel_id}/booths/{booth_id}/enter` (optional `{"position": [x, y, z]}` validated within `radius + 1.5m`) and `POST /api/v1/channels/{channel_id}/booths/leave` require active room membership/reservation on a `campfire` channel (plus active `FederatedGuestGrant` for guests) and reject bots (`403`) and kick-excluded users (`403`).
+* Entering a booth switches atomically out of any prior booth, updates LiveKit Participant Attribute `booth_id`, increments `booth_epoch`, purges prior-epoch envelopes, and broadcasts WS `booth_state_changed`.
+* **`booth_epoch` Monotonicity:** Within a server worker lifetime, `RoomStateManager` retains per-`(channel_id, booth_id)` monotonic epoch floors across `room_finished` webhooks and `prune_idle_rooms()` sweeps so a booth's epoch never resets back to `1`.
+* **Automatic Exit Broadcasts:** Leaving a room, kick, admin ban, account deletion, federation grant revocation, LiveKit `participant_left`, `room_finished`, and expired-reservation pruning all remove the occupant from their booth, bump `booth_epoch`, purge in-memory envelopes, and broadcast `booth_state_changed` (`action="leave"`) to remaining room members.
+
+### 15.4 Leader-Only Ephemeral Booth Envelope Relay
+
+* Ephemeral PQ-wrapped `booth_secret` envelopes are held **strictly in memory** (zero plaintext or DB persistence).
+* `POST /api/v1/channels/{channel_id}/booths/{booth_id}/envelopes`:
+  * Requires authenticated sender matching `sender_device_id`, active booth membership, and active `FederatedGuestGrant` for guests.
+  * **Leader-Only Enforcement:** `sender_user_id` MUST equal the booth's deterministic `key_leader_user_id` (`min(occupant_ids)`); non-leaders receive `403 not_booth_leader`.
+  * **Anti-Overwrite & Atomicity:** Rejects overwriting an existing `(booth_epoch, recipient_device_id)` entry with different bytes (`kem_ciphertext`, `wrapped_booth_key`, `sender_sig`, or `sender_device_id`) with `409 booth_envelope_already_exists` before mutating state; identical retries are idempotent (`201`).
+  * **Targeted Device WS Delivery:** Server pushes `booth_key_envelope` strictly via `send_to_user(recipient_user_id, ..., device_id=recipient_device_id)` — never broadcast to the room or to other devices of the same user.
+* `GET /api/v1/channels/{channel_id}/booths/{booth_id}/envelopes?epoch=<n>&device_id=<uuid>`:
+  * Requires active booth membership, active `FederatedGuestGrant` for guests, and ownership of an **active, unrevoked** (`revoked_at IS NULL`) `user_identity_keys` record matching `device_id`.
+
+### 15.5 Graduated Presence Postures
+
+* Valid postures: `"open"` (default), `"listening"`, `"heads_down"`.
+* **REST:** `PUT /api/v1/channels/{channel_id}/posture` (`{"posture": "<value>"}`, non-bot, `campfire` channels, active occupant/reservation). Updates LiveKit Participant Attribute `posture` and broadcasts WS `posture_updated`.
+* **WebSocket:** Control frame `{"type": "set_posture", "channel_id": "<uuid>", "posture": "<value>"}`. Fails closed if the DB session factory or channel is unavailable, enforces `channel.type == "campfire"`, private-channel membership, guest `scoped_channel_id` and active DB `FederatedGuestGrant`, drains any pruned booth exits (`booth_state_changed`), updates LiveKit attribute `posture`, and broadcasts `posture_updated`.

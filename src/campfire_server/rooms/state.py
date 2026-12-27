@@ -104,6 +104,24 @@ class RecipientNotInBoothError(Exception):
         super().__init__("recipient_not_in_booth")
 
 
+class NotBoothLeaderError(Exception):
+    """Raised when a non-leader attempts to upload booth key envelopes."""
+
+    def __init__(self, user_id: str, booth_id: str) -> None:
+        self.user_id = user_id
+        self.booth_id = booth_id
+        super().__init__("not_booth_leader")
+
+
+class BoothEnvelopeConflictError(Exception):
+    """Raised on conflicting overwrite of an existing booth envelope."""
+
+    def __init__(self, booth_epoch: int, recipient_device_id: str) -> None:
+        self.booth_epoch = booth_epoch
+        self.recipient_device_id = recipient_device_id
+        super().__init__("booth_envelope_already_exists")
+
+
 @dataclass(slots=True)
 class StreamSlotState:
     """Server-authoritative state for one active screen/webcam stream."""
@@ -336,6 +354,14 @@ class RoomStateManager:
         self._clock: Callable[[], float] = clock or time.monotonic
         self._locks: dict[str, asyncio.Lock] = {}
         self._rooms: dict[str, _ChannelRoom] = {}
+        self._booth_epoch_floors: dict[tuple[str, str], int] = {}
+
+    def _record_booth_epoch_floors(self, ckey: str, room: _ChannelRoom) -> None:
+        for bid, booth in room.booths.items():
+            key = (ckey, bid)
+            prev = self._booth_epoch_floors.get(key, 0)
+            if booth.epoch > prev:
+                self._booth_epoch_floors[key] = booth.epoch
 
     def _lock_for(self, channel_key: str) -> asyncio.Lock:
         lock = self._locks.get(channel_key)
@@ -797,6 +823,7 @@ class RoomStateManager:
             room.streams.clear()
             room.surface_bindings.clear()
             room.pending_pruned_streams.clear()
+            self._record_booth_epoch_floors(ckey, room)
             room.booths.clear()
             room.pending_booth_exits.clear()
             room.pending_postures.clear()
@@ -847,6 +874,7 @@ class RoomStateManager:
                     room.seats.clear()
                     room.surface_bindings.clear()
                     room.pending_pruned_streams.clear()
+                    self._record_booth_epoch_floors(ckey, room)
                     room.booths.clear()
                     room.pending_booth_exits.clear()
                     room.pending_postures.clear()
@@ -1026,7 +1054,8 @@ class RoomStateManager:
 
             booth = room.booths.get(bid)
             if booth is None:
-                booth = BoothState(booth_id=bid)
+                floor_epoch = self._booth_epoch_floors.get((ckey, bid), 0)
+                booth = BoothState(booth_id=bid, epoch=floor_epoch)
                 room.booths[bid] = booth
             booth.occupants.add(ukey)
             booth.epoch += 1
@@ -1145,6 +1174,8 @@ class RoomStateManager:
             booth = room.booths.get(bid)
             if booth is None or ukey not in booth.occupants:
                 raise BoothNotInError(ukey, bid)
+            if booth.key_leader_user_id != ukey:
+                raise NotBoothLeaderError(ukey, bid)
             if booth_epoch != booth.epoch:
                 raise BoothEpochMismatchError(booth.epoch, booth_epoch)
             for rec in records:
@@ -1152,6 +1183,14 @@ class RoomStateManager:
                 owner_uid = recipient_user_ids_by_device.get(rec_dev_key)
                 if owner_uid is None or owner_uid.lower() not in booth.occupants:
                     raise RecipientNotInBoothError(rec.recipient_device_id)
+                existing = booth.envelopes.get((booth_epoch, rec_dev_key))
+                if existing is not None and (
+                    existing.kem_ciphertext != rec.kem_ciphertext
+                    or existing.wrapped_booth_key != rec.wrapped_booth_key
+                    or existing.sender_sig != rec.sender_sig
+                    or existing.sender_device_id != rec.sender_device_id
+                ):
+                    raise BoothEnvelopeConflictError(booth_epoch, rec.recipient_device_id)
 
             new_keys = sum(
                 1
@@ -1164,8 +1203,12 @@ class RoomStateManager:
             deliveries: list[tuple[str, BoothKeyEnvelopeRecord]] = []
             for rec in records:
                 rec_dev_key = rec.recipient_device_id.lower()
-                booth.envelopes[(booth_epoch, rec_dev_key)] = rec
-                deliveries.append((recipient_user_ids_by_device[rec_dev_key].lower(), rec))
+                existing = booth.envelopes.get((booth_epoch, rec_dev_key))
+                if existing is not None:
+                    deliveries.append((recipient_user_ids_by_device[rec_dev_key].lower(), existing))
+                else:
+                    booth.envelopes[(booth_epoch, rec_dev_key)] = rec
+                    deliveries.append((recipient_user_ids_by_device[rec_dev_key].lower(), rec))
             return deliveries
 
     async def get_booth_envelopes(

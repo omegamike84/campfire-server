@@ -783,7 +783,10 @@ def test_pq_booth_envelope_relay_isolation_and_epoch_rotation(tmp_path: Path) ->
             assert eb.status_code == 200
             epoch_n = eb.json()["booth_epoch"]
             assert epoch_n == 2
-            expected_leader = min(alice["user_id"].lower(), bob["user_id"].lower())
+            leader, member = (
+                (alice, bob) if alice["user_id"].lower() < bob["user_id"].lower() else (bob, alice)
+            )
+            expected_leader = leader["user_id"].lower()
             assert eb.json()["key_leader_user_id"] == expected_leader
 
             # Snapshot includes booths and occupant booth_id/posture
@@ -801,7 +804,7 @@ def test_pq_booth_envelope_relay_isolation_and_epoch_rotation(tmp_path: Path) ->
             assert occ_by_id[alice["user_id"].lower()]["posture"] == "open"
             assert occ_by_id[eve["user_id"].lower()]["booth_id"] == ""
 
-            # Connect real WebSockets for Bob and Eve to prove Eve NEVER gets envelope
+            # Connect real WebSockets for member and Eve to prove Eve NEVER gets envelope
             room_cek = os.urandom(32)
             booth_secret_1 = os.urandom(32)
             mek_room = derive_mek(room_cek, ch_id, 1)
@@ -811,7 +814,7 @@ def test_pq_booth_envelope_relay_isolation_and_epoch_rotation(tmp_path: Path) ->
             # Eve cannot upload or fetch booth envelopes
             eve_env_attempt = _wrap_booth_envelope(
                 sender=eve,
-                recipient=bob,
+                recipient=member,
                 channel_id=ch_id,
                 booth_id=booth_id,
                 booth_epoch=epoch_n,
@@ -837,9 +840,9 @@ def test_pq_booth_envelope_relay_isolation_and_epoch_rotation(tmp_path: Path) ->
             assert r_eve_get.status_code == 403
             assert r_eve_get.json()["detail"] == "not_in_booth"
 
-            # Alice cannot send an envelope addressed to Eve (recipient_not_in_booth)
+            # Leader cannot send an envelope addressed to Eve (recipient_not_in_booth)
             to_eve = _wrap_booth_envelope(
-                sender=alice,
+                sender=leader,
                 recipient=eve,
                 channel_id=ch_id,
                 booth_id=booth_id,
@@ -848,10 +851,10 @@ def test_pq_booth_envelope_relay_isolation_and_epoch_rotation(tmp_path: Path) ->
             )
             r_bad_rec = client.post(
                 f"/api/v1/channels/{ch_id}/booths/{booth_id}/envelopes",
-                headers=_bearer(alice["access_token"]),
+                headers=_bearer(leader["access_token"]),
                 json={
                     "booth_epoch": epoch_n,
-                    "sender_device_id": alice["device_id"],
+                    "sender_device_id": leader["device_id"],
                     "envelopes": [to_eve],
                 },
             )
@@ -860,8 +863,8 @@ def test_pq_booth_envelope_relay_isolation_and_epoch_rotation(tmp_path: Path) ->
 
             # Stale epoch rejected with 409
             stale_env = _wrap_booth_envelope(
-                sender=alice,
-                recipient=bob,
+                sender=leader,
+                recipient=member,
                 channel_id=ch_id,
                 booth_id=booth_id,
                 booth_epoch=epoch_n - 1,
@@ -869,10 +872,10 @@ def test_pq_booth_envelope_relay_isolation_and_epoch_rotation(tmp_path: Path) ->
             )
             r_stale = client.post(
                 f"/api/v1/channels/{ch_id}/booths/{booth_id}/envelopes",
-                headers=_bearer(alice["access_token"]),
+                headers=_bearer(leader["access_token"]),
                 json={
                     "booth_epoch": epoch_n - 1,
-                    "sender_device_id": alice["device_id"],
+                    "sender_device_id": leader["device_id"],
                     "envelopes": [stale_env],
                 },
             )
@@ -880,8 +883,8 @@ def test_pq_booth_envelope_relay_isolation_and_epoch_rotation(tmp_path: Path) ->
 
             # Tampered signature rejected with 400
             valid_env = _wrap_booth_envelope(
-                sender=alice,
-                recipient=bob,
+                sender=leader,
+                recipient=member,
                 channel_id=ch_id,
                 booth_id=booth_id,
                 booth_epoch=epoch_n,
@@ -891,29 +894,29 @@ def test_pq_booth_envelope_relay_isolation_and_epoch_rotation(tmp_path: Path) ->
             bad_sig[0] ^= 0xFF
             r_bad_sig = client.post(
                 f"/api/v1/channels/{ch_id}/booths/{booth_id}/envelopes",
-                headers=_bearer(alice["access_token"]),
+                headers=_bearer(leader["access_token"]),
                 json={
                     "booth_epoch": epoch_n,
-                    "sender_device_id": alice["device_id"],
+                    "sender_device_id": leader["device_id"],
                     "envelopes": [{**valid_env, "sender_sig": _b64(bytes(bad_sig))}],
                 },
             )
             assert r_bad_sig.status_code == 400
 
             with (
-                client.websocket_connect("/api/v1/ws") as ws_bob,
+                client.websocket_connect("/api/v1/ws") as ws_member,
                 client.websocket_connect("/api/v1/ws") as ws_eve,
             ):
-                _ws_auth(ws_bob, bob["access_token"])
+                _ws_auth(ws_member, member["access_token"])
                 _ws_auth(ws_eve, eve["access_token"])
 
                 ws_hub.events.clear()
                 upload = client.post(
                     f"/api/v1/channels/{ch_id}/booths/{booth_id}/envelopes",
-                    headers=_bearer(alice["access_token"]),
+                    headers=_bearer(leader["access_token"]),
                     json={
                         "booth_epoch": epoch_n,
-                        "sender_device_id": alice["device_id"],
+                        "sender_device_id": leader["device_id"],
                         "envelopes": [valid_env],
                     },
                 )
@@ -925,17 +928,17 @@ def test_pq_booth_envelope_relay_isolation_and_epoch_rotation(tmp_path: Path) ->
                     "stored_count": 1,
                 }
 
-                # Strictly targeted delivery: only Bob's user ID got booth_key_envelope
+                # Strictly targeted delivery: only member's user ID got booth_key_envelope
                 env_deliveries = [
                     e for e in ws_hub.events if e[1] == "booth_key_envelope"
                 ]
                 assert len(env_deliveries) == 1
-                assert env_deliveries[0][0] == f"user:{bob['user_id'].lower()}"
+                assert env_deliveries[0][0] == f"user:{member['user_id'].lower()}"
 
-                bob_ws_evt = _drain_ws_until(ws_bob, "booth_key_envelope")
-                assert bob_ws_evt["payload"]["booth_epoch"] == epoch_n
-                assert bob_ws_evt["payload"]["booth_id"] == booth_id
-                assert _unwrap_booth_envelope(bob, bob_ws_evt["payload"]) == booth_secret_1
+                member_ws_evt = _drain_ws_until(ws_member, "booth_key_envelope")
+                assert member_ws_evt["payload"]["booth_epoch"] == epoch_n
+                assert member_ws_evt["payload"]["booth_id"] == booth_id
+                assert _unwrap_booth_envelope(member, member_ws_evt["payload"]) == booth_secret_1
 
                 # Ping Eve and assert Eve gets pong without ANY booth_key_envelope
                 ws_eve.send_text(json.dumps({"type": "ping"}))
@@ -948,26 +951,26 @@ def test_pq_booth_envelope_relay_isolation_and_epoch_rotation(tmp_path: Path) ->
                 assert "pong" in seen_eve_types
                 assert "booth_key_envelope" not in seen_eve_types
 
-            # Bob cannot fetch Alice's device envelopes (403)
+            # Member cannot fetch leader's device envelopes (403)
             assert (
                 client.get(
                     f"/api/v1/channels/{ch_id}/booths/{booth_id}/envelopes",
-                    headers=_bearer(bob["access_token"]),
-                    params={"epoch": epoch_n, "device_id": alice["device_id"]},
+                    headers=_bearer(member["access_token"]),
+                    params={"epoch": epoch_n, "device_id": leader["device_id"]},
                 ).status_code
                 == 403
             )
 
-            # Bob fetches his own envelope via GET and derives identical MEK_booth
-            bob_envs = client.get(
+            # Member fetches their own envelope via GET and derives identical MEK_booth
+            member_envs = client.get(
                 f"/api/v1/channels/{ch_id}/booths/{booth_id}/envelopes",
-                headers=_bearer(bob["access_token"]),
-                params={"epoch": epoch_n, "device_id": bob["device_id"]},
+                headers=_bearer(member["access_token"]),
+                params={"epoch": epoch_n, "device_id": member["device_id"]},
             )
-            assert bob_envs.status_code == 200
-            rows = bob_envs.json()
+            assert member_envs.status_code == 200
+            rows = member_envs.json()
             assert len(rows) == 1
-            recovered_1 = _unwrap_booth_envelope(bob, rows[0])
+            recovered_1 = _unwrap_booth_envelope(member, rows[0])
             assert recovered_1 == booth_secret_1
             assert derive_booth_mek(recovered_1, ch_id, booth_id, epoch_n) == mek_booth_1
 
@@ -987,7 +990,7 @@ def test_pq_booth_envelope_relay_isolation_and_epoch_rotation(tmp_path: Path) ->
                 == 403
             )
 
-            # Charlie enters -> epoch_n+2; Alice wraps booth_secret_2 to Charlie
+            # Charlie enters -> epoch_n+2; current leader wraps booth_secret_2 to other occupant
             ec = client.post(
                 f"/api/v1/channels/{ch_id}/booths/{booth_id}/enter",
                 headers=_bearer(charlie["access_token"]),
@@ -995,10 +998,15 @@ def test_pq_booth_envelope_relay_isolation_and_epoch_rotation(tmp_path: Path) ->
             assert ec.status_code == 200
             epoch_n2 = ec.json()["booth_epoch"]
             assert epoch_n2 == epoch_n + 2
+            leader2, recipient2 = (
+                (alice, charlie)
+                if alice["user_id"].lower() < charlie["user_id"].lower()
+                else (charlie, alice)
+            )
             booth_secret_2 = os.urandom(32)
-            env_charlie = _wrap_booth_envelope(
-                sender=alice,
-                recipient=charlie,
+            env_r2 = _wrap_booth_envelope(
+                sender=leader2,
+                recipient=recipient2,
                 channel_id=ch_id,
                 booth_id=booth_id,
                 booth_epoch=epoch_n2,
@@ -1006,24 +1014,24 @@ def test_pq_booth_envelope_relay_isolation_and_epoch_rotation(tmp_path: Path) ->
             )
             up2 = client.post(
                 f"/api/v1/channels/{ch_id}/booths/{booth_id}/envelopes",
-                headers=_bearer(alice["access_token"]),
+                headers=_bearer(leader2["access_token"]),
                 json={
                     "booth_epoch": epoch_n2,
-                    "sender_device_id": alice["device_id"],
-                    "envelopes": [env_charlie],
+                    "sender_device_id": leader2["device_id"],
+                    "envelopes": [env_r2],
                 },
             )
             assert up2.status_code == 201
 
-            # Departed Bob cannot decrypt Charlie's envelope
-            charlie_env_row = client.get(
+            # Departed Bob cannot decrypt recipient2's envelope
+            r2_env_row = client.get(
                 f"/api/v1/channels/{ch_id}/booths/{booth_id}/envelopes",
-                headers=_bearer(charlie["access_token"]),
-                params={"epoch": epoch_n2, "device_id": charlie["device_id"]},
+                headers=_bearer(recipient2["access_token"]),
+                params={"epoch": epoch_n2, "device_id": recipient2["device_id"]},
             ).json()[0]
             with pytest.raises((PqcDecryptionError, ValueError)):
-                _unwrap_booth_envelope(bob, charlie_env_row)
-            assert _unwrap_booth_envelope(charlie, charlie_env_row) == booth_secret_2
+                _unwrap_booth_envelope(bob, r2_env_row)
+            assert _unwrap_booth_envelope(recipient2, r2_env_row) == booth_secret_2
             assert derive_booth_mek(booth_secret_2, ch_id, booth_id, epoch_n2) != mek_booth_1
 
             # Verify no secrets stored anywhere in booth_state_changed events

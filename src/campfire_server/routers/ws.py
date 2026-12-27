@@ -239,9 +239,28 @@ async def _authenticate_token(
     return user_id, device_id, jti, exp_ts, False, is_guest, user_home_domain, guest_grants
 
 
+def _extract_scoped_channel_id(app: object, token: str) -> UUID | None:
+    """Return the passport ``gch`` claim from an already-verified JWT, if present."""
+    cleaned = token.strip()
+    if cleaned.startswith(BOT_TOKEN_PREFIX):
+        return None
+    settings: Settings = app.state.settings  # type: ignore[attr-defined]
+    try:
+        claims = verify_access_token(
+            secret_key_bytes=settings.secret_key_bytes,
+            token=cleaned,
+        )
+        raw_gch = claims.get("gch")
+        if raw_gch is not None and str(raw_gch).strip():
+            return UUID(str(raw_gch))
+    except (jwt.PyJWTError, ValueError, KeyError, TypeError):
+        return None
+    return None
+
+
 async def _authenticate_ws(
     websocket: WebSocket,
-) -> tuple[UUID, UUID, str, float, bool, bool, str | None, set[UUID]] | None:
+) -> tuple[UUID, UUID, str, float, bool, bool, str | None, set[UUID], UUID | None] | None:
     """Wait up to 5s for the first-frame auth message and verify token + session state."""
     try:
         raw_text = await asyncio.wait_for(
@@ -263,7 +282,11 @@ async def _authenticate_ws(
     if not isinstance(token, str) or not token.strip():
         return None
 
-    return await _authenticate_token(websocket.app, token)
+    auth_res = await _authenticate_token(websocket.app, token)
+    if auth_res is None:
+        return None
+    scoped_ch_id = _extract_scoped_channel_id(websocket.app, token)
+    return (*auth_res, scoped_ch_id)
 
 
 async def _can_subscribe_channel(
@@ -459,7 +482,17 @@ async def app_websocket(websocket: WebSocket) -> None:
             )
         return
 
-    user_id, device_id, jti, exp_ts, is_bot, is_guest, home_domain, granted_channels = auth_result
+    (
+        user_id,
+        device_id,
+        jti,
+        exp_ts,
+        is_bot,
+        is_guest,
+        home_domain,
+        granted_channels,
+        scoped_channel_id,
+    ) = auth_result
     hub: AppWsHub = websocket.app.state.ws_hub
     if is_bot:
         hub.set_bot_channels(user_id, granted_channels)
@@ -589,6 +622,7 @@ async def app_websocket(websocket: WebSocket) -> None:
                     hub.set_bot_channels(user_id, reauth_grants)
                 if reauth_is_guest:
                     hub.set_guest_channels(user_id, reauth_domain or "", reauth_grants)
+                scoped_channel_id = _extract_scoped_channel_id(websocket.app, new_token)
                 jti = new_jti
                 conn.session_jti = new_jti
                 exp_ts = new_exp_ts
@@ -693,6 +727,106 @@ async def app_websocket(websocket: WebSocket) -> None:
                         },
                     )
                     continue
+                session_factory = getattr(websocket.app.state, "db_session_factory", None)
+                if session_factory is None:
+                    hub.enqueue_json(
+                        conn,
+                        {
+                            "type": "error",
+                            "code": "forbidden",
+                            "detail": "Unable to verify channel access",
+                        },
+                    )
+                    continue
+                if is_guest and scoped_channel_id is not None and posture_cid != scoped_channel_id:
+                    hub.enqueue_json(
+                        conn,
+                        {
+                            "type": "error",
+                            "code": "forbidden",
+                            "detail": "passport_channel_scope_mismatch",
+                        },
+                    )
+                    continue
+                member_ids: set[str] | None = None
+                now_utc = datetime.now(UTC)
+                async with session_factory() as db_sess:
+                    ch_row = await db_sess.get(Channel, posture_cid)
+                    if ch_row is None:
+                        hub.enqueue_json(
+                            conn,
+                            {
+                                "type": "error",
+                                "code": "forbidden",
+                                "detail": "Channel not found or inaccessible",
+                            },
+                        )
+                        continue
+                    if ch_row.type != "campfire":
+                        hub.enqueue_json(
+                            conn,
+                            {
+                                "type": "error",
+                                "code": "invalid_channel_type",
+                                "detail": (
+                                    "Presence postures are only supported in campfire channels"
+                                ),
+                            },
+                        )
+                        continue
+                    if is_guest:
+                        ukey = str(user_id).lower()
+                        ckey = str(posture_cid).lower()
+                        if ckey not in hub._guest_channel_grants.get(ukey, ()):
+                            hub.enqueue_json(
+                                conn,
+                                {
+                                    "type": "error",
+                                    "code": "forbidden",
+                                    "detail": "Active guest grant required",
+                                },
+                            )
+                            continue
+                        g_row = (
+                            await db_sess.execute(
+                                select(FederatedGuestGrant.user_id).where(
+                                    FederatedGuestGrant.user_id == user_id,
+                                    FederatedGuestGrant.channel_id == posture_cid,
+                                    FederatedGuestGrant.expires_at > now_utc,
+                                    FederatedGuestGrant.min_epoch <= ch_row.current_key_epoch,
+                                )
+                            )
+                        ).scalar_one_or_none()
+                        if g_row is None:
+                            hub.enqueue_json(
+                                conn,
+                                {
+                                    "type": "error",
+                                    "code": "forbidden",
+                                    "detail": "Active guest grant required",
+                                },
+                            )
+                            continue
+                    if ch_row.is_private:
+                        member_row = await db_sess.get(ChannelMember, (ch_row.id, user_id))
+                        if member_row is None:
+                            hub.enqueue_json(
+                                conn,
+                                {
+                                    "type": "error",
+                                    "code": "forbidden",
+                                    "detail": "Not a member of this channel",
+                                },
+                            )
+                            continue
+                        m_rows = (
+                            await db_sess.execute(
+                                select(ChannelMember.user_id).where(
+                                    ChannelMember.channel_id == ch_row.id
+                                )
+                            )
+                        ).scalars().all()
+                        member_ids = {str(uid).lower() for uid in m_rows}
                 try:
                     updated_posture = await room_state.set_posture(
                         posture_cid, user_id, posture_val
@@ -707,20 +841,15 @@ async def app_websocket(websocket: WebSocket) -> None:
                         },
                     )
                     continue
-                member_ids: set[str] | None = None
-                session_factory = getattr(websocket.app.state, "db_session_factory", None)
-                if session_factory is not None:
-                    async with session_factory() as db_sess:
-                        ch_row = await db_sess.get(Channel, posture_cid)
-                        if ch_row is not None and (ch_row.is_private or ch_row.type == "dm"):
-                            m_rows = (
-                                await db_sess.execute(
-                                    select(ChannelMember.user_id).where(
-                                        ChannelMember.channel_id == ch_row.id
-                                    )
-                                )
-                            ).scalars().all()
-                            member_ids = {str(uid).lower() for uid in m_rows}
+                finally:
+                    pruned_booth_exits = await room_state.drain_pruned_booth_exits(posture_cid)
+                    for exited_booth in pruned_booth_exits:
+                        await hub.broadcast_channel(
+                            posture_cid,
+                            member_ids,
+                            "booth_state_changed",
+                            exited_booth,
+                        )
                 lk_service = getattr(websocket.app.state, "livekit_service", None)
                 if lk_service is not None:
                     try:

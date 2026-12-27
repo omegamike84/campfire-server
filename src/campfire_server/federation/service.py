@@ -1318,6 +1318,7 @@ async def execute_guest_eviction_post_commit(
     for uid in plan.revoked_user_ids:
         invalidate_auth_cache(app_state, user_id=uid)
 
+    booth_exits_by_channel: dict[UUID, list[dict[str, Any]]] = {}
     for ch_id, _ in plan.affected_channels:
         ch_users = plan.per_channel_users.get(ch_id, set())
         for uid in ch_users:
@@ -1330,7 +1331,9 @@ async def execute_guest_eviction_post_commit(
                         extra={"error": type(exc).__name__},
                     )
             if room_state is not None:
-                await room_state.mark_left(ch_id, uid)
+                leave_result = await room_state.mark_left(ch_id, uid)
+                if leave_result.exited_booth is not None:
+                    booth_exits_by_channel.setdefault(ch_id, []).append(leave_result.exited_booth)
             if ws_hub is not None and not disconnect_users and disconnect_domain is None:
                 ws_hub.revoke_guest_channel(uid, ch_id)
 
@@ -1352,6 +1355,14 @@ async def execute_guest_eviction_post_commit(
                     None,
                     "peer_suspended",
                     {"channel_id": str(ch_id), "peer_domain": peer_suspended_event_domain},
+                )
+            for exited_booth in booth_exits_by_channel.get(ch_id, ()):
+                await ws_hub.broadcast_channel(
+                    ch_id,
+                    None,
+                    "booth_state_changed",
+                    exited_booth,
+                    exclude_user_id=excluded_user_id,
                 )
             await ws_hub.broadcast_channel(
                 ch_id,

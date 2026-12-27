@@ -834,6 +834,14 @@ async def ban_user(
                     },
                     exclude_user_id=target_id,
                 )
+            if leave_result is not None and leave_result.exited_booth is not None:
+                await ws_hub.broadcast_channel(
+                    ch_id,
+                    rot_members,
+                    "booth_state_changed",
+                    leave_result.exited_booth,
+                    exclude_user_id=target_id,
+                )
             await ws_hub.broadcast_channel(
                 ch_id,
                 rot_members,

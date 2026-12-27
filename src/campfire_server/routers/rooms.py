@@ -55,9 +55,11 @@ from campfire_server.rooms.manifests import RoomManifestRegistry
 from campfire_server.rooms.state import (
     DEFAULT_RESERVATION_TTL_S,
     MAX_BOOTH_ENVELOPES_PER_BATCH,
+    BoothEnvelopeConflictError,
     BoothEpochMismatchError,
     BoothKeyEnvelopeRecord,
     BoothNotInError,
+    NotBoothLeaderError,
     NotInRoomError,
     NotJoinedError,
     RecipientNotInBoothError,
@@ -2495,6 +2497,14 @@ async def upload_booth_envelopes(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="Spatial booths are only supported in campfire channels",
         )
+    if (
+        (auth.role == "guest" or auth.user.is_remote)
+        and await get_active_guest_grant(db, auth.user.id, channel.id) is None
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Active guest grant required to upload booth key envelopes",
+        )
     ch_id = channel.id
     scene_id = channel.scene_id or "retro_forest_camp_2d_v1"
     manifests: RoomManifestRegistry = request.app.state.room_manifests
@@ -2516,18 +2526,24 @@ async def upload_booth_envelopes(
     sender_key = await require_active_device(db, auth.user.id, payload.sender_device_id)
     sender_ik_sig_pub = bytes(sender_key.ik_sig_pub)
 
-    if not await room_state.is_user_in_booth(ch_id, auth.user.id, booth_id):
+    summary = await room_state.get_booth_summary(ch_id, booth_id)
+    if summary is None or str(auth.user.id).lower() not in summary["occupant_ids"]:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="not_in_booth",
         )
-    current_epoch = await room_state.get_booth_epoch(ch_id, booth_id)
-    if current_epoch is None or payload.booth_epoch != current_epoch:
+    if summary["key_leader_user_id"] != str(auth.user.id).lower():
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="not_booth_leader",
+        )
+    current_epoch = int(summary["epoch"])
+    if payload.booth_epoch != current_epoch:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=(
                 f"Booth envelopes may only be uploaded for current booth epoch "
-                f"{current_epoch or 0} (got {payload.booth_epoch})"
+                f"{current_epoch} (got {payload.booth_epoch})"
             ),
         )
 
@@ -2657,6 +2673,16 @@ async def upload_booth_envelopes(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="not_in_booth",
         ) from exc
+    except NotBoothLeaderError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="not_booth_leader",
+        ) from exc
+    except BoothEnvelopeConflictError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="booth_envelope_already_exists",
+        ) from exc
     except BoothEpochMismatchError as exc:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -2673,12 +2699,13 @@ async def upload_booth_envelopes(
             detail=str(exc),
         ) from exc
 
-    # Deliver strictly to targeted booth recipient user(s); NEVER broadcast to room.
+    # Deliver strictly to targeted booth recipient user/device; NEVER broadcast to room.
     for rec_uid, rec in deliveries:
         await ws_hub.send_to_user(
             rec_uid,
             "booth_key_envelope",
             _booth_envelope_record_to_dict(rec),
+            device_id=rec.recipient_device_id,
         )
 
     return UploadBoothEnvelopesResponse(
@@ -2709,12 +2736,21 @@ async def get_booth_envelopes(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="Spatial booths are only supported in campfire channels",
         )
+    if (
+        (auth.role == "guest" or auth.user.is_remote)
+        and await get_active_guest_grant(db, auth.user.id, channel.id) is None
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Active guest grant required to fetch booth key envelopes",
+        )
     target_device_id = device_id or auth.device_id
     own_device = (
         await db.execute(
             select(UserIdentityKey.id).where(
                 UserIdentityKey.user_id == auth.user.id,
                 UserIdentityKey.device_id == target_device_id,
+                UserIdentityKey.revoked_at.is_(None),
             )
         )
     ).scalar_one_or_none()
