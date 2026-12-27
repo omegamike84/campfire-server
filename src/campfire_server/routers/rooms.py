@@ -313,6 +313,14 @@ async def join_channel(
     channel = await _ensure_room_channel_access(db, channel_id, auth)
     is_dm_call = channel.type == "dm"
     dm_max_occupants = channel.max_occupants
+    auto_accepted_call = None
+    auto_accepted_prev = None
+    auto_accept_local_ids: list[UUID] = []
+    auto_accept_remote_domain = ""
+    auto_accept_remote_to = ""
+    auto_accept_caller_handle = ""
+    auto_accept_is_remote_hosted = False
+    should_auto_accept = False
     if is_dm_call:
         dm_thread = await db.get(DmThread, channel.id)
         if dm_thread is None:
@@ -332,8 +340,9 @@ async def join_channel(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Not invited to this DM call",
             )
-        if auth.user.id in active_call.ringing_user_ids and dm_calls_mgr is not None:
-            await dm_calls_mgr.accept_call(channel.id, auth.user.id)
+        should_auto_accept = (
+            auth.user.id in active_call.ringing_user_ids and dm_calls_mgr is not None
+        )
         dm_max_occupants = min(int(channel.max_occupants), 16) if dm_thread.is_group else 2
     if channel.type == "text":
         raise HTTPException(
@@ -395,12 +404,103 @@ async def join_channel(
     device_id = auth.device_id
     display_name = auth.user.display_name
     user_role = auth.user.role
+    if should_auto_accept and dm_calls_mgr is not None and active_call is not None:
+        from campfire_server.db.models import effective_username
+
+        cfg_local: Settings = request.app.state.settings
+        local_domain = cfg_local.home_domain.strip().lower()
+        dm_members = (
+            await db.execute(
+                select(User)
+                .join(DmParticipant, DmParticipant.user_id == User.id)
+                .where(DmParticipant.dm_thread_id == ch_id)
+            )
+        ).scalars().all()
+        auto_accept_local_ids = [m.id for m in dm_members if not m.is_remote]
+        auto_accept_caller_handle = format_user_handle(auth.user)
+        other_remote = next((m for m in dm_members if m.is_remote and m.id != user_id), None)
+        if active_call.is_federated and not auth.user.is_remote:
+            auto_accept_is_remote_hosted = active_call.host_domain != local_domain
+            if auto_accept_is_remote_hosted:
+                auto_accept_remote_domain = active_call.host_domain
+            elif other_remote is not None:
+                auto_accept_remote_domain = other_remote.home_domain.strip().lower()
+            if other_remote is not None:
+                auto_accept_remote_to = effective_username(other_remote).lower()
+        auto_accepted_call, auto_accepted_prev = await dm_calls_mgr.accept_call_with_prev(
+            ch_id, user_id, call_id=active_call.call_id
+        )
     # Release DB connection before in-memory lock / LiveKit RPCs.
     await db.close()
 
     cfg: Settings = request.app.state.settings
     lk_service: LiveKitServiceProtocol = request.app.state.livekit_service
     ws_hub: AppWsHub = request.app.state.ws_hub
+
+    if auto_accepted_call is not None and auto_accepted_prev is not None:
+        from campfire_server.rooms.dm_calls import DmCallManager as _DmCallMgr
+        from campfire_server.routers.dm_calls import send_federated_dm_call_signal
+
+        if auto_accept_remote_domain:
+            session_factory = getattr(request.app.state, "db_session_factory", None)
+            s2s_err_status: int | None = None
+            s2s_err_detail = "Failed relaying federated DM call accept"
+            if session_factory is None:
+                if auto_accept_is_remote_hosted:
+                    s2s_err_status = status.HTTP_503_SERVICE_UNAVAILABLE
+                    s2s_err_detail = "Database session factory unavailable"
+            else:
+                try:
+                    async with session_factory() as s2s_db:
+                        resp = await send_federated_dm_call_signal(
+                            request.app.state,
+                            s2s_db,
+                            target_domain=auto_accept_remote_domain,
+                            payload={
+                                "action": "accept",
+                                "dm_id": str(ch_id),
+                                "call_id": str(auto_accepted_call.call_id),
+                                "call_type": auto_accepted_call.call_type,
+                                "from_handle": auto_accept_caller_handle,
+                                "to_username": auto_accept_remote_to,
+                                "host_domain": auto_accepted_call.host_domain,
+                                "host_api_base_url": auto_accepted_call.host_api_base_url,
+                            },
+                        )
+                    if not (200 <= resp.status_code < 300):
+                        s2s_err_status = (
+                            resp.status_code
+                            if resp.status_code in (404, 409)
+                            else status.HTTP_502_BAD_GATEWAY
+                        )
+                        s2s_err_detail = (
+                            f"Remote host rejected call accept (HTTP {resp.status_code})"
+                        )
+                except Exception as exc:
+                    logger.warning(
+                        "failed relaying auto-accepted federated DM call",
+                        extra={"dm_id": str(ch_id), "error": type(exc).__name__},
+                    )
+                    if auto_accept_is_remote_hosted:
+                        s2s_err_status = status.HTTP_502_BAD_GATEWAY
+                        s2s_err_detail = (
+                            f"Failed contacting remote call host: {type(exc).__name__}"
+                        )
+            if auto_accept_is_remote_hosted and s2s_err_status is not None:
+                dm_calls_rb: DmCallManager | None = getattr(request.app.state, "dm_calls", None)
+                if dm_calls_rb is not None:
+                    await dm_calls_rb.revert_accept(ch_id, user_id, prev=auto_accepted_prev)
+                raise HTTPException(status_code=s2s_err_status, detail=s2s_err_detail)
+
+        if auto_accept_local_ids:
+            await ws_hub.send_to_users(
+                auto_accept_local_ids,
+                "dm_call_accept",
+                {
+                    **_DmCallMgr.to_public_dict(auto_accepted_call),
+                    "actor_id": str(user_id),
+                },
+            )
 
     if is_guest and peer_max_guests is not None:
         import asyncio as _asyncio
@@ -1423,6 +1523,14 @@ async def start_stream(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="Streaming is only supported in video, campfire, and DM call channels",
         )
+    if channel.type == "dm":
+        dm_calls_mgr: DmCallManager | None = getattr(request.app.state, "dm_calls", None)
+        active_call = dm_calls_mgr.get_call(channel.id) if dm_calls_mgr is not None else None
+        if active_call is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="No active or ringing call on this DM channel",
+            )
     member_ids = await get_channel_member_ids(db, channel)
     server_cfg = await db.get(ServerSettings, 1)
     max_server_bitrate_kbps = (
@@ -1631,6 +1739,14 @@ async def stop_stream(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail="Streaming is only supported in video, campfire, and DM call channels",
         )
+    if channel.type == "dm":
+        dm_calls_mgr: DmCallManager | None = getattr(request.app.state, "dm_calls", None)
+        active_call = dm_calls_mgr.get_call(channel.id) if dm_calls_mgr is not None else None
+        if active_call is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="No active or ringing call on this DM channel",
+            )
     member_ids = await get_channel_member_ids(db, channel)
     ch_id = channel.id
     user_id = auth.user.id

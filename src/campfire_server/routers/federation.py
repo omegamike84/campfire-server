@@ -16,6 +16,7 @@ import logging
 import secrets
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal
+from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
@@ -109,6 +110,10 @@ from campfire_server.security.deps import (
 )
 from campfire_server.security.rate_limit import check_rate_limit
 from campfire_server.security.server_secrets import decrypt_mod_log_note, encrypt_mod_log_note
+from campfire_server.security.ssrf import (
+    SsrfValidationError,
+    validate_and_resolve_federation_url,
+)
 from campfire_server.security.tokens import (
     b64_encode,
     create_access_token,
@@ -1144,7 +1149,13 @@ async def s2s_deliver_dm(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail="Federated attachment ciphertext_byte_size out of allowed bounds",
                 )
-            has_preview = bool(item.get("has_preview", False))
+            raw_hp = item.get("has_preview", False)
+            if not isinstance(raw_hp, bool):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Attachment has_preview must be a boolean",
+                )
+            has_preview = raw_hp
             validated_attachments.append((att_id, att_size, has_preview))
 
     channel, newly_created_dm = await _ensure_dm_channel()
@@ -1175,7 +1186,11 @@ async def s2s_deliver_dm(
         sender_sig=sender_sig,
     )
     db.add(msg)
-    await db.flush()
+    try:
+        await db.flush()
+    except IntegrityError:
+        await db.rollback()
+        return {"ok": True, "duplicate": True, "id": str(msg_id)}
 
     ws_attachments: list[dict[str, Any]] = []
     for att_id, att_size, has_preview in validated_attachments:
@@ -1424,6 +1439,17 @@ async def s2s_dm_call_signal(
 
     cfg: Settings = request.app.state.settings
     local_domain = cfg.home_domain.strip().lower()
+    if action == "ring":
+        if host_domain != verified.origin_domain:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="host_domain must match signed X-Campfire-Origin-Domain",
+            )
+    elif host_domain not in (verified.origin_domain, local_domain):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="host_domain must match signed origin or local domain",
+        )
     from_username, from_domain, canonical_from = parse_canonical_handle(from_handle, local_domain)
     if from_domain != verified.origin_domain:
         raise HTTPException(
@@ -1523,13 +1549,44 @@ async def s2s_dm_call_signal(
 
     target_id = target.id
     remote_uid = remote_user.id
-    if not host_api_base_url:
-        peer_row = await db.get(FederatedPeer, host_domain)
+    pinned_base_url = ""
+    if action == "ring":
+        peer_row = await db.get(FederatedPeer, verified.origin_domain)
         if peer_row is not None and peer_row.base_url:
-            host_api_base_url = peer_row.base_url.rstrip("/")
+            pinned_base_url = peer_row.base_url.strip().rstrip("/")
+        elif host_api_base_url:
+            try:
+                norm_url, _ = validate_and_resolve_federation_url(
+                    host_api_base_url,
+                    allowlist=cfg.federation_allowlist_hosts,
+                    resolve_dns=False,
+                )
+            except SsrfValidationError as exc:
+                await db.close()
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Invalid host_api_base_url",
+                ) from exc
+            parsed_base = urlsplit(norm_url)
+            base_host = (parsed_base.hostname or "").strip().lower().rstrip(".")
+            if (
+                base_host != verified.origin_domain
+                or parsed_base.query
+                or parsed_base.fragment
+                or parsed_base.username is not None
+                or parsed_base.password is not None
+                or "@" in parsed_base.netloc
+            ):
+                await db.close()
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="host_api_base_url must match signed origin without query/userinfo",
+                )
+            pinned_base_url = norm_url.rstrip("/")
         else:
-            scheme = "http" if host_domain in cfg.federation_allowlist_hosts else "https"
-            host_api_base_url = f"{scheme}://{host_domain}"
+            scheme = "http" if verified.origin_domain in cfg.federation_allowlist_hosts else "https"
+            pinned_base_url = f"{scheme}://{verified.origin_domain}"
+    host_api_base_url = pinned_base_url
     await db.close()
 
     dm_calls = get_dm_calls_manager(request.app.state)
@@ -1577,7 +1634,7 @@ async def s2s_dm_call_signal(
         return {"ok": True, "action": "accept", "call_id": str(call.call_id)}
 
     # decline / end / timeout
-    call_to_end = await dm_calls.force_end_call(expected_dm_id)
+    call_to_end = await dm_calls.force_end_call(expected_dm_id, expected_call_id=call_id)
     if call_to_end is not None:
         if action == "decline" and ws_hub is not None:
             await ws_hub.send_to_user(
@@ -1599,7 +1656,7 @@ async def s2s_dm_call_signal(
             actor_id=remote_uid,
             notify_remote=False,
         )
-    elif session_factory is not None:
+    elif dm_calls.get_call(expected_dm_id) is None and session_factory is not None:
         from campfire_server.routers.dm_calls import revoke_dm_guest_grants
 
         async with session_factory() as rb_db:

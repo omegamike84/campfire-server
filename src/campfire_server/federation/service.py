@@ -429,6 +429,92 @@ async def signed_s2s_call(
     return await client.request(method, full_url, **req_kwargs)
 
 
+async def signed_s2s_stream(
+    request_or_state: Any,
+    db: AsyncSession,
+    *,
+    target_domain: str,
+    method: str,
+    endpoint_path: str,
+    body_bytes: bytes = b"",
+    base_url_override: str | None = None,
+    max_bytes: int | None = None,
+) -> Any:
+    """Issue a signed streaming S2S HTTP call (up to 60 MiB) to ``target_domain``."""
+    from campfire_server.federation.transport import (
+        FEDERATION_MAX_STREAM_BYTES,
+        FederationStreamResponse,
+    )
+
+    state = getattr(request_or_state, "app", None)
+    app_state = state.state if state is not None else request_or_state
+    cfg: Settings = app_state.settings
+    server_identity = app_state.server_identity
+    server_fp = app_state.server_sig_fingerprint_sha384
+    client = get_federation_client(app_state)
+
+    norm_target = target_domain.strip().lower()
+    base_url = (
+        normalize_base_url(base_url_override)
+        if base_url_override
+        else await resolve_peer_base_url(db, cfg, norm_target)
+    )
+    path_with_query = endpoint_path if endpoint_path.startswith("/") else f"/{endpoint_path}"
+    full_url = f"{base_url}{path_with_query}"
+    sig_headers = await sign_s2s_request(
+        server_sig_priv=server_identity.private_key,
+        server_sig_fp_hex=server_fp,
+        method=method,
+        path_with_query=path_with_query,
+        origin_domain=cfg.home_domain,
+        target_domain=norm_target,
+        raw_body=body_bytes,
+    )
+    headers = {**sig_headers}
+    if body_bytes:
+        headers["Content-Type"] = "application/json"
+
+    bounded_max = min(
+        max(int(max_bytes if max_bytes is not None else FEDERATION_MAX_STREAM_BYTES), 1024),
+        FEDERATION_MAX_STREAM_BYTES,
+    )
+    stream_fn = getattr(client, "stream_request", None)
+    if stream_fn is not None:
+        return await stream_fn(
+            method,
+            full_url,
+            headers=headers,
+            content=body_bytes if body_bytes else None,
+            allowlist=cfg.federation_allowlist_hosts,
+            max_bytes=bounded_max,
+        )
+
+    # Compatibility fallback for minimal test doubles implementing only request().
+    resp = await client.request(
+        method,
+        full_url,
+        headers=headers,
+        content=body_bytes if body_bytes else None,
+        allowlist=cfg.federation_allowlist_hosts,
+        max_bytes=bounded_max,
+    )
+
+    async def _chunk_bytes():
+        data = resp.content
+        for offset in range(0, len(data), 64 * 1024):
+            yield data[offset : offset + 64 * 1024]
+
+    async def _noop() -> None:
+        return None
+
+    return FederationStreamResponse(
+        status_code=resp.status_code,
+        headers=resp.headers,
+        body_iter=_chunk_bytes(),
+        close_cb=_noop,
+    )
+
+
 async def upsert_shadow_user_and_keys(
     db: AsyncSession,
     *,

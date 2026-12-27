@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import ssl
 from collections import OrderedDict
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, Final, Protocol
 from urllib.parse import urlsplit
@@ -19,7 +19,9 @@ from campfire_server.security.ssrf import (
 )
 
 FEDERATION_TIMEOUT_SECONDS: Final[float] = 10.0
-FEDERATION_MAX_RESPONSE_BYTES: Final[int] = 2 * 1024 * 1024  # 2 MiB hard cap
+FEDERATION_STREAM_TIMEOUT_SECONDS: Final[float] = 60.0
+FEDERATION_MAX_RESPONSE_BYTES: Final[int] = 2 * 1024 * 1024  # 2 MiB hard cap for JSON S2S calls
+FEDERATION_MAX_STREAM_BYTES: Final[int] = 60 * 1024 * 1024  # 60 MiB cap for attachment streams
 FEDERATION_MAX_POOLED_ORIGINS: Final[int] = 64
 
 
@@ -32,6 +34,33 @@ class FederationHttpResponse:
     status_code: int
     headers: dict[str, str]
     content: bytes
+
+
+class FederationStreamResponse:
+    """Bounded async-streaming S2S HTTP response; callers MUST invoke ``aclose()``."""
+
+    def __init__(
+        self,
+        *,
+        status_code: int,
+        headers: dict[str, str],
+        body_iter: AsyncIterator[bytes],
+        close_cb: Callable[[], Awaitable[None]],
+    ) -> None:
+        self.status_code = status_code
+        self.headers = headers
+        self._body_iter = body_iter
+        self._close_cb = close_cb
+        self._closed = False
+
+    def iter_bytes(self) -> AsyncIterator[bytes]:
+        return self._body_iter
+
+    async def aclose(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        await self._close_cb()
 
 
 class FederationClientProtocol(Protocol):
@@ -319,3 +348,86 @@ class HttpFederationClient:
             ) from exc
         finally:
             await self._release_transport(entry)
+
+    async def stream_request(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        content: bytes | None = None,
+        allowlist: tuple[str, ...] = (),
+        timeout: float = FEDERATION_STREAM_TIMEOUT_SECONDS,
+        max_bytes: int = FEDERATION_MAX_STREAM_BYTES,
+    ) -> FederationStreamResponse:
+        """Issue an SSRF-hardened, DNS-pinned streaming S2S request (up to 60 MiB)."""
+        try:
+            normalized_url, resolved_ips = await asyncio.to_thread(
+                validate_and_resolve_federation_url,
+                url,
+                allowlist=allowlist,
+                resolve_dns=True,
+            )
+        except SsrfValidationError as exc:
+            raise FederationTransportError(f"SSRF guard rejected URL: {exc}") from exc
+
+        parsed = urlsplit(normalized_url)
+        hostname = parsed.hostname or ""
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        entry = await self._acquire_transport(hostname, port, tuple(resolved_ips))
+        bounded_timeout = min(max(float(timeout), 0.5), FEDERATION_STREAM_TIMEOUT_SECONDS)
+        bounded_max = min(max(int(max_bytes), 1024), FEDERATION_MAX_STREAM_BYTES)
+
+        client = httpx.AsyncClient(
+            transport=entry.transport,
+            follow_redirects=False,
+            timeout=bounded_timeout,
+        )
+        stream_ctx = client.stream(
+            method.upper(),
+            normalized_url,
+            headers=headers,
+            content=content,
+        )
+        try:
+            resp = await stream_ctx.__aenter__()
+        except httpx.HTTPError as exc:
+            await self._release_transport(entry)
+            raise FederationTransportError(
+                f"Federation streaming HTTP request failed: {type(exc).__name__}"
+            ) from exc
+        except BaseException:
+            await self._release_transport(entry)
+            raise
+
+        async def _close() -> None:
+            try:
+                await stream_ctx.__aexit__(None, None, None)
+            finally:
+                await self._release_transport(entry)
+
+        async def _iter_bounded() -> AsyncIterator[bytes]:
+            total = 0
+            try:
+                async for chunk in resp.aiter_bytes(chunk_size=64 * 1024):
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > bounded_max:
+                        raise FederationTransportError(
+                            f"Federation stream exceeded {bounded_max} byte limit"
+                        )
+                    yield chunk
+            except httpx.HTTPError as exc:
+                raise FederationTransportError(
+                    f"Federation HTTP stream failed: {type(exc).__name__}"
+                ) from exc
+            finally:
+                await _close()
+
+        return FederationStreamResponse(
+            status_code=resp.status_code,
+            headers={k.lower(): v for k, v in resp.headers.items()},
+            body_iter=_iter_bounded(),
+            close_cb=_close,
+        )

@@ -13,7 +13,7 @@ import logging
 import os
 import uuid
 from collections import defaultdict
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from datetime import datetime
 from pathlib import Path
 from typing import BinaryIO, Final
@@ -31,9 +31,13 @@ from campfire_server.db.models import Attachment, CustomAvatarAsset, Message, Se
 from campfire_server.federation.service import (
     check_dm_domain_allowed,
     get_active_guest_grant,
-    signed_s2s_call,
+    signed_s2s_stream,
 )
-from campfire_server.federation.transport import FederationTransportError
+from campfire_server.federation.transport import (
+    FEDERATION_MAX_STREAM_BYTES,
+    FederationStreamResponse,
+    FederationTransportError,
+)
 from campfire_server.routers.channels import ensure_channel_access
 from campfire_server.routers.friends import ensure_dm_not_blocked
 from campfire_server.routers.schemas import AttachmentSummary
@@ -138,6 +142,14 @@ def _iter_file_chunks(path: Path) -> Iterator[bytes]:
             if not chunk:
                 break
             yield chunk
+
+
+async def _iter_s2s_stream_and_close(stream_resp: FederationStreamResponse) -> AsyncIterator[bytes]:
+    try:
+        async for chunk in stream_resp.iter_bytes():
+            yield chunk
+    finally:
+        await stream_resp.aclose()
 
 
 def _parse_content_length(request: Request) -> int | None:
@@ -662,6 +674,11 @@ async def download_attachment(
     _ensure_not_kicked(request, channel.id, auth.user.id)
 
     if row.origin_domain is not None:
+        if row.message_id is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Attachment not found",
+            )
         origin_domain = row.origin_domain.strip().lower()
         server_cfg = await db.get(ServerSettings, 1)
         if server_cfg is None or not server_cfg.federation_enabled:
@@ -676,12 +693,17 @@ async def download_attachment(
                 detail=deny_reason or "federation_denied",
             )
         ch_id = channel.id
-        proxy_max = min(int(row.ciphertext_byte_size) + 1024, 60 * 1024 * 1024)
+        proxy_max = min(int(row.ciphertext_byte_size) + 1024, FEDERATION_MAX_STREAM_BYTES)
         await db.close()
         session_factory = getattr(request.app.state, "db_session_factory", None)
+        if session_factory is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Database session factory unavailable",
+            )
         try:
             async with session_factory() as s2s_db:
-                resp = await signed_s2s_call(
+                stream_resp = await signed_s2s_stream(
                     request.app.state,
                     s2s_db,
                     target_domain=origin_domain,
@@ -694,23 +716,25 @@ async def download_attachment(
                 status_code=status.HTTP_502_BAD_GATEWAY,
                 detail=f"Failed fetching remote attachment blob: {type(exc).__name__}",
             ) from exc
-        if resp.status_code == 404:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Remote attachment blob not found",
-            )
-        if resp.status_code == 403:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Remote peer denied attachment download",
-            )
-        if resp.status_code != 200:
+        if stream_resp.status_code != 200:
+            code = stream_resp.status_code
+            await stream_resp.aclose()
+            if code == 404:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Remote attachment blob not found",
+                )
+            if code == 403:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Remote peer denied attachment download",
+                )
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"Remote attachment fetch returned HTTP {resp.status_code}",
+                detail=f"Remote attachment fetch returned HTTP {code}",
             )
-        return Response(
-            content=resp.content,
+        return StreamingResponse(
+            _iter_s2s_stream_and_close(stream_resp),
             media_type="application/octet-stream",
             headers={
                 "Content-Disposition": f'attachment; filename="{attachment_id}.enc"',
@@ -776,6 +800,11 @@ async def download_attachment_preview(
     _ensure_not_kicked(request, channel.id, auth.user.id)
 
     if row.origin_domain is not None:
+        if row.message_id is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Attachment preview not found",
+            )
         origin_domain = row.origin_domain.strip().lower()
         server_cfg = await db.get(ServerSettings, 1)
         if server_cfg is None or not server_cfg.federation_enabled:
@@ -792,9 +821,14 @@ async def download_attachment_preview(
         ch_id = channel.id
         await db.close()
         session_factory = getattr(request.app.state, "db_session_factory", None)
+        if session_factory is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Database session factory unavailable",
+            )
         try:
             async with session_factory() as s2s_db:
-                resp = await signed_s2s_call(
+                stream_resp = await signed_s2s_stream(
                     request.app.state,
                     s2s_db,
                     target_domain=origin_domain,
@@ -809,23 +843,25 @@ async def download_attachment_preview(
                 status_code=status.HTTP_502_BAD_GATEWAY,
                 detail=f"Failed fetching remote attachment preview: {type(exc).__name__}",
             ) from exc
-        if resp.status_code == 404:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="Remote attachment preview not found",
-            )
-        if resp.status_code == 403:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Remote peer denied attachment preview download",
-            )
-        if resp.status_code != 200:
+        if stream_resp.status_code != 200:
+            code = stream_resp.status_code
+            await stream_resp.aclose()
+            if code == 404:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Remote attachment preview not found",
+                )
+            if code == 403:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Remote peer denied attachment preview download",
+                )
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"Remote attachment preview fetch returned HTTP {resp.status_code}",
+                detail=f"Remote attachment preview fetch returned HTTP {code}",
             )
-        return Response(
-            content=resp.content,
+        return StreamingResponse(
+            _iter_s2s_stream_and_close(stream_resp),
             media_type="application/octet-stream",
             headers={
                 "Content-Disposition": f'attachment; filename="{attachment_id}.preview.enc"',

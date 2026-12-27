@@ -20,6 +20,7 @@ from campfire_server.db.models import (
     ChannelMember,
     DmParticipant,
     DmThread,
+    FederatedGuestGrant,
     Friendship,
     User,
     UserIdentityKey,
@@ -833,6 +834,25 @@ async def block_user(
             )
         )
     ).scalars().all()
+    # Unconditionally revoke FederatedGuestGrant rows on shared 1:1 DMs regardless of call state.
+    revoked_grant_pairs: list[tuple[UUID, UUID]] = []
+    shared_dm_ids = [dm_ch.id for dm_ch in shared_dm_rows]
+    if shared_dm_ids:
+        grant_rows = (
+            await db.execute(
+                select(FederatedGuestGrant.user_id, FederatedGuestGrant.channel_id).where(
+                    FederatedGuestGrant.channel_id.in_(shared_dm_ids)
+                )
+            )
+        ).all()
+        revoked_grant_pairs = [(uid, cid) for uid, cid in grant_rows]
+        if revoked_grant_pairs:
+            await db.execute(
+                delete(FederatedGuestGrant).where(
+                    FederatedGuestGrant.channel_id.in_(shared_dm_ids)
+                )
+            )
+
     dm_calls_mgr = getattr(request.app.state, "dm_calls", None)
     blocked_call_rotations: list[tuple[UUID, int, bool, str, str, str]] = []
     if dm_calls_mgr is not None:
@@ -855,6 +875,9 @@ async def block_user(
     await db.refresh(caller_row)
 
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
+    if ws_hub is not None and revoked_grant_pairs:
+        for g_uid, g_ch_id in revoked_grant_pairs:
+            ws_hub.revoke_guest_channel(g_uid, g_ch_id)
     caller_pub = _build_friendship_public(caller_row, target, ws_hub)
     caller_id = auth.user.id
     target_id = target.id
@@ -862,10 +885,10 @@ async def block_user(
     await db.close()
 
     if blocked_call_rotations and dm_calls_mgr is not None:
+        from campfire_server.rooms.dm_calls import DmCallManager
         from campfire_server.routers.dm_calls import cleanup_ended_dm_call
 
         session_factory = getattr(request.app.state, "db_session_factory", None)
-        local_ids = [caller_id] if target_is_remote else [caller_id, target_id]
         for dm_id, cur_epoch, is_rem, rem_dom, from_h, to_u in blocked_call_rotations:
             ended_call = await dm_calls_mgr.force_end_call(dm_id)
             if ended_call is not None:
@@ -873,16 +896,34 @@ async def block_user(
                     request.app.state,
                     session_factory,
                     ended_call,
-                    local_user_ids=local_ids,
+                    local_user_ids=[],
                     remote_peer_info=(rem_dom, from_h, to_u) if is_rem else None,
-                    reason="blocked",
-                    actor_id=caller_id,
+                    reason="ended",
+                    s2s_action="end",
+                    s2s_reason="ended",
+                    actor_id=None,
                     notify_remote=is_rem,
                 )
+                if ws_hub is not None:
+                    base_payload = {
+                        **DmCallManager.to_public_dict(ended_call),
+                        "ended": True,
+                    }
+                    await ws_hub.send_to_user(
+                        caller_id,
+                        "dm_call_end",
+                        {**base_payload, "reason": "blocked", "actor_id": str(caller_id)},
+                    )
+                    if not target_is_remote:
+                        await ws_hub.send_to_user(
+                            target_id,
+                            "dm_call_end",
+                            {**base_payload, "reason": "ended", "actor_id": None},
+                        )
             if ws_hub is not None:
                 await ws_hub.broadcast_channel(
                     dm_id,
-                    {str(uid).lower() for uid in local_ids},
+                    {str(caller_id).lower()},
                     "cek_rotation_required",
                     {
                         "channel_id": str(dm_id),

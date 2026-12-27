@@ -715,14 +715,16 @@ def create_app(
                                         call.initiator_handle,
                                         effective_username(remote_peer).lower(),
                                     )
+                        is_ring_timeout = call.status == "ringing"
                         await cleanup_ended_dm_call(
                             app.state,
                             db_factory,
                             call,
                             local_user_ids=local_user_ids,
                             remote_peer_info=remote_info,
-                            extra_event_types=["dm_call_timeout"],
-                            reason="timeout",
+                            extra_event_types=["dm_call_timeout"] if is_ring_timeout else None,
+                            reason="timeout" if is_ring_timeout else "lease_expired",
+                            s2s_action="timeout" if is_ring_timeout else "end",
                             notify_remote=call.is_federated and remote_info is not None,
                         )
                 except asyncio.CancelledError:

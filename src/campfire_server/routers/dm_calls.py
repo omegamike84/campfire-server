@@ -56,6 +56,7 @@ from campfire_server.rooms.dm_calls import (
     CallType,
     DmCall,
     DmCallConflictError,
+    DmCallForbiddenError,
     DmCallManager,
     DmCallNotFoundError,
 )
@@ -341,6 +342,8 @@ async def cleanup_ended_dm_call(
     event_type: str = "dm_call_end",
     extra_event_types: list[str] | None = None,
     reason: str = "ended",
+    s2s_action: str | None = None,
+    s2s_reason: str | None = None,
     actor_id: UUID | None = None,
     notify_remote: bool = False,
 ) -> None:
@@ -356,13 +359,22 @@ async def cleanup_ended_dm_call(
                 await db.commit()
             if notify_remote and remote_peer_info is not None:
                 remote_domain, from_handle, to_username = remote_peer_info
+                if s2s_action is not None:
+                    wire_action = s2s_action
+                elif reason in ("decline", "declined"):
+                    wire_action = "decline"
+                elif reason == "timeout":
+                    wire_action = "timeout"
+                else:
+                    wire_action = "end"
+                wire_reason = s2s_reason if s2s_reason is not None else reason
                 try:
                     await send_federated_dm_call_signal(
                         app_state,
                         db,
                         target_domain=remote_domain,
                         payload={
-                            "action": reason if reason in ("decline", "end", "timeout") else "end",
+                            "action": wire_action,
                             "dm_id": str(call.dm_id),
                             "call_id": str(call.call_id),
                             "call_type": call.call_type,
@@ -370,7 +382,7 @@ async def cleanup_ended_dm_call(
                             "to_username": to_username,
                             "host_domain": call.host_domain,
                             "host_api_base_url": call.host_api_base_url,
-                            "reason": reason,
+                            "reason": wire_reason,
                         },
                     )
                 except Exception as exc:
@@ -485,7 +497,7 @@ async def ring_dm_call(
         if existing_grant is not None:
             prev_grant_expires = existing_grant.expires_at
             prev_grant_min_epoch = existing_grant.min_epoch
-            existing_grant.min_epoch = min(int(existing_grant.min_epoch), current_epoch)
+            existing_grant.min_epoch = max(int(existing_grant.min_epoch), current_epoch)
             existing_grant.expires_at = now + timedelta(seconds=GUEST_GRANT_TTL_SECONDS)
         else:
             db.add(
@@ -526,7 +538,11 @@ async def ring_dm_call(
                 existing_grant = await db.get(FederatedGuestGrant, (remote_uid, dm_id))
                 if existing_grant is not None:
                     existing_grant.expires_at = prev_grant_expires
-                    existing_grant.min_epoch = int(prev_grant_min_epoch or current_epoch)
+                    existing_grant.min_epoch = (
+                        int(prev_grant_min_epoch)
+                        if prev_grant_min_epoch is not None
+                        else current_epoch
+                    )
             await db.commit()
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -567,7 +583,7 @@ async def ring_dm_call(
             s2s_err = f"Failed delivering federated call ring: {type(exc).__name__}"
 
         if not s2s_ok:
-            await dm_calls.force_end_call(dm_id)
+            await dm_calls.force_end_call(dm_id, expected_call_id=call.call_id)
             async with session_factory() as rb_db:
                 if prev_grant_expires is None:
                     await rb_db.execute(
@@ -580,7 +596,11 @@ async def ring_dm_call(
                     existing_grant = await rb_db.get(FederatedGuestGrant, (remote_uid, dm_id))
                     if existing_grant is not None:
                         existing_grant.expires_at = prev_grant_expires
-                        existing_grant.min_epoch = int(prev_grant_min_epoch or current_epoch)
+                        existing_grant.min_epoch = (
+                            int(prev_grant_min_epoch)
+                            if prev_grant_min_epoch is not None
+                            else current_epoch
+                        )
                 await rb_db.commit()
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
@@ -683,7 +703,9 @@ async def accept_dm_call(
         remote_to_username = effective_username(other_remote).lower()
 
     try:
-        call = await dm_calls.accept_call(dm_id, auth.user.id, call_id=payload.call_id)
+        call, prev_call = await dm_calls.accept_call_with_prev(
+            dm_id, auth.user.id, call_id=payload.call_id
+        )
     except DmCallNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except DmCallConflictError as exc:
@@ -693,10 +715,16 @@ async def accept_dm_call(
 
     if remote_target_domain:
         session_factory = getattr(request.app.state, "db_session_factory", None)
-        if session_factory is not None:
+        s2s_error_status: int | None = None
+        s2s_error_detail: str = "Failed relaying federated DM call accept"
+        if session_factory is None:
+            if is_remote_hosted:
+                s2s_error_status = status.HTTP_503_SERVICE_UNAVAILABLE
+                s2s_error_detail = "Database session factory unavailable"
+        else:
             try:
                 async with session_factory() as s2s_db:
-                    await send_federated_dm_call_signal(
+                    resp = await send_federated_dm_call_signal(
                         request.app.state,
                         s2s_db,
                         target_domain=remote_target_domain,
@@ -711,11 +739,31 @@ async def accept_dm_call(
                             "host_api_base_url": call.host_api_base_url,
                         },
                     )
+                if not (200 <= resp.status_code < 300):
+                    if resp.status_code in (404, 409):
+                        s2s_error_status = resp.status_code
+                    else:
+                        s2s_error_status = status.HTTP_502_BAD_GATEWAY
+                    s2s_error_detail = (
+                        f"Remote host rejected call accept (HTTP {resp.status_code})"
+                    )
             except Exception as exc:
                 logger.warning(
                     "failed relaying federated DM call accept",
                     extra={"dm_id": str(dm_id), "error": type(exc).__name__},
                 )
+                if is_remote_hosted:
+                    s2s_error_status = status.HTTP_502_BAD_GATEWAY
+                    s2s_error_detail = (
+                        f"Failed contacting remote call host: {type(exc).__name__}"
+                    )
+
+        if is_remote_hosted and s2s_error_status is not None:
+            await dm_calls.revert_accept(dm_id, auth.user.id, prev=prev_call)
+            raise HTTPException(
+                status_code=s2s_error_status,
+                detail=s2s_error_detail,
+            )
 
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
     if ws_hub is not None and local_member_ids:
@@ -767,6 +815,8 @@ async def decline_dm_call(
         call, ended = await dm_calls.decline_call(dm_id, auth.user.id, call_id=payload.call_id)
     except DmCallNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except DmCallForbiddenError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
     except DmCallConflictError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
 
@@ -793,6 +843,7 @@ async def decline_dm_call(
             local_user_ids=local_member_ids,
             remote_peer_info=remote_info,
             reason="declined",
+            s2s_action="decline",
             actor_id=auth.user.id,
             notify_remote=call.is_federated and remote_info is not None,
         )
@@ -866,6 +917,8 @@ async def end_dm_call(
         call, ended = await dm_calls.leave_or_end_call(dm_id, auth.user.id, call_id=req_call_id)
     except DmCallNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except DmCallForbiddenError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
     except DmCallConflictError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
 

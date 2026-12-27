@@ -931,6 +931,17 @@ async def remove_group_dm_member(
                             "actor_id": str(auth.user.id),
                         },
                     )
+                    if remaining_ids:
+                        await ws_hub.send_to_users(
+                            list(remaining_ids),
+                            "dm_call_end",
+                            {
+                                **DmCallManager.to_public_dict(updated_call),
+                                "ended": False,
+                                "reason": "member_removed",
+                                "actor_id": str(auth.user.id),
+                            },
+                        )
 
     if ws_hub is not None:
         await ws_hub.send_to_user(

@@ -1379,19 +1379,21 @@ All `/api/v1/dms/{dm_id}/call/*` endpoints require non-bot, non-guest local user
 | Method & Path | Request | Response / Behavior |
 | --- | --- | --- |
 | `GET /api/v1/dms/{dm_id}/call` | — | `DmCallStatePublic \| null` |
-| `POST /api/v1/dms/{dm_id}/call/ring` | `{ call_type: "audio" \| "video" }` | `409` if already ringing/active. Creates in-memory `DmCall` (`ring_timeout` default `40s`, clamped `15..60s`). On federated 1:1 DM, verifies `federation_enabled`, `check_dm_domain_allowed`, active `peered` status, upserts `FederatedGuestGrant(remote_peer.id, dm_id)` (`min_epoch = current_key_epoch`, TTL `3600s`), and sends PQ-signed S2S `POST /api/v1/federation/dm/call/signal` (`action="ring"`). Rolls back call & grant and returns `502` on S2S failure. Emits WS `dm_call_ring`. |
-| `POST /api/v1/dms/{dm_id}/call/accept` | `{ call_id: UUID }` | Promotes caller to `accepted_user_ids` / `status="active"`, emits WS `dm_call_accept`. On remote-hosted federated call, verifies active device key, sends S2S `action="accept"`, mints scoped `cfp1` Guest Passport (`aud=host_domain`, `channel_id=dm_id`, TTL `300s`), and returns `{ call, federated_join: { host_domain, host_api_base_url, passport, dm_id } }`. |
-| `POST /api/v1/dms/{dm_id}/call/decline` | `{ call_id: UUID, reason?: str }` | Emits WS `dm_call_decline`. Ends call on 1:1 DM or when `< 2` remain (evicts LiveKit + `room_state`, revokes DM `FederatedGuestGrant`, emits `dm_call_end` with `reason="declined"`). Relays S2S `action="decline"` if federated. |
-| `POST /api/v1/dms/{dm_id}/call/end` | `{ call_id?: UUID }` | Ends call on 1:1 DM, initiator cancel while ringing, or `< 2` remaining (evicts LiveKit + `room_state`, revokes DM `FederatedGuestGrant`, emits `dm_call_end`, relays S2S `action="end"`). In Group DM with `>= 2` remaining, removes only caller and emits `dm_call_end` with `ended: false`. |
+| `POST /api/v1/dms/{dm_id}/call/ring` | `{ call_type: "audio" \| "video" }` | `409` if already ringing/active. Creates in-memory `DmCall` (`ring_timeout` default `40s`, clamped `15..60s`). On federated 1:1 DM, verifies `federation_enabled`, `check_dm_domain_allowed`, active `peered` status, upserts `FederatedGuestGrant(remote_peer.id, dm_id)` (`min_epoch = max(existing_min_epoch, current_key_epoch)`, TTL `3600s`), and sends PQ-signed S2S `POST /api/v1/federation/dm/call/signal` (`action="ring"`). Rolls back call & grant and returns `502` on S2S failure. Emits WS `dm_call_ring`. |
+| `POST /api/v1/dms/{dm_id}/call/accept` | `{ call_id: UUID }` | Rejects expired ringing calls (`404`). Promotes caller to `accepted_user_ids` / `status="active"` (setting a `4h` `remote_active_expires_at` lease on federated calls so a dead host cannot wedge the DM forever). On remote-hosted federated call, verifies active device key, relays S2S `action="accept"` (rolling back local accept state on `404`/`409`/`5xx`/transport error instead of wedging `status="active"`), mints scoped `cfp1` Guest Passport (`aud=host_domain`, `channel_id=dm_id`, TTL `300s`), and returns `{ call, federated_join: { host_domain, host_api_base_url, passport, dm_id } }`. Emits WS `dm_call_accept`. |
+| `POST /api/v1/dms/{dm_id}/call/decline` | `{ call_id: UUID, reason?: str }` | Requires caller in `ringing_user_ids \| accepted_user_ids` (`403` otherwise). Emits WS `dm_call_decline`. Ends call on 1:1 DM or when `< 2` remain (evicts LiveKit + `room_state`, revokes DM `FederatedGuestGrant`, emits `dm_call_end` with `reason="declined"`). Relays S2S `action="decline"` if federated. |
+| `POST /api/v1/dms/{dm_id}/call/end` | `{ call_id?: UUID }` | Requires caller in `ringing_user_ids \| accepted_user_ids` (`403` otherwise). Ends call on 1:1 DM, initiator cancel while ringing, or `< 2` remaining (evicts LiveKit + `room_state`, revokes DM `FederatedGuestGrant`, emits `dm_call_end`, relays S2S `action="end"`). In Group DM with `>= 2` remaining, removes only caller and emits `dm_call_end` with `ended: false`. |
 
 **Room Join / Stream Guard Lifted for Active Calls:**
 * `POST /api/v1/channels/{dm_id}/join` returns **`400`** when NO ringing or active call exists on `dm_id`.
-* When a ringing or active call exists, invited `DmParticipant`s (including remote guests with active `FederatedGuestGrant` for `dm_id` and matching JWT `gch` claim) receive a 10-minute LiveKit JWT (`max_participants = 2` for 1:1 DM, `min(max_occupants, 16)` for Group DM). Ringing invitees are promoted to `accepted_user_ids` on join.
-* `POST /api/v1/channels/{dm_id}/streams/start` and `/streams/stop` are allowed on active DM calls. `/seats/*` and `/toast` remain strictly `campfire`-only (`422`).
-* Background reaper runs every `5s`, expiring stale ringing calls and emitting `dm_call_timeout` + `dm_call_end` (`reason="timeout"`), revoking grants, evicting LiveKit, and sending best-effort S2S `action="timeout"`.
-* `block_user()` terminates any active/ringing 1:1 DM call (`reason="blocked"`), evicts LiveKit, marks `cek_rotation_pending=true`, emits `cek_rotation_required`, revokes DM `FederatedGuestGrant`, and sends best-effort S2S `action="end"`.
-* `remove_group_dm_member()` evicts the removed member from any active/ringing Group DM call + LiveKit (ending the call with `reason="member_removed"` if `< 2` remain).
+* When a ringing or active call exists, invited `DmParticipant`s (including remote guests with active `FederatedGuestGrant` for `dm_id` and matching JWT `gch` claim) receive a 10-minute LiveKit JWT (`max_participants = 2` for 1:1 DM, `min(max_occupants, 16)` for Group DM). **Note:** 1:1 federated DM calls intentionally bypass peer-level `max_concurrent_guests` and `allow_stream_broadcast` caps for 1:1 usability; channel-level peering, active `FederatedGuestGrant`, and block checks remain strictly enforced.
+* When a ringing invitee calls `/join`, the server auto-promotes them to `accepted_user_ids`, emits WS `dm_call_accept`, and relays S2S `action="accept"` if federated (rolling back on remote-hosted failure).
+* `POST /api/v1/channels/{dm_id}/streams/start` and `/streams/stop` require an active/ringing `DmCall` when `channel.type == "dm"` (`400` otherwise). `/seats/*` and `/toast` remain strictly `campfire`-only (`422`).
+* Background reaper runs every `5s`, expiring stale ringing calls (`dm_call_timeout` + `dm_call_end`, `reason="timeout"`, S2S `action="timeout"`) and expired federated active call leases (`remote_active_expires_at`, default `4h`, `dm_call_end`, `reason="lease_expired"`, S2S `action="end"`), revoking grants and evicting LiveKit.
+* `block_user()` unconditionally revokes `FederatedGuestGrant` rows on all shared 1:1 DMs regardless of active call state, terminates any active/ringing 1:1 DM call, evicts LiveKit, marks `cek_rotation_pending=true`, emits `cek_rotation_required` **only to the blocker**, emits `dm_call_end` (`reason="blocked"`) to the blocker and generic `reason="ended"` (no `actor_id`) to the blocked target / S2S peer.
+* `remove_group_dm_member()` evicts the removed member from any active/ringing Group DM call + LiveKit. If `< 2` remain, ends the call with `reason="member_removed"`; otherwise emits `dm_call_end` (`ended: true`) to the removed user and `dm_call_end` (`ended: false`, `reason="member_removed"`) to all remaining participants so active caller lists stay accurate.
 * When DM `room_state` occupant count drops to `0` on `/leave` or LiveKit `participant_left` webhook while `status != "ringing"`, the call auto-closes with `dm_call_end` (`reason="empty"`).
+* **S2S Call Signal Origin Pinning:** On `POST /api/v1/federation/dm/call/signal`, `action="ring"` MUST have `host_domain == verified.origin_domain` (`403` otherwise); `host_api_base_url` is pinned to the verified `FederatedPeer.base_url` (or validated against `verified.origin_domain` with no userinfo/query/fragment). Non-ring signals (`accept`/`decline`/`end`/`timeout`) MUST have `host_domain` equal to `verified.origin_domain` or the local domain (`403` otherwise). Terminal signals (`decline`/`end`/`timeout`) match `expected_call_id` so stale signals never kill a newer call or revoke its guest grant.
 
 **WebSocket Events:**
 * `dm_call_ring`, `dm_call_accept`, `dm_call_decline`, `dm_call_end`, `dm_call_timeout` (all carry `DmCallStatePublic` fields plus `actor_id`/`reason`/`ended` where applicable).
@@ -1399,18 +1401,50 @@ All `/api/v1/dms/{dm_id}/call/*` endpoints require non-bot, non-guest local user
 
 ### 13.2 Federated DM Encrypted Attachments
 
-* **Zero-Plaintext Metadata:** Outbox payloads to `POST /api/v1/federation/dm/deliver` carry an optional `attachments` list (max 10 items) containing strictly `{ "attachment_id": "<uuid>", "ciphertext_byte_size": int, "has_preview": bool }` — **never** filenames, MIME types, or file keys.
+* **Zero-Plaintext Metadata:** Outbox payloads to `POST /api/v1/federation/dm/deliver` carry an optional `attachments` list (max 10 items) containing strictly `{ "attachment_id": "<uuid>", "ciphertext_byte_size": int, "has_preview": bool }` (`has_preview` MUST be a JSON boolean, not a coerced string) — **never** filenames, MIME types, or file keys. Concurrent duplicate `msg_id` inserts resolve cleanly to `{ "ok": true, "duplicate": true, "id": "<uuid>" }`.
 * **Non-Transitive Reference Rows:** Recipient server stores local `Attachment` rows with `storage_uuid_path=""`, `origin_domain=from_domain`, `origin_has_preview=has_preview`.
-* **Blinded S2S Proxy Download:**
-  * `GET /api/v1/federation/dm/{dm_id}/attachments/{attachment_id}` and `/preview`: PQ-signed S2S endpoints serving origin-hosted opaque `.enc` / `.preview.enc` blobs (`origin_domain IS NULL` enforced to prevent transitive re-proxying, `nosniff`, `CSP: default-src 'none'`).
-  * `GET /api/v1/attachments/{attachment_id}` and `/preview`: when `origin_domain IS NOT NULL`, recipient server enforces `DmParticipant`, `ensure_dm_not_blocked`, `federation_enabled`, `check_dm_domain_allowed`, fetches the opaque ciphertext via `signed_s2s_call` (never leaking the recipient's IP to the origin server), and returns `application/octet-stream` with security headers.
+* **Blinded Streaming S2S Proxy Download:**
+  * `GET /api/v1/federation/dm/{dm_id}/attachments/{attachment_id}` and `/preview`: PQ-signed S2S endpoints serving origin-hosted opaque `.enc` / `.preview.enc` blobs (`origin_domain IS NULL` and `message_id IS NOT NULL` enforced to prevent transitive re-proxying, `nosniff`, `CSP: default-src 'none'`).
+  * `GET /api/v1/attachments/{attachment_id}` and `/preview`: when `origin_domain IS NOT NULL`, recipient server verifies `message_id IS NOT NULL`, `DmParticipant`, `ensure_dm_not_blocked`, `federation_enabled`, `check_dm_domain_allowed`, and **streams** the opaque ciphertext via `signed_s2s_stream` (`StreamingResponse`, up to `60 MiB` for attachments and `2 MiB` for previews — leaving the default `2 MiB` cap for JSON S2S calls unchanged) without buffering full blobs in RAM or leaking the recipient's IP to the origin server.
 
 ### 13.3 Normative `campfire-p2p-file-v1` Wire Spec
 
-* **Domain Separation & AAD:**
+Cross-language canonical test vectors: **`campfire-sdk/vectors/p2p_file_v1_vectors.json`** (suite `mlkem768-mldsa65-aes256gcm-v1`).
+
+* **Key Derivation (`derive_p2p_signal_key`):**
+  * `signal_key = HKDF-SHA384(ikm=CEK (32 B), salt=b"", info=b"campfire-p2p-signal-v1|" + lower(dm_id) + b"|" + str(epoch).encode("ascii"), length=32)`
+  * `epoch` MUST be an integer `>= 1`; `dm_id` MUST be non-empty lowercase UTF-8 with no `|`.
+* **Domain Separation & Signal AAD (`build_p2p_signal_aad`):**
   * `P2P_SIG_DOMAIN = b"campfire-p2p-sig-v1|"`
-  * `aad = b"campfire-p2p-signal-v1|" + dm_id_lower + b"|" + transfer_id_lower + b"|" + sender_user_id_lower + b"|" + str(epoch).encode("ascii")`
-  * Hybrid `Ed25519 + ML-DSA-65` `sender_sig` (3373 bytes) signs `aad + b"|" + nonce (12 B) + ciphertext (16..32768 B)` under `P2P_SIG_DOMAIN`.
+  * `aad = b"campfire-p2p-signal-v1|" + lower(dm_id) + b"|" + lower(transfer_id) + b"|" + lower(sender_user_id) + b"|" + str(epoch).encode("ascii")`
+  * `ciphertext = AES-256-GCM-Encrypt(key=signal_key, nonce=nonce (12 B), plaintext, aad=aad)` (output length `16..32768 B`, tag `16 B`).
+  * Hybrid `Ed25519 + ML-DSA-65` `sender_sig` (`3373 B`) signs `aad + b"|" + nonce (12 B) + ciphertext` under `P2P_SIG_DOMAIN`. Receivers MUST fail-closed verify `sender_sig` **before** attempting decryption.
+* **Binary DataChannel Chunk Framing (`CFP2`):**
+  * Default chunk size: `65536` bytes (`64 KiB`).
+  * Flag constants: `P2P_FLAG_DATA = 0`, `P2P_FLAG_FINAL = 1`.
+  * **Frame layout:**
+    * Bytes `0..3`: ASCII magic `b"CFP2"` (`4 B`)
+    * Byte `4`: `flags` (`uint8`, strictly `0` or `1`)
+    * Bytes `5..12`: `chunk_index` (`uint64` big-endian, strict monotonic `0, 1, 2, ...`)
+    * Bytes `13..24`: `nonce` (`12 B` AES-256-GCM IV)
+    * Bytes `25..end`: `ciphertext || tag` (`AES-256-GCM`, `>= 16 B` tag)
+    * Total fixed header length: `13` bytes (`4 + 1 + 8`); minimum valid frame length: `13 + 12 + 16 = 41` bytes.
+  * **Chunk AAD (`build_p2p_chunk_aad`):**
+    * `chunk_aad = b"campfire-p2p-chunk-v1|" + lower(transfer_id) + b"|" + str(flags).encode("ascii") + b"|" + str(chunk_index).encode("ascii")`
+  * Ciphertext is encrypted under the per-transfer 256-bit `file_key` carried inside the E2EE `P2pFileOffer`. Receivers enforce strict monotonic `chunk_index`, reject duplicate/out-of-order/truncated frames, verify full-stream `SHA-384` against `offer.sha384` after `P2P_FLAG_FINAL`, and zeroize `file_key` on completion or abort.
+* **Encrypted `P2pFileOffer` JSON Schema (carried inside `signal_type="offer"` plaintext):**
+  ```json
+  {
+    "transfer_id": "<UUID lowercase, non-empty, no '|'>",
+    "filename": "<string, encrypted end-to-end; never seen by server>",
+    "size_bytes": 123,
+    "sha384": "<96 lowercase hex chars>",
+    "file_key_b64": "<base64 32 B AES-256-GCM per-transfer key>",
+    "mime": "application/octet-stream",
+    "chunk_size": 65536
+  }
+  ```
+  `size_bytes` MUST be an integer `>= 0`; `chunk_size` MUST be an integer `>= 1` (default `65536`); `mime` defaults to `"application/octet-stream"`.
 * **Signaling Relay (`POST /api/v1/dms/{dm_id}/p2p-signal`, rate limit `120/min/user`):**
   * Accepts `transfer_id`, `target_user_id`, optional `target_device_id`, `signal_type` (`"offer" | "accept" | "decline" | "cancel" | "sdp_offer" | "sdp_answer" | "ice_candidate"`), `epoch >= 1`, `sender_device_id`, `nonce`, `ciphertext`, `sender_sig`.
   * Enforces both users are `DmParticipant`s of `dm_id`, have an **`accepted` friendship**, and are **not blocked** (`403` otherwise).
