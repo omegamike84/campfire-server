@@ -909,6 +909,9 @@ def create_app(
             "sidecar_bridges",
             "crypto_booths",
             "presence_postures",
+            "bard_mode",
+            "cowatch_sync",
+            "ephemeral_activity",
         ):
             if cap not in caps:
                 caps.append(cap)

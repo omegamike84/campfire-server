@@ -1706,6 +1706,30 @@ async def delete_me(
                         leave_result.exited_booth,
                         exclude_user_id=user_id,
                     )
+                if leave_result.bard_updated is not None:
+                    await ws_hub.broadcast_channel(
+                        ch_id,
+                        rot_members,
+                        "bard_state_updated",
+                        {
+                            "channel_id": str(ch_id),
+                            "bard": leave_result.bard_updated,
+                            "actor_user_id": str(user_id),
+                        },
+                        exclude_user_id=user_id,
+                    )
+                if leave_result.cowatch_updated is not None:
+                    await ws_hub.broadcast_channel(
+                        ch_id,
+                        rot_members,
+                        "cowatch_state_updated",
+                        {
+                            "channel_id": str(ch_id),
+                            "cowatch": leave_result.cowatch_updated,
+                            "actor_user_id": str(user_id),
+                        },
+                        exclude_user_id=user_id,
+                    )
                 if leave_result.released_toast:
                     await ws_hub.broadcast_channel(
                         ch_id,

@@ -233,6 +233,28 @@ async def receive_livekit_webhook(request: Request) -> dict[str, str]:
                 "booth_state_changed",
                 result.exited_booth,
             )
+        if result.bard_updated is not None:
+            await ws_hub.broadcast_channel(
+                channel_id,
+                member_ids,
+                "bard_state_updated",
+                {
+                    "channel_id": str(channel_id),
+                    "bard": result.bard_updated,
+                    "actor_user_id": str(identity).lower(),
+                },
+            )
+        if result.cowatch_updated is not None:
+            await ws_hub.broadcast_channel(
+                channel_id,
+                member_ids,
+                "cowatch_state_updated",
+                {
+                    "channel_id": str(channel_id),
+                    "cowatch": result.cowatch_updated,
+                    "actor_user_id": str(identity).lower(),
+                },
+            )
         if result.released_toast:
             await ws_hub.broadcast_channel(
                 channel_id,
@@ -322,6 +344,28 @@ async def receive_livekit_webhook(request: Request) -> dict[str, str]:
                 member_ids,
                 "booth_state_changed",
                 exited_booth,
+            )
+        if result.bard_updated is not None:
+            await ws_hub.broadcast_channel(
+                channel_id,
+                member_ids,
+                "bard_state_updated",
+                {
+                    "channel_id": str(channel_id),
+                    "bard": result.bard_updated,
+                    "actor_user_id": None,
+                },
+            )
+        if result.cowatch_updated is not None:
+            await ws_hub.broadcast_channel(
+                channel_id,
+                member_ids,
+                "cowatch_state_updated",
+                {
+                    "channel_id": str(channel_id),
+                    "cowatch": result.cowatch_updated,
+                    "actor_user_id": None,
+                },
             )
         if result.released_toast:
             await ws_hub.broadcast_channel(

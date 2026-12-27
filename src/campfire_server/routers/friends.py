@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import re
 from datetime import UTC, datetime
-from typing import Literal
+from typing import Any, Literal
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
@@ -161,6 +161,7 @@ class FriendshipPublic(BaseModel):
     has_avatar: bool = False
     avatar_sha256: str | None = None
     presence: str | None = None
+    activity: dict[str, Any] | None = None
     status: FriendshipStatus
     created_at: datetime
     updated_at: datetime
@@ -174,6 +175,7 @@ def _build_friendship_public(
     is_blocked = row.status == "blocked"
     has_avatar = bool(peer and peer.avatar_sha256)
     presence: str | None = None
+    activity: dict[str, Any] | None = None
     if (
         not is_blocked
         and peer is not None
@@ -182,6 +184,13 @@ def _build_friendship_public(
         and not peer.is_banned
     ):
         presence = ws_hub.get_presence(peer.id) if ws_hub is not None else "offline"
+        if row.status == "accepted" and ws_hub is not None:
+            activity = ws_hub.get_activity_for_viewer(
+                peer.id,
+                row.user_id,
+                is_friend=True,
+                is_blocked=False,
+            )
     return FriendshipPublic(
         id=row.id,
         peer_user_id=row.peer_user_id,
@@ -192,6 +201,7 @@ def _build_friendship_public(
         has_avatar=has_avatar,
         avatar_sha256=peer.avatar_sha256 if (peer is not None and has_avatar) else None,
         presence=presence,
+        activity=activity,
         status=row.status,  # type: ignore[arg-type]
         created_at=row.created_at,
         updated_at=row.updated_at,

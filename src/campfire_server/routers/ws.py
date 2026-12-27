@@ -11,7 +11,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 from datetime import UTC, datetime
+from typing import Any
 from uuid import UUID
 
 import jwt
@@ -40,6 +42,7 @@ from campfire_server.security.tokens import (
     verify_access_token,
 )
 from campfire_server.ws_hub import (
+    VALID_ACTIVITY_VISIBILITIES,
     VALID_PRESENCE_STATES,
     AppWsHub,
     WsConnection,
@@ -54,6 +57,9 @@ WS_AUTH_TIMEOUT_SECONDS = 5.0
 WS_CLOSE_UNAUTHORIZED = 4401
 WS_CLOSE_TOO_MANY_CONNECTIONS = 4429
 _FORBIDDEN_QUERY_PARAMS = ("token", "access_token", "jwt", "auth")
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_MAX_ACTIVITY_APP_ID = 2_147_483_647
+_MAX_ACTIVITY_TITLE_LEN = 128
 
 
 _BOT_NO_EXPIRY_TTL_SECONDS = 365 * 86400
@@ -456,6 +462,192 @@ async def _broadcast_presence_update(
     )
 
 
+async def _load_activity_relationships(
+    app: object,
+    user_id: UUID,
+) -> tuple[set[str], set[str], set[str]]:
+    """Return ``(accepted_friends, related_user_ids, blocked_user_ids)`` for activity fanout."""
+    session_factory = getattr(app.state, "db_session_factory", None)  # type: ignore[attr-defined]
+    if session_factory is None:
+        return set(), set(), set()
+
+    accepted_friends: set[str] = set()
+    related: set[str] = set()
+    blocked: set[str] = set()
+    async with session_factory() as db:
+        friend_rows = (
+            await db.execute(
+                select(
+                    Friendship.user_id,
+                    Friendship.peer_user_id,
+                    Friendship.status,
+                ).where(
+                    Friendship.status.in_(("accepted", "blocked")),
+                    or_(
+                        Friendship.user_id == user_id,
+                        Friendship.peer_user_id == user_id,
+                    ),
+                )
+            )
+        ).all()
+        for uid, pid, f_status in friend_rows:
+            other: UUID | None = None
+            if uid == user_id and pid is not None:
+                other = pid
+            elif pid == user_id:
+                other = uid
+            if other is None:
+                continue
+            okey = str(other).lower()
+            if f_status == "blocked":
+                blocked.add(okey)
+            elif f_status == "accepted":
+                accepted_friends.add(okey)
+                related.add(okey)
+
+        dm_ids_subq = select(DmParticipant.dm_thread_id).where(
+            DmParticipant.user_id == user_id
+        )
+        dm_peers = (
+            await db.execute(
+                select(DmParticipant.user_id).where(
+                    DmParticipant.dm_thread_id.in_(dm_ids_subq),
+                    DmParticipant.user_id != user_id,
+                )
+            )
+        ).scalars().all()
+        related.update(str(uid).lower() for uid in dm_peers)
+
+        priv_ids_subq = (
+            select(ChannelMember.channel_id)
+            .join(Channel, Channel.id == ChannelMember.channel_id)
+            .where(
+                ChannelMember.user_id == user_id,
+                Channel.is_private.is_(True),
+                Channel.type != "dm",
+            )
+        )
+        priv_peers = (
+            await db.execute(
+                select(ChannelMember.user_id).where(
+                    ChannelMember.channel_id.in_(priv_ids_subq),
+                    ChannelMember.user_id != user_id,
+                )
+            )
+        ).scalars().all()
+        related.update(str(uid).lower() for uid in priv_peers)
+
+    return accepted_friends, related, blocked
+
+
+async def _broadcast_activity_cleared(
+    app: object,
+    hub: AppWsHub,
+    user_id: UUID,
+) -> None:
+    prev_audience = hub.pop_activity_audience(user_id)
+    if not prev_audience:
+        return
+    _, _, blocked = await _load_activity_relationships(app, user_id)
+    targets = set(prev_audience)
+    targets.difference_update(blocked)
+    targets.difference_update(hub._bot_users)
+    connected = set(hub.online_user_ids())
+    recipients = targets & connected
+    if not recipients:
+        return
+    await hub.send_to_users(
+        recipients,
+        "activity_updated",
+        {"user_id": str(user_id), "activity": None},
+    )
+
+
+async def _broadcast_activity_update(
+    app: object,
+    hub: AppWsHub,
+    user_id: UUID,
+    public_activity: dict[str, Any],
+    visibility: str,
+) -> None:
+    ukey = str(user_id).lower()
+    accepted_friends, related, blocked = await _load_activity_relationships(app, user_id)
+    prev_audience = hub.get_activity_audience(user_id)
+
+    candidates: set[str] = {ukey}
+    if visibility == "friends_only":
+        candidates.update(accepted_friends)
+        candidates.difference_update(blocked)
+        candidates.difference_update(hub._bot_users)
+        candidates.difference_update(hub._guest_users.keys())
+    else:
+        room_peers: set[str] = set()
+        room_state = getattr(app.state, "room_state", None)  # type: ignore[attr-defined]
+        if room_state is not None:
+            for ch_key in room_state.active_channel_ids_for_user(user_id):
+                room_peers.update(room_state.occupant_ids(ch_key))
+        channel_peers = hub.channel_peer_user_ids(user_id)
+        candidates.update(related)
+        candidates.update(room_peers)
+        candidates.update(channel_peers)
+        candidates.difference_update(blocked)
+        candidates.difference_update(hub._bot_users)
+        for gkey in list(hub._guest_users.keys()):
+            if gkey in candidates and gkey not in room_peers:
+                candidates.discard(gkey)
+
+    connected = set(hub.online_user_ids())
+    new_recipients = candidates & connected
+    lost_recipients = (prev_audience - new_recipients) - blocked - hub._bot_users
+    lost_connected = lost_recipients & connected
+
+    hub.set_activity_audience(user_id, candidates)
+
+    if new_recipients:
+        await hub.send_to_users(
+            new_recipients,
+            "activity_updated",
+            {"user_id": str(user_id), "activity": public_activity},
+        )
+    if lost_connected:
+        await hub.send_to_users(
+            lost_connected,
+            "activity_updated",
+            {"user_id": str(user_id), "activity": None},
+        )
+
+
+def _validate_activity_payload(raw_activity: Any) -> tuple[dict[str, Any] | None, str | None]:
+    if not isinstance(raw_activity, dict):
+        return None, "activity must be an object or null"
+    raw_title = raw_activity.get("title")
+    if not isinstance(raw_title, str):
+        return None, "activity.title must be a string"
+    clean_title = _CONTROL_CHARS_RE.sub("", raw_title).strip()
+    if not (1 <= len(clean_title) <= _MAX_ACTIVITY_TITLE_LEN):
+        return None, f"activity.title must be 1..{_MAX_ACTIVITY_TITLE_LEN} characters"
+    raw_app_id = raw_activity.get("app_id")
+    if isinstance(raw_app_id, bool) or not isinstance(raw_app_id, int):
+        return None, "activity.app_id must be an integer"
+    if not (1 <= raw_app_id <= _MAX_ACTIVITY_APP_ID):
+        return None, f"activity.app_id must be between 1 and {_MAX_ACTIVITY_APP_ID}"
+    raw_started_at = raw_activity.get("started_at")
+    if raw_started_at is None:
+        started_at = datetime.now(UTC).isoformat()
+    elif isinstance(raw_started_at, str) and raw_started_at.strip():
+        candidate = raw_started_at.strip()
+        try:
+            parsed_dt = datetime.fromisoformat(candidate.replace("Z", "+00:00"))
+        except ValueError:
+            return None, "activity.started_at must be a valid ISO-8601 timestamp"
+        if parsed_dt.tzinfo is None:
+            parsed_dt = parsed_dt.replace(tzinfo=UTC)
+        started_at = parsed_dt.isoformat()
+    else:
+        return None, "activity.started_at must be an ISO-8601 string or null"
+    return {"title": clean_title, "app_id": raw_app_id, "started_at": started_at}, None
+
+
 @router.websocket("/api/v1/ws")
 async def app_websocket(websocket: WebSocket) -> None:
     """Authenticated realtime event channel (ciphertext messages, presence, rooms)."""
@@ -541,8 +733,21 @@ async def app_websocket(websocket: WebSocket) -> None:
                 await hub.close_connection(conn, drain=True)
                 await websocket.close(code=WS_CLOSE_UNAUTHORIZED, reason="Token expired")
                 return
+            frame: dict[str, Any] | None = None
+            is_activity_kill_switch = False
+            raw_size = len(raw.encode("utf-8"))
+            if raw_size <= 4096:
+                try:
+                    parsed = json.loads(raw)
+                except json.JSONDecodeError:
+                    parsed = None
+                if isinstance(parsed, dict):
+                    frame = parsed
+                    is_activity_kill_switch = (
+                        frame.get("type") == "set_activity" and frame.get("activity") is None
+                    )
             limiter = getattr(websocket.app.state, "rate_limiter", None)
-            if limiter is not None:
+            if limiter is not None and not is_activity_kill_switch:
                 try:
                     limiter.check(
                         f"ws_control:{str(user_id).lower()}",
@@ -559,7 +764,7 @@ async def app_websocket(websocket: WebSocket) -> None:
                         },
                     )
                     continue
-            if len(raw.encode("utf-8")) > 4096:
+            if raw_size > 4096:
                 hub.enqueue_json(
                     conn,
                     {
@@ -569,11 +774,7 @@ async def app_websocket(websocket: WebSocket) -> None:
                     },
                 )
                 continue
-            try:
-                frame = json.loads(raw)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(frame, dict):
+            if frame is None:
                 continue
 
             frame_type = frame.get("type")
@@ -681,6 +882,72 @@ async def app_websocket(websocket: WebSocket) -> None:
                     and hub.set_presence(user_id, status_val)
                 ):
                     await _broadcast_presence_update(websocket.app, hub, user_id, status_val)
+            elif frame_type == "set_activity":
+                if is_bot or is_guest:
+                    hub.enqueue_json(
+                        conn,
+                        {
+                            "type": "error",
+                            "code": "forbidden",
+                            "detail": "Bots and guests cannot set activity",
+                        },
+                    )
+                    continue
+                raw_activity = frame.get("activity")
+                if raw_activity is None:
+                    # Instant kill switch — always permitted even when rate-limited.
+                    hub.clear_activity(user_id)
+                    await _broadcast_activity_cleared(websocket.app, hub, user_id)
+                    continue
+                if limiter is not None:
+                    try:
+                        limiter.check(
+                            f"ws_activity:{str(user_id).lower()}",
+                            limit=10,
+                            window_seconds=30,
+                        )
+                    except HTTPException:
+                        hub.enqueue_json(
+                            conn,
+                            {
+                                "type": "error",
+                                "code": "rate_limited",
+                                "detail": (
+                                    "Activity update rate limit exceeded; please retry shortly"
+                                ),
+                            },
+                        )
+                        continue
+                visibility = frame.get("visibility", "friends_only")
+                if not isinstance(visibility, str) or visibility not in VALID_ACTIVITY_VISIBILITIES:
+                    hub.enqueue_json(
+                        conn,
+                        {
+                            "type": "error",
+                            "code": "invalid_visibility",
+                            "detail": "visibility must be 'friends_only' or 'all_communities'",
+                        },
+                    )
+                    continue
+                validated, err_detail = _validate_activity_payload(raw_activity)
+                if validated is None:
+                    hub.enqueue_json(
+                        conn,
+                        {
+                            "type": "error",
+                            "code": "invalid_activity",
+                            "detail": err_detail or "Invalid activity payload",
+                        },
+                    )
+                    continue
+                public_activity = hub.set_activity(user_id, validated, visibility)
+                await _broadcast_activity_update(
+                    websocket.app,
+                    hub,
+                    user_id,
+                    public_activity,
+                    visibility,
+                )
             elif frame_type == "set_posture":
                 if is_bot:
                     hub.enqueue_json(
@@ -883,5 +1150,10 @@ async def app_websocket(websocket: WebSocket) -> None:
     finally:
         went_offline = hub.unregister(conn)
         await hub.close_connection(conn, drain=False)
-        if went_offline and not is_guest:
-            await _broadcast_presence_update(websocket.app, hub, user_id, "offline")
+        if went_offline:
+            hub.clear_activity(user_id)
+            if not is_guest:
+                await _broadcast_activity_cleared(websocket.app, hub, user_id)
+                await _broadcast_presence_update(websocket.app, hub, user_id, "offline")
+            else:
+                hub.pop_activity_audience(user_id)

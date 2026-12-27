@@ -17,6 +17,7 @@ from fastapi import WebSocket
 logger = logging.getLogger("campfire_server.ws_hub")
 
 VALID_PRESENCE_STATES = frozenset({"online", "idle", "dnd"})
+VALID_ACTIVITY_VISIBILITIES = frozenset({"friends_only", "all_communities"})
 MAX_CONNECTIONS_PER_USER = 8
 WS_SEND_TIMEOUT_SECONDS = 5.0
 WS_QUEUE_MAXSIZE = 256
@@ -82,6 +83,8 @@ class AppWsHub:
         self._guest_users: dict[str, str] = {}  # user_id -> home_domain
         self._channel_subscribers: dict[str, set[str]] = {}
         self._conn_channel: dict[WsConnection, str] = {}
+        self._activities: dict[str, dict[str, Any]] = {}
+        self._activity_audience: dict[str, set[str]] = {}
         self._max_connections_per_user = max_connections_per_user
         self._send_timeout_seconds = send_timeout_seconds
         self._queue_maxsize = queue_maxsize
@@ -323,6 +326,7 @@ class AppWsHub:
             del self._connections[conn.user_id]
             self._presence.pop(conn.user_id, None)
             self._guest_users.pop(conn.user_id, None)
+            self._activities.pop(conn.user_id, None)
             return True
         return False
 
@@ -375,6 +379,78 @@ class AppWsHub:
     def get_presence(self, user_id: str | UUID) -> str:
         """Return ``online | idle | dnd | offline`` for ``user_id``."""
         return self._presence.get(_norm_id(user_id), "offline")
+
+    def set_activity(
+        self,
+        user_id: str | UUID,
+        activity: dict[str, Any],
+        visibility: str,
+    ) -> dict[str, Any]:
+        """Store ephemeral in-RAM game/Steam activity for ``user_id`` (zero DB persistence)."""
+        if visibility not in VALID_ACTIVITY_VISIBILITIES:
+            raise ValueError(f"Invalid activity visibility '{visibility}'")
+        ukey = _norm_id(user_id)
+        public = {
+            "title": str(activity["title"]),
+            "app_id": int(activity["app_id"]),
+            "started_at": str(activity["started_at"]),
+        }
+        self._activities[ukey] = {**public, "visibility": visibility}
+        return public
+
+    def clear_activity(self, user_id: str | UUID) -> dict[str, Any] | None:
+        """Remove ephemeral activity for ``user_id`` and return the previous entry if any."""
+        return self._activities.pop(_norm_id(user_id), None)
+
+    def get_activity(self, user_id: str | UUID) -> dict[str, Any] | None:
+        """Return a copy of the stored activity record (including ``visibility``), or ``None``."""
+        entry = self._activities.get(_norm_id(user_id))
+        return dict(entry) if entry is not None else None
+
+    def get_activity_for_viewer(
+        self,
+        subject_user_id: str | UUID,
+        viewer_user_id: str | UUID,
+        *,
+        is_friend: bool,
+        is_blocked: bool,
+    ) -> dict[str, Any] | None:
+        """Return public activity payload if ``viewer_user_id`` is allowed to see it."""
+        if is_blocked:
+            return None
+        skey = _norm_id(subject_user_id)
+        vkey = _norm_id(viewer_user_id)
+        entry = self._activities.get(skey)
+        if entry is None:
+            return None
+        if vkey != skey and entry["visibility"] == "friends_only" and not is_friend:
+            return None
+        return {
+            "title": entry["title"],
+            "app_id": entry["app_id"],
+            "started_at": entry["started_at"],
+        }
+
+    def get_activity_audience(self, user_id: str | UUID) -> set[str]:
+        """Return a copy of the last broadcast audience user IDs for ``user_id``'s activity."""
+        return set(self._activity_audience.get(_norm_id(user_id), ()))
+
+    def set_activity_audience(
+        self,
+        user_id: str | UUID,
+        audience: set[str] | set[UUID],
+    ) -> None:
+        """Record the active audience user IDs that currently hold ``user_id``'s activity."""
+        ukey = _norm_id(user_id)
+        norm = {_norm_id(uid) for uid in audience}
+        if norm:
+            self._activity_audience[ukey] = norm
+        else:
+            self._activity_audience.pop(ukey, None)
+
+    def pop_activity_audience(self, user_id: str | UUID) -> set[str]:
+        """Clear and return the last broadcast audience user IDs for ``user_id``'s activity."""
+        return self._activity_audience.pop(_norm_id(user_id), set())
 
     def online_user_ids(self) -> list[str]:
         return list(self._connections.keys())
@@ -589,6 +665,7 @@ class AppWsHub:
         ukey = _norm_id(user_id)
         bucket = self._connections.pop(ukey, None)
         self._presence.pop(ukey, None)
+        self._activities.pop(ukey, None)
         if not bucket:
             return 0
         closed = 0

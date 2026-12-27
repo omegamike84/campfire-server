@@ -979,6 +979,38 @@ async def update_channel(
                         },
                         exclude_user_id=occ_uid,
                     )
+                if leave_result.exited_booth is not None:
+                    await ws_hub.broadcast_channel(
+                        ch_id,
+                        target_members,
+                        "booth_state_changed",
+                        leave_result.exited_booth,
+                        exclude_user_id=occ_uid,
+                    )
+                if leave_result.bard_updated is not None:
+                    await ws_hub.broadcast_channel(
+                        ch_id,
+                        target_members,
+                        "bard_state_updated",
+                        {
+                            "channel_id": str(ch_id),
+                            "bard": leave_result.bard_updated,
+                            "actor_user_id": occ_uid,
+                        },
+                        exclude_user_id=occ_uid,
+                    )
+                if leave_result.cowatch_updated is not None:
+                    await ws_hub.broadcast_channel(
+                        ch_id,
+                        target_members,
+                        "cowatch_state_updated",
+                        {
+                            "channel_id": str(ch_id),
+                            "cowatch": leave_result.cowatch_updated,
+                            "actor_user_id": occ_uid,
+                        },
+                        exclude_user_id=occ_uid,
+                    )
                 if leave_result.released_toast:
                     await ws_hub.broadcast_channel(
                         ch_id,
@@ -1146,6 +1178,28 @@ async def delete_channel(
                         "released_surface_id": finished.stopped_stream_releases.get(
                             stream_user_id
                         ),
+                    },
+                )
+            if finished.bard_updated is not None:
+                await ws_hub.broadcast_channel(
+                    channel_id,
+                    target_members,
+                    "bard_state_updated",
+                    {
+                        "channel_id": str(channel_id),
+                        "bard": finished.bard_updated,
+                        "actor_user_id": None,
+                    },
+                )
+            if finished.cowatch_updated is not None:
+                await ws_hub.broadcast_channel(
+                    channel_id,
+                    target_members,
+                    "cowatch_state_updated",
+                    {
+                        "channel_id": str(channel_id),
+                        "cowatch": finished.cowatch_updated,
+                        "actor_user_id": None,
                     },
                 )
 
@@ -1498,6 +1552,30 @@ async def remove_channel_member(
                     remaining_members,
                     "booth_state_changed",
                     leave_result.exited_booth,
+                    exclude_user_id=user_id,
+                )
+            if leave_result is not None and leave_result.bard_updated is not None:
+                await ws_hub.broadcast_channel(
+                    ch_id,
+                    remaining_members,
+                    "bard_state_updated",
+                    {
+                        "channel_id": str(ch_id),
+                        "bard": leave_result.bard_updated,
+                        "actor_user_id": str(user_id),
+                    },
+                    exclude_user_id=user_id,
+                )
+            if leave_result is not None and leave_result.cowatch_updated is not None:
+                await ws_hub.broadcast_channel(
+                    ch_id,
+                    remaining_members,
+                    "cowatch_state_updated",
+                    {
+                        "channel_id": str(ch_id),
+                        "cowatch": leave_result.cowatch_updated,
+                        "actor_user_id": str(user_id),
+                    },
                     exclude_user_id=user_id,
                 )
             if leave_result is not None and leave_result.released_toast:

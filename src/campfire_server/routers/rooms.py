@@ -6,13 +6,14 @@ import asyncio
 import json
 import logging
 import math
+import re
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, Literal
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from campfire_server.config import Settings
@@ -20,9 +21,11 @@ from campfire_server.db.models import (
     AccountClaimToken,
     Channel,
     ChannelMember,
+    CustomJukeboxTrack,
     DmParticipant,
     DmThread,
     FederatedPeer,
+    Friendship,
     HearthSpark,
     ModerationLog,
     PushSubscription,
@@ -54,11 +57,16 @@ from campfire_server.rooms.livekit_service import (
 from campfire_server.rooms.manifests import RoomManifestRegistry
 from campfire_server.rooms.state import (
     DEFAULT_RESERVATION_TTL_S,
+    MAX_BARD_QUEUE_ITEMS,
     MAX_BOOTH_ENVELOPES_PER_BATCH,
+    BardItemNotFoundError,
+    BardQueueFullError,
     BoothEnvelopeConflictError,
     BoothEpochMismatchError,
     BoothKeyEnvelopeRecord,
     BoothNotInError,
+    CoWatchConflictError,
+    CoWatchNotActiveError,
     NotBoothLeaderError,
     NotInRoomError,
     NotJoinedError,
@@ -332,6 +340,144 @@ class PostureResponse(BaseModel):
     channel_id: UUID
     user_id: UUID
     posture: PostureType
+
+
+_FORBIDDEN_MEDIA_URL_RE = re.compile(
+    r"(?:https?://|rtsp://|file://|youtube|spotify)",
+    re.IGNORECASE,
+)
+
+BardSourceKind = Literal["jukebox", "local_stream"]
+BardTransportAction = Literal[
+    "enable",
+    "disable",
+    "play",
+    "pause",
+    "seek",
+    "next",
+    "prev",
+    "clear",
+    "claim_aux",
+]
+CoWatchTransportAction = Literal["start", "stop", "play", "pause", "seek"]
+CoWatchHandoffAction = Literal["offer", "accept", "decline", "cancel"]
+
+
+class MediaSyncResponse(BaseModel):
+    channel_id: str
+    bard: dict[str, Any]
+    cowatch: dict[str, Any]
+
+
+class BardEnqueueRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    source_kind: BardSourceKind
+    jukebox_track_id: UUID | None = None
+    title_ciphertext: str | None = Field(default=None, max_length=1024)
+    duration_ms: int = Field(default=0, ge=0, le=43200000)
+
+
+class BardStateResponse(BaseModel):
+    channel_id: str
+    bard: dict[str, Any]
+
+
+class BardTransportRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    action: BardTransportAction
+    position_ms: int | None = Field(default=None, ge=0, le=43200000)
+    queue_index: int | None = Field(default=None, ge=0, lt=MAX_BARD_QUEUE_ITEMS)
+
+
+class CoWatchTransportRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    action: CoWatchTransportAction
+    surface_id: str | None = Field(default="Screen_main", min_length=1, max_length=64)
+    position_ms: int | None = Field(default=None, ge=0, le=86400000)
+    playback_rate: float | None = Field(default=None, ge=0.25, le=2.0)
+    requested_bitrate_kbps: int | None = Field(default=None, ge=250, le=20000)
+
+
+class CoWatchHandoffRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    action: CoWatchHandoffAction
+    target_user_id: UUID | None = None
+
+
+class CoWatchStateResponse(BaseModel):
+    channel_id: str
+    cowatch: dict[str, Any]
+
+
+async def _load_server_max_bitrate_kbps(db: AsyncSession) -> int:
+    server_cfg = await db.get(ServerSettings, 1)
+    if server_cfg is None or not server_cfg.max_stream_bitrate_kbps:
+        return DEFAULT_MAX_STREAM_BITRATE_KBPS
+    return max(250, int(server_cfg.max_stream_bitrate_kbps))
+
+
+async def _hydrate_snapshot_activities(
+    db: AsyncSession,
+    ws_hub: AppWsHub | None,
+    viewer_user_id: UUID,
+    snapshot: dict[str, Any],
+) -> None:
+    """Attach visibility-scoped ephemeral Steam/game activities onto snapshot occupants."""
+    occupants = snapshot.get("occupants")
+    if ws_hub is None or not occupants:
+        return
+    if not any(ws_hub.get_activity(occ.get("user_id", "")) is not None for occ in occupants):
+        return
+    occ_uuids: list[UUID] = []
+    for occ in occupants:
+        raw_uid = occ.get("user_id")
+        if not raw_uid:
+            continue
+        try:
+            occ_uuids.append(UUID(str(raw_uid)))
+        except ValueError:
+            continue
+    friend_ids: set[str] = set()
+    blocked_ids: set[str] = set()
+    if occ_uuids:
+        rel_rows = (
+            await db.execute(
+                select(
+                    Friendship.user_id,
+                    Friendship.peer_user_id,
+                    Friendship.status,
+                ).where(
+                    Friendship.status.in_(("accepted", "blocked")),
+                    or_(
+                        Friendship.user_id == viewer_user_id,
+                        Friendship.peer_user_id == viewer_user_id,
+                    ),
+                )
+            )
+        ).all()
+        for uid, pid, f_status in rel_rows:
+            other = pid if uid == viewer_user_id else uid
+            if other is None:
+                continue
+            okey = str(other).lower()
+            if f_status == "blocked":
+                blocked_ids.add(okey)
+            elif f_status == "accepted":
+                friend_ids.add(okey)
+    for occ in occupants:
+        raw_uid = str(occ.get("user_id", "")).lower()
+        if not raw_uid:
+            continue
+        occ["activity"] = ws_hub.get_activity_for_viewer(
+            raw_uid,
+            viewer_user_id,
+            is_friend=(raw_uid in friend_ids),
+            is_blocked=(raw_uid in blocked_ids),
+        )
 
 
 async def get_channel_member_ids(db: AsyncSession, channel: Channel) -> set[str] | None:
@@ -684,6 +830,7 @@ async def join_channel(
     snapshot["scene_source"] = scene_source
     snapshot["scene_sha384"] = scene_sha384
     snapshot["workshop_id"] = workshop_id
+    await _hydrate_snapshot_activities(db, ws_hub, user_id, snapshot)
     if channel_type in ("campfire", "video"):
         session_factory = getattr(request.app.state, "db_session_factory", None)
         if session_factory is not None:
@@ -830,6 +977,28 @@ async def leave_channel(
             member_ids,
             "booth_state_changed",
             result.exited_booth,
+        )
+    if result.bard_updated is not None:
+        await ws_hub.broadcast_channel(
+            ch_id,
+            member_ids,
+            "bard_state_updated",
+            {
+                "channel_id": str(ch_id),
+                "bard": result.bard_updated,
+                "actor_user_id": str(user_id),
+            },
+        )
+    if result.cowatch_updated is not None:
+        await ws_hub.broadcast_channel(
+            ch_id,
+            member_ids,
+            "cowatch_state_updated",
+            {
+                "channel_id": str(ch_id),
+                "cowatch": result.cowatch_updated,
+                "actor_user_id": str(user_id),
+            },
         )
     if result.released_toast:
         await ws_hub.broadcast_channel(
@@ -1456,6 +1625,30 @@ async def kick_member(
                 ev_members,
                 "booth_state_changed",
                 ev_leave.exited_booth,
+                exclude_user_id=target_id,
+            )
+        if ev_leave.bard_updated is not None:
+            await ws_hub.broadcast_channel(
+                ev_id,
+                ev_members,
+                "bard_state_updated",
+                {
+                    "channel_id": str(ev_id),
+                    "bard": ev_leave.bard_updated,
+                    "actor_user_id": str(target_id),
+                },
+                exclude_user_id=target_id,
+            )
+        if ev_leave.cowatch_updated is not None:
+            await ws_hub.broadcast_channel(
+                ev_id,
+                ev_members,
+                "cowatch_state_updated",
+                {
+                    "channel_id": str(ev_id),
+                    "cowatch": ev_leave.cowatch_updated,
+                    "actor_user_id": str(target_id),
+                },
                 exclude_user_id=target_id,
             )
         if ev_leave.released_toast:
@@ -2864,3 +3057,400 @@ async def set_posture(
         },
     )
     return PostureResponse(channel_id=ch_id, user_id=user_id, posture=updated)  # type: ignore[arg-type]
+
+
+@router.get("/media-sync", response_model=MediaSyncResponse)
+async def get_media_sync(
+    channel_id: UUID,
+    request: Request,
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> MediaSyncResponse:
+    """Return ephemeral in-memory Bard & Co-Watch sync state for a channel."""
+    ensure_not_bot(auth, "Bots cannot access live media sync controls")
+    channel = await _ensure_room_channel_access(db, channel_id, auth)
+    ch_id = channel.id
+    await db.close()
+
+    room_state: RoomStateManager = request.app.state.room_state
+    snap = await room_state.get_media_sync_snapshot(ch_id)
+    return MediaSyncResponse(
+        channel_id=str(ch_id),
+        bard=snap["bard"],
+        cowatch=snap["cowatch"],
+    )
+
+
+@router.post("/bard/queue", response_model=BardStateResponse)
+async def bard_enqueue(
+    channel_id: UUID,
+    payload: BardEnqueueRequest,
+    request: Request,
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> BardStateResponse:
+    """Enqueue an opaque jukebox or local-stream reference into room Bard mode."""
+    ensure_not_bot(auth, "Bots cannot control room Bard mode")
+    check_rate_limit(
+        request,
+        "bard_queue",
+        limit=30,
+        window_seconds=60,
+        extra_key=str(auth.user.id),
+    )
+    if payload.title_ciphertext is not None and _FORBIDDEN_MEDIA_URL_RE.search(
+        payload.title_ciphertext
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="External media URLs are not permitted in Bard mode",
+        )
+    if payload.source_kind == "jukebox":
+        if payload.jukebox_track_id is None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="jukebox_track_id is required when source_kind is 'jukebox'",
+            )
+    elif payload.jukebox_track_id is not None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="jukebox_track_id must be null when source_kind is 'local_stream'",
+        )
+
+    channel = await _ensure_room_channel_access(db, channel_id, auth)
+    is_guest = bool(auth.role == "guest" or auth.user.is_remote)
+    if payload.source_kind == "jukebox" and payload.jukebox_track_id is not None:
+        track_stmt = select(CustomJukeboxTrack.id).where(
+            CustomJukeboxTrack.id == payload.jukebox_track_id
+        )
+        if is_guest:
+            track_stmt = track_stmt.where(CustomJukeboxTrack.channel_id == channel.id)
+        else:
+            track_stmt = track_stmt.where(
+                or_(
+                    CustomJukeboxTrack.channel_id.is_(None),
+                    CustomJukeboxTrack.channel_id == channel.id,
+                )
+            )
+        track_exists = (await db.execute(track_stmt)).scalar_one_or_none()
+        if track_exists is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Jukebox track not found for this channel",
+            )
+
+    member_ids = await get_channel_member_ids(db, channel)
+    ch_id = channel.id
+    user_id = auth.user.id
+    await db.close()
+
+    room_state: RoomStateManager = request.app.state.room_state
+    ws_hub: AppWsHub = request.app.state.ws_hub
+    try:
+        bard_state = await room_state.bard_enqueue(
+            ch_id,
+            user_id,
+            source_kind=payload.source_kind,
+            jukebox_track_id=payload.jukebox_track_id,
+            title_ciphertext=payload.title_ciphertext,
+            duration_ms=payload.duration_ms,
+        )
+    except NotInRoomError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+    except BardQueueFullError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+
+    await ws_hub.broadcast_channel(
+        ch_id,
+        member_ids,
+        "bard_state_updated",
+        {
+            "channel_id": str(ch_id),
+            "bard": bard_state,
+            "actor_user_id": str(user_id),
+        },
+    )
+    return BardStateResponse(channel_id=str(ch_id), bard=bard_state)
+
+
+@router.delete("/bard/queue/{item_id}", response_model=BardStateResponse)
+async def bard_remove_item(
+    channel_id: UUID,
+    item_id: str,
+    request: Request,
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> BardStateResponse:
+    """Remove an item from the Bard queue (queued-by, controller, or staff)."""
+    ensure_not_bot(auth, "Bots cannot control room Bard mode")
+    check_rate_limit(
+        request,
+        "bard_queue_delete",
+        limit=30,
+        window_seconds=60,
+        extra_key=str(auth.user.id),
+    )
+    channel = await _ensure_room_channel_access(db, channel_id, auth)
+    member_ids = await get_channel_member_ids(db, channel)
+    ch_id = channel.id
+    user_id = auth.user.id
+    is_staff = auth.role in STAFF_ROLES
+    await db.close()
+
+    room_state: RoomStateManager = request.app.state.room_state
+    ws_hub: AppWsHub = request.app.state.ws_hub
+    try:
+        bard_state = await room_state.bard_remove(
+            ch_id,
+            user_id,
+            item_id,
+            allow_mod_override=is_staff,
+        )
+    except NotInRoomError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+    except BardItemNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except PermissionError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(exc),
+        ) from exc
+
+    await ws_hub.broadcast_channel(
+        ch_id,
+        member_ids,
+        "bard_state_updated",
+        {
+            "channel_id": str(ch_id),
+            "bard": bard_state,
+            "actor_user_id": str(user_id),
+        },
+    )
+    return BardStateResponse(channel_id=str(ch_id), bard=bard_state)
+
+
+@router.put("/bard/transport", response_model=BardStateResponse)
+async def bard_transport(
+    channel_id: UUID,
+    payload: BardTransportRequest,
+    request: Request,
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> BardStateResponse:
+    """Control room Bard playback, enable/disable, or claim aux."""
+    ensure_not_bot(auth, "Bots cannot control room Bard mode")
+    check_rate_limit(
+        request,
+        "bard_transport",
+        limit=60,
+        window_seconds=60,
+        extra_key=str(auth.user.id),
+    )
+    channel = await _ensure_room_channel_access(db, channel_id, auth)
+    member_ids = await get_channel_member_ids(db, channel)
+    ch_id = channel.id
+    user_id = auth.user.id
+    is_staff = auth.role in STAFF_ROLES
+    await db.close()
+
+    room_state: RoomStateManager = request.app.state.room_state
+    ws_hub: AppWsHub = request.app.state.ws_hub
+    try:
+        bard_state = await room_state.bard_transport(
+            ch_id,
+            user_id,
+            payload.action,
+            position_ms=payload.position_ms,
+            queue_index=payload.queue_index,
+            allow_mod_override=is_staff,
+        )
+    except NotInRoomError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+    except PermissionError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(exc),
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+
+    await ws_hub.broadcast_channel(
+        ch_id,
+        member_ids,
+        "bard_state_updated",
+        {
+            "channel_id": str(ch_id),
+            "bard": bard_state,
+            "actor_user_id": str(user_id),
+        },
+    )
+    return BardStateResponse(channel_id=str(ch_id), bard=bard_state)
+
+
+@router.put("/cowatch/transport", response_model=CoWatchStateResponse)
+async def cowatch_transport(
+    channel_id: UUID,
+    payload: CoWatchTransportRequest,
+    request: Request,
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> CoWatchStateResponse:
+    """Start, stop, or control synchronized Co-Watch playback in a room."""
+    ensure_not_bot(auth, "Bots cannot control room Co-Watch")
+    check_rate_limit(
+        request,
+        "cowatch_transport",
+        limit=60,
+        window_seconds=60,
+        extra_key=str(auth.user.id),
+    )
+    channel = await _ensure_room_channel_access(db, channel_id, auth)
+    member_ids = await get_channel_member_ids(db, channel)
+    server_max_bitrate_kbps = await _load_server_max_bitrate_kbps(db)
+    ch_id = channel.id
+    user_id = auth.user.id
+    is_staff = auth.role in STAFF_ROLES
+    await db.close()
+
+    room_state: RoomStateManager = request.app.state.room_state
+    ws_hub: AppWsHub = request.app.state.ws_hub
+    try:
+        cowatch_state = await room_state.cowatch_transport(
+            ch_id,
+            user_id,
+            payload.action,
+            surface_id=payload.surface_id,
+            position_ms=payload.position_ms,
+            playback_rate=payload.playback_rate,
+            requested_bitrate_kbps=payload.requested_bitrate_kbps,
+            server_max_bitrate_kbps=server_max_bitrate_kbps,
+            allow_mod_override=is_staff,
+        )
+    except NotInRoomError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+    except (CoWatchConflictError, CoWatchNotActiveError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+    except PermissionError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(exc),
+        ) from exc
+
+    await ws_hub.broadcast_channel(
+        ch_id,
+        member_ids,
+        "cowatch_state_updated",
+        {
+            "channel_id": str(ch_id),
+            "cowatch": cowatch_state,
+            "actor_user_id": str(user_id),
+        },
+    )
+    return CoWatchStateResponse(channel_id=str(ch_id), cowatch=cowatch_state)
+
+
+@router.post("/cowatch/handoff", response_model=CoWatchStateResponse)
+async def cowatch_handoff(
+    channel_id: UUID,
+    payload: CoWatchHandoffRequest,
+    request: Request,
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> CoWatchStateResponse:
+    """Coordinate Co-Watch 'Pass the Remote' presenter handoff."""
+    ensure_not_bot(auth, "Bots cannot control room Co-Watch")
+    check_rate_limit(
+        request,
+        "cowatch_handoff",
+        limit=30,
+        window_seconds=60,
+        extra_key=str(auth.user.id),
+    )
+    channel = await _ensure_room_channel_access(db, channel_id, auth)
+    if payload.action == "offer":
+        if payload.target_user_id is None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="target_user_id is required for handoff offer",
+            )
+        target_user = await db.get(User, payload.target_user_id)
+        if target_user is None or target_user.status != "active" or target_user.is_banned:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Target user not found",
+            )
+        if target_user.is_bot:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Cannot hand off Co-Watch presenter role to a bot",
+            )
+
+    member_ids = await get_channel_member_ids(db, channel)
+    server_max_bitrate_kbps = await _load_server_max_bitrate_kbps(db)
+    ch_id = channel.id
+    user_id = auth.user.id
+    is_staff = auth.role in STAFF_ROLES
+    await db.close()
+
+    room_state: RoomStateManager = request.app.state.room_state
+    ws_hub: AppWsHub = request.app.state.ws_hub
+    try:
+        cowatch_state = await room_state.cowatch_handoff(
+            ch_id,
+            user_id,
+            payload.action,
+            target_user_id=payload.target_user_id,
+            server_max_bitrate_kbps=server_max_bitrate_kbps,
+            allow_mod_override=is_staff,
+        )
+    except (NotInRoomError, CoWatchNotActiveError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+    except PermissionError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(exc),
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+
+    await ws_hub.broadcast_channel(
+        ch_id,
+        member_ids,
+        "cowatch_state_updated",
+        {
+            "channel_id": str(ch_id),
+            "cowatch": cowatch_state,
+            "actor_user_id": str(user_id),
+        },
+    )
+    return CoWatchStateResponse(channel_id=str(ch_id), cowatch=cowatch_state)

@@ -22,6 +22,14 @@ DEFAULT_KICK_EXCLUSION_TTL_S = 900.0
 VALID_POSTURES = frozenset({"open", "listening", "heads_down"})
 MAX_BOOTH_ENVELOPES_PER_BATCH = 64
 MAX_BOOTH_ENVELOPES_STORED = 256
+MAX_BARD_QUEUE_ITEMS = 50
+DEFAULT_COWATCH_MAX_BITRATE_KBPS = 6000
+VALID_BARD_SOURCE_KINDS = frozenset({"jukebox", "local_stream"})
+VALID_BARD_ACTIONS = frozenset(
+    {"enable", "disable", "play", "pause", "seek", "next", "prev", "clear", "claim_aux"}
+)
+VALID_COWATCH_ACTIONS = frozenset({"start", "stop", "play", "pause", "seek"})
+VALID_COWATCH_HANDOFF_ACTIONS = frozenset({"offer", "accept", "decline", "cancel"})
 
 
 class SeatConflictError(Exception):
@@ -120,6 +128,117 @@ class BoothEnvelopeConflictError(Exception):
         self.booth_epoch = booth_epoch
         self.recipient_device_id = recipient_device_id
         super().__init__("booth_envelope_already_exists")
+
+
+class BardQueueFullError(Exception):
+    """Raised when enqueuing into a Bard queue already at ``MAX_BARD_QUEUE_ITEMS``."""
+
+    def __init__(self, max_items: int = MAX_BARD_QUEUE_ITEMS) -> None:
+        self.max_items = max_items
+        super().__init__(f"Bard queue is full ({max_items}/{max_items})")
+
+
+class BardItemNotFoundError(Exception):
+    """Raised when a requested Bard queue item ID does not exist."""
+
+    def __init__(self, item_id: str) -> None:
+        self.item_id = item_id
+        super().__init__(f"Bard queue item '{item_id}' not found")
+
+
+class CoWatchConflictError(Exception):
+    """Raised when starting Co-Watch while another active presenter holds it."""
+
+    def __init__(self, presenter_user_id: str) -> None:
+        self.presenter_user_id = presenter_user_id
+        super().__init__("Another presenter currently holds the Co-Watch session")
+
+
+class CoWatchNotActiveError(Exception):
+    """Raised when controlling or handing off an inactive Co-Watch session."""
+
+    def __init__(self, detail: str = "Co-Watch is not active") -> None:
+        super().__init__(detail)
+
+
+def _now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+@dataclass(slots=True)
+class BardQueueItem:
+    """Ephemeral in-memory Bard queue entry (zero plaintext filenames stored)."""
+
+    item_id: str
+    source_kind: str
+    jukebox_track_id: str | None
+    title_ciphertext: str | None
+    duration_ms: int
+    queued_by_user_id: str
+    queued_at_ms: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "item_id": self.item_id,
+            "source_kind": self.source_kind,
+            "jukebox_track_id": self.jukebox_track_id,
+            "title_ciphertext": self.title_ciphertext,
+            "duration_ms": self.duration_ms,
+            "queued_by_user_id": self.queued_by_user_id,
+            "queued_at_ms": self.queued_at_ms,
+        }
+
+
+@dataclass(slots=True)
+class BardModeState:
+    """Ephemeral in-memory room Bard (synchronized aux/jukebox) state."""
+
+    enabled: bool = False
+    controller_user_id: str | None = None
+    queue: list[BardQueueItem] = field(default_factory=list)
+    current_index: int = 0
+    playing: bool = False
+    position_ms: int = 0
+    updated_at_ms: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "enabled": self.enabled,
+            "controller_user_id": self.controller_user_id,
+            "queue": [item.to_dict() for item in self.queue],
+            "current_index": self.current_index,
+            "playing": self.playing,
+            "position_ms": self.position_ms,
+            "updated_at_ms": self.updated_at_ms,
+        }
+
+
+@dataclass(slots=True)
+class CoWatchState:
+    """Ephemeral in-memory room Co-Watch synchronization state."""
+
+    active: bool = False
+    presenter_user_id: str | None = None
+    surface_id: str | None = None
+    playing: bool = False
+    position_ms: int = 0
+    playback_rate: float = 1.0
+    max_bitrate_kbps: int = DEFAULT_COWATCH_MAX_BITRATE_KBPS
+    updated_at_ms: int = 0
+    pending_handoff_to_user_id: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "active": self.active,
+            "presenter_user_id": self.presenter_user_id,
+            "surface_id": self.surface_id,
+            "playing": self.playing,
+            "position_ms": self.position_ms,
+            "playback_rate": self.playback_rate,
+            "max_bitrate_kbps": self.max_bitrate_kbps,
+            "updated_at_ms": self.updated_at_ms,
+            "pending_handoff_to_user_id": self.pending_handoff_to_user_id,
+        }
 
 
 @dataclass(slots=True)
@@ -252,6 +371,8 @@ class RoomLeaveResult:
     stopped_stream: bool = False
     released_surface_id: str | None = None
     exited_booth: dict[str, Any] | None = None
+    bard_updated: dict[str, Any] | None = None
+    cowatch_updated: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -268,6 +389,8 @@ class RoomFinishedResult:
     released_surface_holders: dict[str, str] = field(default_factory=dict)
     removed_occupant_ids: list[str] = field(default_factory=list)
     cleared_booths: list[dict[str, Any]] = field(default_factory=list)
+    bard_updated: dict[str, Any] | None = None
+    cowatch_updated: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -340,6 +463,8 @@ class _ChannelRoom:
     booths: dict[str, BoothState] = field(default_factory=dict)
     pending_booth_exits: list[dict[str, Any]] = field(default_factory=list)
     pending_postures: dict[str, str] = field(default_factory=dict)
+    bard: BardModeState = field(default_factory=BardModeState)
+    cowatch: CoWatchState = field(default_factory=CoWatchState)
     channel_id: str = ""
 
 
@@ -564,6 +689,9 @@ class RoomStateManager:
                 or ukey in room.reservations
                 or ukey in room.streams
                 or room.toast_user_id == ukey
+                or room.bard.controller_user_id == ukey
+                or room.cowatch.presenter_user_id == ukey
+                or room.cowatch.pending_handoff_to_user_id == ukey
                 or any(holder == ukey for holder in room.seats.values())
                 or any(holder == ukey for holder in room.surface_bindings.values())
             ):
@@ -773,6 +901,24 @@ class RoomStateManager:
                 room.toast_expires_at = None
                 released_toast = True
 
+            now_ms = _now_ms()
+            bard_updated: dict[str, Any] | None = None
+            if room.bard.controller_user_id == ukey:
+                room.bard.controller_user_id = None
+                if room.bard.playing:
+                    room.bard.playing = False
+                room.bard.updated_at_ms = now_ms
+                bard_updated = room.bard.to_dict()
+
+            cowatch_updated: dict[str, Any] | None = None
+            if room.cowatch.presenter_user_id == ukey:
+                room.cowatch = CoWatchState(updated_at_ms=now_ms)
+                cowatch_updated = room.cowatch.to_dict()
+            elif room.cowatch.pending_handoff_to_user_id == ukey:
+                room.cowatch.pending_handoff_to_user_id = None
+                room.cowatch.updated_at_ms = now_ms
+                cowatch_updated = room.cowatch.to_dict()
+
             return RoomLeaveResult(
                 removed=had_occupant or had_reservation,
                 released_seat_id=released_seat_id,
@@ -782,6 +928,8 @@ class RoomStateManager:
                 stopped_stream=stopped_stream,
                 released_surface_id=released_surface_id,
                 exited_booth=exited_booth,
+                bard_updated=bard_updated,
+                cowatch_updated=cowatch_updated,
             )
 
     async def mark_room_finished(self, channel_id: str | UUID) -> RoomFinishedResult:
@@ -817,6 +965,26 @@ class RoomStateManager:
                     booth.envelopes.clear()
                     cleared_booths.append(booth.to_event_dict(ckey, "leave", ""))
 
+            now_ms = _now_ms()
+            bard_updated: dict[str, Any] | None = None
+            if (
+                room.bard.enabled
+                or room.bard.controller_user_id is not None
+                or room.bard.queue
+                or room.bard.playing
+            ):
+                room.bard = BardModeState(updated_at_ms=now_ms)
+                bard_updated = room.bard.to_dict()
+
+            cowatch_updated: dict[str, Any] | None = None
+            if (
+                room.cowatch.active
+                or room.cowatch.presenter_user_id is not None
+                or room.cowatch.pending_handoff_to_user_id is not None
+            ):
+                room.cowatch = CoWatchState(updated_at_ms=now_ms)
+                cowatch_updated = room.cowatch.to_dict()
+
             room.occupants.clear()
             room.reservations.clear()
             room.seats.clear()
@@ -846,6 +1014,8 @@ class RoomStateManager:
                 released_surface_holders=released_surface_holders,
                 removed_occupant_ids=removed_occupants,
                 cleared_booths=cleared_booths,
+                bard_updated=bard_updated,
+                cowatch_updated=cowatch_updated,
             )
 
     async def prune_idle_rooms(self) -> int:
@@ -880,6 +1050,8 @@ class RoomStateManager:
                     room.pending_postures.clear()
                     room.toast_user_id = None
                     room.toast_expires_at = None
+                    room.bard = BardModeState()
+                    room.cowatch = CoWatchState()
                     self._rooms.pop(ckey, None)
                     if self._locks.get(ckey) is lock:
                         self._locks.pop(ckey, None)
@@ -1460,6 +1632,379 @@ class RoomStateManager:
 
             return SurfaceUnbindResult(unbound=True, previous_user_id=holder)
 
+    async def get_media_sync_snapshot(self, channel_id: str | UUID) -> dict[str, Any]:
+        """Return current ephemeral ``{bard, cowatch}`` state for ``channel_id``."""
+        ckey = _norm_id(channel_id)
+        async with self._lock_for(ckey):
+            room = self._rooms.get(ckey)
+            if room is None:
+                return {
+                    "bard": BardModeState().to_dict(),
+                    "cowatch": CoWatchState().to_dict(),
+                }
+            self._prune_expired_reservations(room, self._clock())
+            return {
+                "bard": room.bard.to_dict(),
+                "cowatch": room.cowatch.to_dict(),
+            }
+
+    async def bard_enqueue(
+        self,
+        channel_id: str | UUID,
+        user_id: str | UUID,
+        *,
+        source_kind: str,
+        jukebox_track_id: str | UUID | None = None,
+        title_ciphertext: str | None = None,
+        duration_ms: int = 0,
+    ) -> dict[str, Any]:
+        """Append an opaque track reference to the channel's in-memory Bard queue."""
+        if source_kind not in VALID_BARD_SOURCE_KINDS:
+            raise ValueError(f"Invalid source_kind '{source_kind}'")
+        ckey = _norm_id(channel_id)
+        ukey = _norm_id(user_id)
+        async with self._lock_for(ckey):
+            room = self._rooms.get(ckey)
+            if room is None:
+                raise NotInRoomError(ukey)
+            self._prune_expired_reservations(room, self._clock())
+            if ukey not in room.occupants and ukey not in room.reservations:
+                raise NotInRoomError(ukey)
+            if len(room.bard.queue) >= MAX_BARD_QUEUE_ITEMS:
+                raise BardQueueFullError(MAX_BARD_QUEUE_ITEMS)
+            from uuid import uuid4
+
+            now_ms = _now_ms()
+            item = BardQueueItem(
+                item_id=str(uuid4()),
+                source_kind=source_kind,
+                jukebox_track_id=_norm_id(jukebox_track_id) if jukebox_track_id else None,
+                title_ciphertext=title_ciphertext,
+                duration_ms=max(0, int(duration_ms)),
+                queued_by_user_id=ukey,
+                queued_at_ms=now_ms,
+            )
+            room.bard.queue.append(item)
+            room.bard.updated_at_ms = now_ms
+            return room.bard.to_dict()
+
+    async def bard_remove(
+        self,
+        channel_id: str | UUID,
+        user_id: str | UUID,
+        item_id: str | UUID,
+        *,
+        allow_mod_override: bool = False,
+    ) -> dict[str, Any]:
+        """Remove an item from the Bard queue (queued-by, controller, or staff)."""
+        ckey = _norm_id(channel_id)
+        ukey = _norm_id(user_id)
+        target_item_id = _norm_id(item_id)
+        async with self._lock_for(ckey):
+            room = self._rooms.get(ckey)
+            if room is None:
+                if allow_mod_override:
+                    raise BardItemNotFoundError(target_item_id)
+                raise NotInRoomError(ukey)
+            self._prune_expired_reservations(room, self._clock())
+            if (
+                not allow_mod_override
+                and ukey not in room.occupants
+                and ukey not in room.reservations
+            ):
+                raise NotInRoomError(ukey)
+
+            idx: int | None = None
+            for i, entry in enumerate(room.bard.queue):
+                if entry.item_id == target_item_id:
+                    idx = i
+                    break
+            if idx is None:
+                raise BardItemNotFoundError(target_item_id)
+
+            entry = room.bard.queue[idx]
+            if (
+                entry.queued_by_user_id != ukey
+                and room.bard.controller_user_id != ukey
+                and not allow_mod_override
+            ):
+                raise PermissionError(
+                    "Only the item creator, Bard controller, or staff may remove this item"
+                )
+
+            room.bard.queue.pop(idx)
+            if not room.bard.queue:
+                room.bard.current_index = 0
+                room.bard.playing = False
+                room.bard.position_ms = 0
+            elif idx < room.bard.current_index:
+                room.bard.current_index -= 1
+            elif idx == room.bard.current_index:
+                room.bard.position_ms = 0
+                if room.bard.current_index >= len(room.bard.queue):
+                    room.bard.current_index = len(room.bard.queue) - 1
+                    room.bard.playing = False
+            room.bard.updated_at_ms = _now_ms()
+            return room.bard.to_dict()
+
+    async def bard_transport(
+        self,
+        channel_id: str | UUID,
+        user_id: str | UUID,
+        action: str,
+        *,
+        position_ms: int | None = None,
+        queue_index: int | None = None,
+        allow_mod_override: bool = False,
+    ) -> dict[str, Any]:
+        """Apply an authoritative Bard playback/control transition."""
+        if action not in VALID_BARD_ACTIONS:
+            raise ValueError(f"Invalid Bard transport action '{action}'")
+        ckey = _norm_id(channel_id)
+        ukey = _norm_id(user_id)
+        async with self._lock_for(ckey):
+            room = self._rooms.get(ckey)
+            if room is None:
+                raise NotInRoomError(ukey)
+            self._prune_expired_reservations(room, self._clock())
+            if ukey not in room.occupants and ukey not in room.reservations:
+                raise NotInRoomError(ukey)
+
+            bard = room.bard
+            now_ms = _now_ms()
+
+            if action == "claim_aux":
+                bard.enabled = True
+                bard.controller_user_id = ukey
+                bard.updated_at_ms = now_ms
+                return bard.to_dict()
+
+            if action == "enable":
+                bard.enabled = True
+                if bard.controller_user_id is None:
+                    bard.controller_user_id = ukey
+                bard.updated_at_ms = now_ms
+                return bard.to_dict()
+
+            if (
+                bard.controller_user_id is not None
+                and bard.controller_user_id != ukey
+                and not allow_mod_override
+            ):
+                raise PermissionError(
+                    "Only the Bard controller or staff may control playback"
+                )
+
+            if action == "disable":
+                bard.enabled = False
+                bard.playing = False
+                bard.controller_user_id = None
+            elif action == "play":
+                bard.enabled = True
+                if bard.controller_user_id is None:
+                    bard.controller_user_id = ukey
+                if queue_index is not None:
+                    if not bard.queue:
+                        raise ValueError("Cannot select queue_index on an empty queue")
+                    if queue_index < 0 or queue_index >= len(bard.queue):
+                        raise ValueError("queue_index out of range")
+                    bard.current_index = queue_index
+                    bard.position_ms = 0
+                if position_ms is not None:
+                    cur_dur = (
+                        bard.queue[bard.current_index].duration_ms
+                        if 0 <= bard.current_index < len(bard.queue)
+                        else 0
+                    )
+                    pos = max(0, int(position_ms))
+                    bard.position_ms = min(pos, cur_dur) if cur_dur > 0 else pos
+                bard.playing = bool(bard.queue)
+            elif action == "pause":
+                bard.playing = False
+                if position_ms is not None:
+                    bard.position_ms = max(0, int(position_ms))
+            elif action == "seek":
+                if position_ms is None:
+                    raise ValueError("position_ms is required for seek")
+                pos = max(0, int(position_ms))
+                if 0 <= bard.current_index < len(bard.queue):
+                    cur_dur = bard.queue[bard.current_index].duration_ms
+                    if cur_dur > 0:
+                        pos = min(pos, cur_dur)
+                bard.position_ms = pos
+            elif action == "next":
+                if bard.queue:
+                    bard.current_index = (bard.current_index + 1) % len(bard.queue)
+                    bard.position_ms = 0
+                else:
+                    bard.current_index = 0
+                    bard.position_ms = 0
+                    bard.playing = False
+            elif action == "prev":
+                if bard.queue:
+                    bard.current_index = (bard.current_index - 1) % len(bard.queue)
+                    bard.position_ms = 0
+                else:
+                    bard.current_index = 0
+                    bard.position_ms = 0
+                    bard.playing = False
+            elif action == "clear":
+                bard.queue.clear()
+                bard.current_index = 0
+                bard.position_ms = 0
+                bard.playing = False
+
+            bard.updated_at_ms = now_ms
+            return bard.to_dict()
+
+    async def cowatch_transport(
+        self,
+        channel_id: str | UUID,
+        user_id: str | UUID,
+        action: str,
+        *,
+        surface_id: str | None = "Screen_main",
+        position_ms: int | None = None,
+        playback_rate: float | None = None,
+        requested_bitrate_kbps: int | None = None,
+        server_max_bitrate_kbps: int = DEFAULT_COWATCH_MAX_BITRATE_KBPS,
+        allow_mod_override: bool = False,
+    ) -> dict[str, Any]:
+        """Apply an authoritative Co-Watch session/transport transition."""
+        if action not in VALID_COWATCH_ACTIONS:
+            raise ValueError(f"Invalid Co-Watch transport action '{action}'")
+        ckey = _norm_id(channel_id)
+        ukey = _norm_id(user_id)
+        server_cap = max(250, int(server_max_bitrate_kbps))
+        async with self._lock_for(ckey):
+            room = self._rooms.get(ckey)
+            if room is None:
+                raise NotInRoomError(ukey)
+            self._prune_expired_reservations(room, self._clock())
+            if ukey not in room.occupants and ukey not in room.reservations:
+                raise NotInRoomError(ukey)
+
+            cw = room.cowatch
+            now_ms = _now_ms()
+
+            if action == "start":
+                if cw.active and cw.presenter_user_id not in (None, ukey):
+                    raise CoWatchConflictError(cw.presenter_user_id or "")
+                eff_bitrate = (
+                    min(max(250, int(requested_bitrate_kbps)), server_cap)
+                    if requested_bitrate_kbps is not None
+                    else server_cap
+                )
+                cw.active = True
+                cw.presenter_user_id = ukey
+                cw.surface_id = (surface_id or "Screen_main").strip() or "Screen_main"
+                cw.playing = False
+                cw.position_ms = max(0, int(position_ms)) if position_ms is not None else 0
+                cw.playback_rate = float(playback_rate) if playback_rate is not None else 1.0
+                cw.max_bitrate_kbps = eff_bitrate
+                cw.pending_handoff_to_user_id = None
+                cw.updated_at_ms = now_ms
+                return cw.to_dict()
+
+            if action == "stop":
+                if (
+                    cw.active
+                    and cw.presenter_user_id not in (None, ukey)
+                    and not allow_mod_override
+                ):
+                    raise PermissionError("Only the active presenter or staff can stop Co-Watch")
+                room.cowatch = CoWatchState(max_bitrate_kbps=server_cap, updated_at_ms=now_ms)
+                return room.cowatch.to_dict()
+
+            if not cw.active:
+                raise CoWatchNotActiveError("Co-Watch is not active")
+            if cw.presenter_user_id != ukey:
+                raise PermissionError("Only the active presenter can control Co-Watch playback")
+
+            if position_ms is not None:
+                cw.position_ms = max(0, int(position_ms))
+            if playback_rate is not None:
+                cw.playback_rate = float(playback_rate)
+            if requested_bitrate_kbps is not None:
+                cw.max_bitrate_kbps = min(max(250, int(requested_bitrate_kbps)), server_cap)
+            else:
+                cw.max_bitrate_kbps = min(cw.max_bitrate_kbps, server_cap)
+
+            if action == "play":
+                cw.playing = True
+            elif action == "pause":
+                cw.playing = False
+
+            cw.updated_at_ms = now_ms
+            return cw.to_dict()
+
+    async def cowatch_handoff(
+        self,
+        channel_id: str | UUID,
+        user_id: str | UUID,
+        action: str,
+        *,
+        target_user_id: str | UUID | None = None,
+        server_max_bitrate_kbps: int = DEFAULT_COWATCH_MAX_BITRATE_KBPS,
+        allow_mod_override: bool = False,
+    ) -> dict[str, Any]:
+        """Execute a Co-Watch 'Pass the Remote' handoff transition."""
+        if action not in VALID_COWATCH_HANDOFF_ACTIONS:
+            raise ValueError(f"Invalid Co-Watch handoff action '{action}'")
+        ckey = _norm_id(channel_id)
+        ukey = _norm_id(user_id)
+        server_cap = max(250, int(server_max_bitrate_kbps))
+        async with self._lock_for(ckey):
+            room = self._rooms.get(ckey)
+            if room is None:
+                raise NotInRoomError(ukey)
+            self._prune_expired_reservations(room, self._clock())
+            if ukey not in room.occupants and ukey not in room.reservations:
+                raise NotInRoomError(ukey)
+
+            cw = room.cowatch
+            if not cw.active:
+                raise CoWatchNotActiveError("Co-Watch is not active")
+
+            now_ms = _now_ms()
+            if action == "offer":
+                if cw.presenter_user_id != ukey and not allow_mod_override:
+                    raise PermissionError("Only the active presenter or staff can offer handoff")
+                if target_user_id is None:
+                    raise ValueError("target_user_id is required for offer")
+                tkey = _norm_id(target_user_id)
+                if tkey == cw.presenter_user_id:
+                    raise ValueError("Target user is already the active presenter")
+                if tkey not in room.occupants and tkey not in room.reservations:
+                    raise NotInRoomError(tkey)
+                cw.pending_handoff_to_user_id = tkey
+                cw.updated_at_ms = now_ms
+                return cw.to_dict()
+
+            if action == "accept":
+                if cw.pending_handoff_to_user_id != ukey:
+                    raise PermissionError("No pending Co-Watch handoff offer for caller")
+                cw.presenter_user_id = ukey
+                cw.pending_handoff_to_user_id = None
+                cw.playing = False
+                cw.max_bitrate_kbps = min(cw.max_bitrate_kbps, server_cap)
+                cw.updated_at_ms = now_ms
+                return cw.to_dict()
+
+            if action == "decline":
+                if cw.pending_handoff_to_user_id != ukey and not allow_mod_override:
+                    raise PermissionError("No pending Co-Watch handoff offer for caller")
+                cw.pending_handoff_to_user_id = None
+                cw.updated_at_ms = now_ms
+                return cw.to_dict()
+
+            # action == "cancel"
+            if cw.presenter_user_id != ukey and not allow_mod_override:
+                raise PermissionError("Only the active presenter or staff can cancel handoff")
+            cw.pending_handoff_to_user_id = None
+            cw.updated_at_ms = now_ms
+            return cw.to_dict()
+
     async def snapshot(
         self,
         channel_id: str | UUID,
@@ -1484,6 +2029,8 @@ class RoomStateManager:
                     "surface_bindings": {},
                     "toast_user_id": None,
                     "toast": None,
+                    "bard": BardModeState().to_dict(),
+                    "cowatch": CoWatchState().to_dict(),
                 }
 
             self._prune_expired_reservations(room, self._clock())
@@ -1532,4 +2079,6 @@ class RoomStateManager:
                 "surface_bindings": dict(room.surface_bindings),
                 "toast_user_id": room.toast_user_id,
                 "toast": toast_obj,
+                "bard": room.bard.to_dict(),
+                "cowatch": room.cowatch.to_dict(),
             }
