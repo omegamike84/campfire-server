@@ -1,10 +1,10 @@
-# Campfire Protocol Specification — v0.11 (Phase 9 Discovery Graph & Phase 9.1 Hardening)
+# Campfire Protocol Specification — v0.12 (Phase 9.8 DM Calling, Federated DM Attachments & P2P File Transfer)
 
-> **Status:** Draft v0.11 (Phase 9: "The Campsite" Discovery Graph, PQ Server Cards, 1–2 Hop Gossip & Opt-In Nexus Directory / Zero-PII Telemetry; updated with Phase 9.1 Pagination, Guest Scope & Rate-Limit Clarifications)  
+> **Status:** Draft v0.12 (Phase 9.8: LiveKit DM Calling for 1:1/Group/Federated DMs, Blind Proxied Federated DM Attachments, and Ephemeral PQ-Signed `campfire-p2p-file-v1` Signaling)  
 > **Suite Version:** `mlkem768-mldsa65-aes256gcm-v1`  
 > **Transport Baseline:** TLS 1.3 with Post-Quantum Hybrid Key Exchange (`X25519MLKEM768`)
 
-This document defines the public wire contract between `campfire-server` and native clients (`campfire-client` or compatible third-party clients/bots) for Phase 0, Phase 1, Phase 2, Phase 3 Wave 1, Phase 5, Phase 5.1, Phase 5.5, Phase 6 Wave 1, Phase 7 Wave 1, Phase 8, Phase 9, and Phase 9.1. All byte layouts, domain-separation labels, and HTTP/WebSocket schemas in this spec are normative and verified by cross-language test vectors in `tests/vectors/pqc_v1_vectors.json`.
+This document defines the public wire contract between `campfire-server` and native clients (`campfire-client` or compatible third-party clients/bots) for Phase 0, Phase 1, Phase 2, Phase 3 Wave 1, Phase 5, Phase 5.1, Phase 5.5, Phase 6 Wave 1, Phase 7 Wave 1, Phase 8, Phase 9, Phase 9.1, and Phase 9.8. All byte layouts, domain-separation labels, and HTTP/WebSocket schemas in this spec are normative and verified by cross-language test vectors in `tests/vectors/pqc_v1_vectors.json`.
 
 ---
 
@@ -1362,3 +1362,70 @@ All Phase 9.1 wire additions are backwards-compatible with existing Phase 1–9 
 * **Argon2id Queue Backpressure:** Server-side `Argon2id` hashing runs on an isolated 2-worker executor with bounded in-flight queueing (`8` slots), returning `503 Service Unavailable` with `Retry-After: 2` under burst load without blocking `ML-DSA-65`/`Ed25519` verification.
 * **Bot Access & Custom Room Guards:** `GET /api/v1/federation/directory` rejects bot tokens (`ensure_not_bot`). Custom room manifest uploads verify `manifest["scene_id"] == payload.scene_id` (when present) before PQ signature verification.
 * **Web / Edge CSP:** `Caddyfile` and `Caddyfile.dev` serve `connect-src 'self' https: wss:` and `frame-ancestors 'none'` on `/` so cross-origin Phase 8 Portals and Phase 9 Nexus relays are permitted by browsers.
+
+---
+
+## 13. Phase 9.8 — DM Calling, Federated DM Attachments & `campfire-p2p-file-v1`
+
+New server capabilities advertised in `GET /api/v1/info`:
+* `"dm_calling_v1"`
+* `"federated_dm_attachments_v1"`
+* `"p2p_file_transfer_v1"`
+
+### 13.1 DM Calling (1:1 Local, Group DM & Federated 1:1)
+
+All `/api/v1/dms/{dm_id}/call/*` endpoints require non-bot, non-guest local users who are active `DmParticipant` members (zero admin override) and not blocked (`ensure_dm_not_blocked` for 1:1 DMs).
+
+| Method & Path | Request | Response / Behavior |
+| --- | --- | --- |
+| `GET /api/v1/dms/{dm_id}/call` | — | `DmCallStatePublic \| null` |
+| `POST /api/v1/dms/{dm_id}/call/ring` | `{ call_type: "audio" \| "video" }` | `409` if already ringing/active. Creates in-memory `DmCall` (`ring_timeout` default `40s`, clamped `15..60s`). On federated 1:1 DM, verifies `federation_enabled`, `check_dm_domain_allowed`, active `peered` status, upserts `FederatedGuestGrant(remote_peer.id, dm_id)` (`min_epoch = current_key_epoch`, TTL `3600s`), and sends PQ-signed S2S `POST /api/v1/federation/dm/call/signal` (`action="ring"`). Rolls back call & grant and returns `502` on S2S failure. Emits WS `dm_call_ring`. |
+| `POST /api/v1/dms/{dm_id}/call/accept` | `{ call_id: UUID }` | Promotes caller to `accepted_user_ids` / `status="active"`, emits WS `dm_call_accept`. On remote-hosted federated call, verifies active device key, sends S2S `action="accept"`, mints scoped `cfp1` Guest Passport (`aud=host_domain`, `channel_id=dm_id`, TTL `300s`), and returns `{ call, federated_join: { host_domain, host_api_base_url, passport, dm_id } }`. |
+| `POST /api/v1/dms/{dm_id}/call/decline` | `{ call_id: UUID, reason?: str }` | Emits WS `dm_call_decline`. Ends call on 1:1 DM or when `< 2` remain (evicts LiveKit + `room_state`, revokes DM `FederatedGuestGrant`, emits `dm_call_end` with `reason="declined"`). Relays S2S `action="decline"` if federated. |
+| `POST /api/v1/dms/{dm_id}/call/end` | `{ call_id?: UUID }` | Ends call on 1:1 DM, initiator cancel while ringing, or `< 2` remaining (evicts LiveKit + `room_state`, revokes DM `FederatedGuestGrant`, emits `dm_call_end`, relays S2S `action="end"`). In Group DM with `>= 2` remaining, removes only caller and emits `dm_call_end` with `ended: false`. |
+
+**Room Join / Stream Guard Lifted for Active Calls:**
+* `POST /api/v1/channels/{dm_id}/join` returns **`400`** when NO ringing or active call exists on `dm_id`.
+* When a ringing or active call exists, invited `DmParticipant`s (including remote guests with active `FederatedGuestGrant` for `dm_id` and matching JWT `gch` claim) receive a 10-minute LiveKit JWT (`max_participants = 2` for 1:1 DM, `min(max_occupants, 16)` for Group DM). Ringing invitees are promoted to `accepted_user_ids` on join.
+* `POST /api/v1/channels/{dm_id}/streams/start` and `/streams/stop` are allowed on active DM calls. `/seats/*` and `/toast` remain strictly `campfire`-only (`422`).
+* Background reaper runs every `5s`, expiring stale ringing calls and emitting `dm_call_timeout` + `dm_call_end` (`reason="timeout"`), revoking grants, evicting LiveKit, and sending best-effort S2S `action="timeout"`.
+* `block_user()` terminates any active/ringing 1:1 DM call (`reason="blocked"`), evicts LiveKit, marks `cek_rotation_pending=true`, emits `cek_rotation_required`, revokes DM `FederatedGuestGrant`, and sends best-effort S2S `action="end"`.
+* `remove_group_dm_member()` evicts the removed member from any active/ringing Group DM call + LiveKit (ending the call with `reason="member_removed"` if `< 2` remain).
+* When DM `room_state` occupant count drops to `0` on `/leave` or LiveKit `participant_left` webhook while `status != "ringing"`, the call auto-closes with `dm_call_end` (`reason="empty"`).
+
+**WebSocket Events:**
+* `dm_call_ring`, `dm_call_accept`, `dm_call_decline`, `dm_call_end`, `dm_call_timeout` (all carry `DmCallStatePublic` fields plus `actor_id`/`reason`/`ended` where applicable).
+* `dm_p2p_signal` (ephemeral, never stored in DB).
+
+### 13.2 Federated DM Encrypted Attachments
+
+* **Zero-Plaintext Metadata:** Outbox payloads to `POST /api/v1/federation/dm/deliver` carry an optional `attachments` list (max 10 items) containing strictly `{ "attachment_id": "<uuid>", "ciphertext_byte_size": int, "has_preview": bool }` — **never** filenames, MIME types, or file keys.
+* **Non-Transitive Reference Rows:** Recipient server stores local `Attachment` rows with `storage_uuid_path=""`, `origin_domain=from_domain`, `origin_has_preview=has_preview`.
+* **Blinded S2S Proxy Download:**
+  * `GET /api/v1/federation/dm/{dm_id}/attachments/{attachment_id}` and `/preview`: PQ-signed S2S endpoints serving origin-hosted opaque `.enc` / `.preview.enc` blobs (`origin_domain IS NULL` enforced to prevent transitive re-proxying, `nosniff`, `CSP: default-src 'none'`).
+  * `GET /api/v1/attachments/{attachment_id}` and `/preview`: when `origin_domain IS NOT NULL`, recipient server enforces `DmParticipant`, `ensure_dm_not_blocked`, `federation_enabled`, `check_dm_domain_allowed`, fetches the opaque ciphertext via `signed_s2s_call` (never leaking the recipient's IP to the origin server), and returns `application/octet-stream` with security headers.
+
+### 13.3 Normative `campfire-p2p-file-v1` Wire Spec
+
+* **Domain Separation & AAD:**
+  * `P2P_SIG_DOMAIN = b"campfire-p2p-sig-v1|"`
+  * `aad = b"campfire-p2p-signal-v1|" + dm_id_lower + b"|" + transfer_id_lower + b"|" + sender_user_id_lower + b"|" + str(epoch).encode("ascii")`
+  * Hybrid `Ed25519 + ML-DSA-65` `sender_sig` (3373 bytes) signs `aad + b"|" + nonce (12 B) + ciphertext (16..32768 B)` under `P2P_SIG_DOMAIN`.
+* **Signaling Relay (`POST /api/v1/dms/{dm_id}/p2p-signal`, rate limit `120/min/user`):**
+  * Accepts `transfer_id`, `target_user_id`, optional `target_device_id`, `signal_type` (`"offer" | "accept" | "decline" | "cancel" | "sdp_offer" | "sdp_answer" | "ice_candidate"`), `epoch >= 1`, `sender_device_id`, `nonce`, `ciphertext`, `sender_sig`.
+  * Enforces both users are `DmParticipant`s of `dm_id`, have an **`accepted` friendship**, and are **not blocked** (`403` otherwise).
+  * Ephemeral only — **never persisted to DB**.
+  * Delivered locally via WS `dm_p2p_signal` (optionally scoped to `target_device_id`). For remote peers, forwarded via PQ-signed S2S `POST /api/v1/federation/dm/p2p/signal` where the target server re-verifies S2S auth, accepted friendship, and Hybrid PQ `sender_sig`.
+* **Optional ICE Configuration (`GET /api/v1/p2p/ice-servers`):**
+  * Auth required (non-bot, non-guest). Returns `{ "ice_servers": [] }` by default (zero third-party STUN leaks when `CAMPFIRE_P2P_STUN_URLS` and `CAMPFIRE_P2P_TURN_URLS` are empty).
+  * When `CAMPFIRE_P2P_TURN_URLS` and `CAMPFIRE_P2P_TURN_SECRET` are configured, returns coturn REST HMAC-SHA1 time-limited credentials (`username = "<unix_exp>:<user_id>"`, `credential = base64(HMAC-SHA1(secret, username))`, TTL `CAMPFIRE_P2P_TURN_TTL_SECONDS`).
+
+### 13.4 New S2S Endpoints Summary
+
+| Method & Path | Auth | Purpose |
+| --- | --- | --- |
+| `GET /api/v1/federation/dm/{dm_id}/attachments/{attachment_id}` | S2S signed | Stream origin-hosted opaque `.enc` DM attachment blob (non-transitive). |
+| `GET /api/v1/federation/dm/{dm_id}/attachments/{attachment_id}/preview` | S2S signed | Stream origin-hosted opaque `.preview.enc` DM attachment preview. |
+| `POST /api/v1/federation/dm/call/signal` | S2S signed | Relay federated 1:1 DM call signals (`ring`, `accept`, `decline`, `end`, `timeout`). |
+| `POST /api/v1/federation/dm/p2p/signal` | S2S signed | Relay ephemeral PQ-signed `campfire-p2p-file-v1` signaling frame (friends only). |
+| `POST /api/v1/federation/guest/exchange` | Guest Passport `cfp1` | Extended to issue `gch = dm_id` scoped guest JWT for an active federated DM call with active `FederatedGuestGrant`. |

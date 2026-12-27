@@ -18,6 +18,7 @@ from campfire_server.config import Settings
 from campfire_server.db.models import (
     Channel,
     ChannelMember,
+    DmParticipant,
     DmThread,
     Friendship,
     User,
@@ -815,13 +816,83 @@ async def block_user(
     )
     target_had_non_blocked = (target_del.rowcount or 0) > 0
 
+    # Find any 1:1 DM threads shared by caller and blocked target to terminate active calls.
+    shared_dm_rows = (
+        await db.execute(
+            select(Channel)
+            .join(DmThread, DmThread.id == Channel.id)
+            .join(DmParticipant, DmParticipant.dm_thread_id == DmThread.id)
+            .where(
+                DmThread.is_group.is_(False),
+                DmParticipant.user_id == auth.user.id,
+                DmThread.id.in_(
+                    select(DmParticipant.dm_thread_id).where(
+                        DmParticipant.user_id == target.id
+                    )
+                ),
+            )
+        )
+    ).scalars().all()
+    dm_calls_mgr = getattr(request.app.state, "dm_calls", None)
+    blocked_call_rotations: list[tuple[UUID, int, bool, str, str, str]] = []
+    if dm_calls_mgr is not None:
+        caller_handle = format_user_handle(auth.user)
+        for dm_ch in shared_dm_rows:
+            if dm_calls_mgr.get_call(dm_ch.id) is not None:
+                dm_ch.cek_rotation_pending = True
+                blocked_call_rotations.append(
+                    (
+                        dm_ch.id,
+                        int(dm_ch.current_key_epoch),
+                        bool(target.is_remote),
+                        target.home_domain.strip().lower(),
+                        caller_handle,
+                        effective_username(target).lower(),
+                    )
+                )
+
     await db.commit()
     await db.refresh(caller_row)
 
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
     caller_pub = _build_friendship_public(caller_row, target, ws_hub)
     caller_id = auth.user.id
+    target_id = target.id
+    target_is_remote = bool(target.is_remote)
     await db.close()
+
+    if blocked_call_rotations and dm_calls_mgr is not None:
+        from campfire_server.routers.dm_calls import cleanup_ended_dm_call
+
+        session_factory = getattr(request.app.state, "db_session_factory", None)
+        local_ids = [caller_id] if target_is_remote else [caller_id, target_id]
+        for dm_id, cur_epoch, is_rem, rem_dom, from_h, to_u in blocked_call_rotations:
+            ended_call = await dm_calls_mgr.force_end_call(dm_id)
+            if ended_call is not None:
+                await cleanup_ended_dm_call(
+                    request.app.state,
+                    session_factory,
+                    ended_call,
+                    local_user_ids=local_ids,
+                    remote_peer_info=(rem_dom, from_h, to_u) if is_rem else None,
+                    reason="blocked",
+                    actor_id=caller_id,
+                    notify_remote=is_rem,
+                )
+            if ws_hub is not None:
+                await ws_hub.broadcast_channel(
+                    dm_id,
+                    {str(uid).lower() for uid in local_ids},
+                    "cek_rotation_required",
+                    {
+                        "channel_id": str(dm_id),
+                        "current_epoch": cur_epoch,
+                        "next_epoch": cur_epoch + 1,
+                        "reason": "user_blocked",
+                        "excluded_user_id": str(target_id),
+                        "excluded_device_id": None,
+                    },
+                )
 
     if ws_hub is not None:
         await ws_hub.send_to_user(
@@ -829,7 +900,7 @@ async def block_user(
         )
         if target_had_non_blocked:
             await ws_hub.send_to_user(
-                target.id,
+                target_id,
                 "friend_removed",
                 {"peer_user_id": str(caller_id)},
             )

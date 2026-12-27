@@ -137,6 +137,7 @@ class AttachmentSummary(BaseModel):
     attachment_id: UUID
     ciphertext_byte_size: int
     has_preview: bool
+    origin_domain: str | None = None
 
 
 class AccountDeleteRequest(BaseModel):

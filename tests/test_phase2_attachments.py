@@ -511,6 +511,7 @@ def test_attachment_streaming_upload_preview_roundtrip_and_zero_plaintext(tmp_pa
                     "attachment_id": att_id,
                     "ciphertext_byte_size": len(blob_ct) + len(prev_ct_v2),
                     "has_preview": True,
+                    "origin_domain": None,
                 }
             ]
 

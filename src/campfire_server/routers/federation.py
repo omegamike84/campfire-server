@@ -19,6 +19,7 @@ from typing import Annotated, Any, Literal
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import delete, select, update
 from sqlalchemy.exc import IntegrityError
@@ -26,6 +27,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from campfire_server.config import Settings
 from campfire_server.db.models import (
+    Attachment,
     Channel,
     ChannelFederationPeer,
     ChannelKeyEnvelope,
@@ -81,14 +83,21 @@ from campfire_server.pqc import (
     HYBRID_KEM_CT_LEN,
     HYBRID_SIG_LEN,
     MSG_SIG_DOMAIN,
+    P2P_SIG_DOMAIN,
     PQC_SUITE_VERSION,
     build_cek_envelope_aad,
     build_message_aad,
+    build_p2p_signal_aad,
     sig_verify_async,
+)
+from campfire_server.rooms.dm_calls import (
+    DmCallConflictError,
+    DmCallManager,
+    DmCallNotFoundError,
 )
 from campfire_server.rooms.livekit_service import LiveKitServiceProtocol, build_room_name
 from campfire_server.rooms.state import RoomStateManager
-from campfire_server.routers.friends import format_handle, parse_canonical_handle
+from campfire_server.routers.friends import format_handle, is_pair_blocked, parse_canonical_handle
 from campfire_server.routers.schemas import MessageType, UserPublic
 from campfire_server.security.deps import (
     AuthContext,
@@ -120,6 +129,12 @@ _MAX_CIPHERTEXT_BYTES = 64 * 1024
 _MIN_WRAPPED_CEK_BYTES = AES256GCM_NONCE_LEN + AES256GCM_TAG_LEN
 _MAX_WRAPPED_CEK_BYTES = 256
 _MAX_FEDERATED_EPOCH_JUMP = 16
+_MAX_FEDERATED_ATTACHMENTS = 10
+_MAX_FEDERATED_ATTACHMENT_BYTES = 60 * 1024 * 1024
+_MAX_P2P_CIPHERTEXT_BYTES = 32 * 1024
+_VALID_P2P_SIGNAL_TYPES = frozenset(
+    {"offer", "accept", "decline", "cancel", "sdp_offer", "sdp_answer", "ice_candidate"}
+)
 
 
 def _parse_required_uuid(body: dict[str, Any], field_name: str) -> UUID:
@@ -1095,6 +1110,43 @@ async def s2s_deliver_dm(
             detail="Invalid hybrid sender_sig over federated DM message",
         )
 
+    # Validate optional federated attachment metadata (zero filename, MIME, or file keys).
+    raw_attachments = body.get("attachments")
+    validated_attachments: list[tuple[UUID, int, bool]] = []
+    if raw_attachments is not None:
+        if not isinstance(raw_attachments, list):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="attachments must be a list",
+            )
+        if len(raw_attachments) > _MAX_FEDERATED_ATTACHMENTS:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"At most {_MAX_FEDERATED_ATTACHMENTS} attachments allowed per message",
+            )
+        seen_att_ids: set[UUID] = set()
+        for item in raw_attachments:
+            if not isinstance(item, dict):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Each attachment entry must be an object",
+                )
+            att_id = _parse_required_uuid(item, "attachment_id")
+            if att_id in seen_att_ids:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Duplicate attachment_id in federated DM message",
+                )
+            seen_att_ids.add(att_id)
+            att_size = _parse_required_int(item, "ciphertext_byte_size")
+            if att_size < 1 or att_size > _MAX_FEDERATED_ATTACHMENT_BYTES:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Federated attachment ciphertext_byte_size out of allowed bounds",
+                )
+            has_preview = bool(item.get("has_preview", False))
+            validated_attachments.append((att_id, att_size, has_preview))
+
     channel, newly_created_dm = await _ensure_dm_channel()
     now = datetime.now(UTC)
     if epoch > channel.current_key_epoch:
@@ -1123,6 +1175,38 @@ async def s2s_deliver_dm(
         sender_sig=sender_sig,
     )
     db.add(msg)
+    await db.flush()
+
+    ws_attachments: list[dict[str, Any]] = []
+    for att_id, att_size, has_preview in validated_attachments:
+        existing_att = await db.get(Attachment, att_id)
+        if existing_att is not None:
+            await db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Attachment ID already exists",
+            )
+        db.add(
+            Attachment(
+                id=att_id,
+                message_id=msg.id,
+                channel_id=expected_dm_id,
+                uploader_id=author.id,
+                storage_uuid_path="",
+                preview_uuid_path=None,
+                origin_domain=from_domain,
+                origin_has_preview=has_preview,
+                ciphertext_byte_size=att_size,
+            )
+        )
+        ws_attachments.append(
+            {
+                "attachment_id": str(att_id),
+                "ciphertext_byte_size": att_size,
+                "has_preview": has_preview,
+                "origin_domain": from_domain,
+            }
+        )
 
     # Increment unread count for local recipient.
     rs = await db.get(ChannelReadState, (recipient.id, expected_dm_id))
@@ -1159,7 +1243,7 @@ async def s2s_deliver_dm(
         "ciphertext": b64_encode(msg.ciphertext),
         "sender_sig": b64_encode(msg.sender_sig),
         "created_at": msg.created_at.isoformat(),
-        "attachments": [],
+        "attachments": ws_attachments,
     }
     recipient_id = recipient.id
     dm_summary_payload = None
@@ -1179,6 +1263,548 @@ async def s2s_deliver_dm(
         await ws_hub.send_to_user(recipient_id, "message_created", ws_payload)
 
     return {"ok": True, "duplicate": False, "id": str(msg_id), "dm_id": str(expected_dm_id)}
+
+
+async def _serve_federated_dm_attachment(
+    dm_id: UUID,
+    attachment_id: UUID,
+    request: Request,
+    db: AsyncSession,
+    *,
+    preview: bool,
+) -> StreamingResponse:
+    from campfire_server.routers.attachments import (
+        _DOWNLOAD_SECURITY_HEADERS,
+        _iter_file_chunks,
+        resolve_safe_upload_path,
+    )
+
+    verified = await verify_s2s_request(request, db, require_peered=False)
+    allowed, reason = await check_dm_domain_allowed(db, verified.origin_domain)
+    if not allowed:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=reason or "federation_denied",
+        )
+    channel = await db.get(Channel, dm_id)
+    if channel is None or channel.type != "dm":
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="DM thread not found",
+        )
+    members = (
+        await db.execute(
+            select(User)
+            .join(DmParticipant, DmParticipant.user_id == User.id)
+            .where(DmParticipant.dm_thread_id == dm_id)
+        )
+    ).scalars().all()
+    remote_member = next(
+        (
+            m
+            for m in members
+            if m.is_remote and m.home_domain.strip().lower() == verified.origin_domain
+        ),
+        None,
+    )
+    local_member = next((m for m in members if not m.is_remote), None)
+    if remote_member is None or local_member is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Caller domain is not a participant in this DM",
+        )
+    if await is_pair_blocked(db, local_member.id, remote_member.id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Unable to serve attachment",
+        )
+
+    row = await db.get(Attachment, attachment_id)
+    if (
+        row is None
+        or row.channel_id != dm_id
+        or row.message_id is None
+        or row.origin_domain is not None  # Strict non-transitive rule
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Attachment not found",
+        )
+    stored_rel = row.preview_uuid_path if preview else row.storage_uuid_path
+    if not stored_rel:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Attachment blob not found",
+        )
+    cfg: Settings = request.app.state.settings
+    blob_path = resolve_safe_upload_path(cfg.uploads_dir, stored_rel)
+    if blob_path is None or not blob_path.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Attachment blob not found",
+        )
+    await db.close()
+    suffix = ".preview.enc" if preview else ".enc"
+    return StreamingResponse(
+        _iter_file_chunks(blob_path),
+        media_type="application/octet-stream",
+        headers={
+            "Content-Disposition": f'attachment; filename="{attachment_id}{suffix}"',
+            **_DOWNLOAD_SECURITY_HEADERS,
+        },
+    )
+
+
+@router.get("/api/v1/federation/dm/{dm_id}/attachments/{attachment_id}")
+async def s2s_get_dm_attachment(
+    dm_id: UUID,
+    attachment_id: UUID,
+    request: Request,
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> StreamingResponse:
+    """Serve an origin-hosted opaque encrypted DM attachment blob to the DM peer server."""
+    return await _serve_federated_dm_attachment(
+        dm_id, attachment_id, request, db, preview=False
+    )
+
+
+@router.get("/api/v1/federation/dm/{dm_id}/attachments/{attachment_id}/preview")
+async def s2s_get_dm_attachment_preview(
+    dm_id: UUID,
+    attachment_id: UUID,
+    request: Request,
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> StreamingResponse:
+    """Serve an origin-hosted opaque encrypted DM attachment preview to the DM peer server."""
+    return await _serve_federated_dm_attachment(
+        dm_id, attachment_id, request, db, preview=True
+    )
+
+
+@router.post("/api/v1/federation/dm/call/signal")
+async def s2s_dm_call_signal(
+    request: Request,
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> dict[str, Any]:
+    """Receive a PQ-signed S2S DM call signaling event (ring/accept/decline/end/timeout)."""
+    from campfire_server.routers.dm_calls import (
+        cleanup_ended_dm_call,
+        get_dm_calls_manager,
+    )
+
+    verified = await verify_s2s_request(request, db, require_peered=False)
+    try:
+        body = json.loads(verified.raw_body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid JSON payload",
+        ) from exc
+    if not isinstance(body, dict):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Payload must be a JSON object",
+        )
+
+    action = str(body.get("action") or "").strip().lower()
+    if action not in ("ring", "accept", "decline", "end", "timeout"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid call signal action",
+        )
+    dm_id = _parse_required_uuid(body, "dm_id")
+    call_id = _parse_required_uuid(body, "call_id")
+    call_type_raw = str(body.get("call_type") or "audio").strip().lower()
+    call_type: Literal["audio", "video"] = "video" if call_type_raw == "video" else "audio"
+    from_handle = _parse_required_str(body, "from_handle").lower()
+    to_username = _parse_required_str(body, "to_username").lower()
+    host_domain = str(body.get("host_domain") or verified.origin_domain).strip().lower()
+    host_api_base_url = str(body.get("host_api_base_url") or "").strip().rstrip("/")
+    reason = str(body.get("reason") or action)[:64]
+
+    cfg: Settings = request.app.state.settings
+    local_domain = cfg.home_domain.strip().lower()
+    from_username, from_domain, canonical_from = parse_canonical_handle(from_handle, local_domain)
+    if from_domain != verified.origin_domain:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="from_handle domain must match signed X-Campfire-Origin-Domain",
+        )
+    allowed, deny_reason = await check_dm_domain_allowed(db, from_domain)
+    if not allowed:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=deny_reason or "federation_denied",
+        )
+
+    target = (
+        await db.execute(
+            select(User).where(
+                User.username == to_username,
+                User.is_remote.is_(False),
+                User.is_bot.is_(False),
+                User.status == "active",
+                User.is_banned.is_(False),
+            )
+        )
+    ).scalar_one_or_none()
+    if target is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Target user not found",
+        )
+    target_handle = format_handle(target.username, local_domain)
+    expected_dm_id = make_federated_dm_id(canonical_from, target_handle)
+    if dm_id != expected_dm_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Federated dm_id does not match deterministic pair UUID",
+        )
+
+    edge = (
+        await db.execute(
+            select(Friendship).where(
+                Friendship.user_id == target.id,
+                Friendship.peer_handle == canonical_from,
+            )
+        )
+    ).scalar_one_or_none()
+    if edge is not None and edge.status == "blocked":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Unable to deliver call signal to recipient",
+        )
+
+    remote_user, _ = await fetch_and_sync_remote_user(
+        request,
+        db,
+        remote_username=from_username,
+        remote_domain=from_domain,
+    )
+    if remote_user.is_banned or remote_user.status != "active":
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Caller account is banned on this server",
+        )
+
+    # Ensure deterministic federated DM channel exists locally when receiving a ring.
+    channel = await db.get(Channel, expected_dm_id)
+    if channel is None:
+        pair_key = make_federated_dm_pair_key(canonical_from, target_handle)
+        short = pair_key.replace(":", "")[:12]
+        channel = Channel(
+            id=expected_dm_id,
+            name=f"dm-{short}",
+            type="dm",
+            position=0,
+            is_private=True,
+            federation_access="local_only",
+            current_key_epoch=1,
+            max_occupants=2,
+        )
+        db.add(channel)
+        await db.flush()
+        db.add(ChannelMember(channel_id=expected_dm_id, user_id=target.id))
+        db.add(ChannelMember(channel_id=expected_dm_id, user_id=remote_user.id))
+        db.add(DmThread(id=expected_dm_id, pair_key=pair_key, is_group=False))
+        await db.flush()
+        db.add(
+            DmParticipant(
+                dm_thread_id=expected_dm_id, user_id=target.id, peer_handle=canonical_from
+            )
+        )
+        db.add(
+            DmParticipant(
+                dm_thread_id=expected_dm_id, user_id=remote_user.id, peer_handle=target_handle
+            )
+        )
+    await db.commit()
+
+    target_id = target.id
+    remote_uid = remote_user.id
+    if not host_api_base_url:
+        peer_row = await db.get(FederatedPeer, host_domain)
+        if peer_row is not None and peer_row.base_url:
+            host_api_base_url = peer_row.base_url.rstrip("/")
+        else:
+            scheme = "http" if host_domain in cfg.federation_allowlist_hosts else "https"
+            host_api_base_url = f"{scheme}://{host_domain}"
+    await db.close()
+
+    dm_calls = get_dm_calls_manager(request.app.state)
+    ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
+    session_factory = getattr(request.app.state, "db_session_factory", None)
+
+    if action == "ring":
+        try:
+            call = await dm_calls.start_call(
+                dm_id=expected_dm_id,
+                initiator_id=remote_uid,
+                initiator_handle=canonical_from,
+                call_type=call_type,
+                host_domain=host_domain,
+                host_api_base_url=host_api_base_url,
+                ringing_user_ids={target_id},
+                is_federated=True,
+                is_group=False,
+                call_id=call_id,
+            )
+        except DmCallConflictError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=str(exc),
+            ) from exc
+        if ws_hub is not None:
+            await ws_hub.send_to_user(
+                target_id, "dm_call_ring", DmCallManager.to_public_dict(call)
+            )
+        return {"ok": True, "action": "ring", "call_id": str(call.call_id)}
+
+    if action == "accept":
+        try:
+            call = await dm_calls.accept_call(expected_dm_id, remote_uid, call_id=call_id)
+        except DmCallNotFoundError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except DmCallConflictError as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+        if ws_hub is not None:
+            await ws_hub.send_to_user(
+                target_id,
+                "dm_call_accept",
+                {**DmCallManager.to_public_dict(call), "actor_id": str(remote_uid)},
+            )
+        return {"ok": True, "action": "accept", "call_id": str(call.call_id)}
+
+    # decline / end / timeout
+    call_to_end = await dm_calls.force_end_call(expected_dm_id)
+    if call_to_end is not None:
+        if action == "decline" and ws_hub is not None:
+            await ws_hub.send_to_user(
+                target_id,
+                "dm_call_decline",
+                {
+                    **DmCallManager.to_public_dict(call_to_end),
+                    "actor_id": str(remote_uid),
+                    "reason": reason,
+                },
+            )
+        await cleanup_ended_dm_call(
+            request.app.state,
+            session_factory,
+            call_to_end,
+            local_user_ids=[target_id],
+            extra_event_types=["dm_call_timeout"] if action == "timeout" else None,
+            reason=reason,
+            actor_id=remote_uid,
+            notify_remote=False,
+        )
+    elif session_factory is not None:
+        from campfire_server.routers.dm_calls import revoke_dm_guest_grants
+
+        async with session_factory() as rb_db:
+            revoked = await revoke_dm_guest_grants(rb_db, expected_dm_id, ws_hub=ws_hub)
+            if revoked:
+                await rb_db.commit()
+    return {"ok": True, "action": action, "call_id": str(call_id)}
+
+
+@router.post("/api/v1/federation/dm/p2p/signal")
+async def s2s_dm_p2p_signal(
+    request: Request,
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> dict[str, Any]:
+    """Receive & verify an ephemeral PQ-signed federated P2P file signaling frame."""
+    verified = await verify_s2s_request(request, db, require_peered=False)
+    try:
+        body = json.loads(verified.raw_body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid JSON payload",
+        ) from exc
+    if not isinstance(body, dict):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Payload must be a JSON object",
+        )
+
+    from_username = _parse_required_str(body, "from_username").lower()
+    from_domain = _parse_required_str(body, "from_domain").lower()
+    to_username = _parse_required_str(body, "to_username").lower()
+    if from_domain != verified.origin_domain:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="from_domain must match signed X-Campfire-Origin-Domain",
+        )
+    allowed, deny_reason = await check_dm_domain_allowed(db, from_domain)
+    if not allowed:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=deny_reason or "federation_denied",
+        )
+
+    signal_type = _parse_required_str(body, "signal_type").lower()
+    if signal_type not in _VALID_P2P_SIGNAL_TYPES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid signal_type",
+        )
+    dm_id = _parse_required_uuid(body, "dm_id")
+    transfer_id = _parse_required_uuid(body, "transfer_id")
+    sender_device_id = _parse_required_uuid(body, "sender_device_id")
+    epoch = _parse_required_int(body, "epoch")
+    if epoch < 1:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="epoch must be >= 1",
+        )
+    target_device_id: UUID | None = None
+    if body.get("target_device_id") is not None and str(body.get("target_device_id")).strip():
+        target_device_id = _parse_required_uuid(body, "target_device_id")
+
+    nonce = decode_b64_bytes(
+        _parse_required_str(body, "nonce"), field_name="nonce", exact_len=AES256GCM_NONCE_LEN
+    )
+    ciphertext = decode_b64_bytes(
+        _parse_required_str(body, "ciphertext"),
+        field_name="ciphertext",
+        min_len=AES256GCM_TAG_LEN,
+        max_len=_MAX_P2P_CIPHERTEXT_BYTES,
+    )
+    sender_sig = decode_b64_bytes(
+        _parse_required_str(body, "sender_sig"),
+        field_name="sender_sig",
+        exact_len=HYBRID_SIG_LEN,
+    )
+
+    cfg: Settings = request.app.state.settings
+    local_domain = cfg.home_domain.strip().lower()
+    recipient = (
+        await db.execute(
+            select(User).where(
+                User.username == to_username,
+                User.is_remote.is_(False),
+                User.is_bot.is_(False),
+                User.status == "active",
+                User.is_banned.is_(False),
+            )
+        )
+    ).scalar_one_or_none()
+    if recipient is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Recipient user not found",
+        )
+
+    from_handle = f"{from_username}@{from_domain}"
+    recipient_handle = format_handle(recipient.username, local_domain)
+    expected_dm_id = make_federated_dm_id(from_handle, recipient_handle)
+    if dm_id != expected_dm_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Federated dm_id does not match deterministic pair UUID",
+        )
+
+    edge = (
+        await db.execute(
+            select(Friendship).where(
+                Friendship.user_id == recipient.id,
+                Friendship.peer_handle == from_handle,
+            )
+        )
+    ).scalar_one_or_none()
+    if edge is not None and edge.status == "blocked":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Unable to deliver P2P signal to recipient",
+        )
+    if edge is None or edge.status != "accepted":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="friend_acceptance_required",
+        )
+
+    raw_from_uid = body.get("from_user_id")
+    raw_devices = body.get("devices")
+    if raw_from_uid and isinstance(raw_devices, list) and raw_devices:
+        from_uid = _parse_required_uuid(body, "from_user_id")
+        sender = await upsert_shadow_user_and_keys(
+            db,
+            remote_user_id=from_uid,
+            remote_username=from_username,
+            remote_domain=from_domain,
+            display_name=str(body.get("from_display_name") or from_username),
+            devices=raw_devices,
+            avatar_sha256=body.get("avatar_sha256"),
+        )
+    else:
+        sender, _ = await fetch_and_sync_remote_user(
+            request,
+            db,
+            remote_username=from_username,
+            remote_domain=from_domain,
+        )
+    if sender.is_banned or sender.status != "active":
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Sender account is banned on this server",
+        )
+
+    sender_key = (
+        await db.execute(
+            select(UserIdentityKey).where(
+                UserIdentityKey.user_id == sender.id,
+                UserIdentityKey.device_id == sender_device_id,
+                UserIdentityKey.revoked_at.is_(None),
+            )
+        )
+    ).scalar_one_or_none()
+    if sender_key is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Unknown or revoked remote sender device",
+        )
+
+    aad = build_p2p_signal_aad(str(expected_dm_id), str(transfer_id), str(sender.id), epoch)
+    if not await sig_verify_async(
+        sender_key.ik_sig_pub,
+        aad + b"|" + nonce + ciphertext,
+        sender_sig,
+        domain_prefix=P2P_SIG_DOMAIN,
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid hybrid sender_sig over federated P2P signal",
+        )
+
+    await db.commit()
+    recipient_id = recipient.id
+    sender_id = sender.id
+    await db.close()
+
+    ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
+    if ws_hub is not None:
+        await ws_hub.send_to_user(
+            recipient_id,
+            "dm_p2p_signal",
+            {
+                "dm_id": str(expected_dm_id),
+                "transfer_id": str(transfer_id),
+                "sender_user_id": str(sender_id),
+                "sender_device_id": str(sender_device_id),
+                "target_user_id": str(recipient_id),
+                "target_device_id": str(target_device_id) if target_device_id else None,
+                "signal_type": signal_type,
+                "epoch": epoch,
+                "nonce": b64_encode(nonce),
+                "ciphertext": b64_encode(ciphertext),
+                "sender_sig": b64_encode(sender_sig),
+            },
+            device_id=target_device_id,
+        )
+    return {"ok": True}
 
 
 # ---------------------------------------------------------------------------
@@ -1453,6 +2079,30 @@ async def exchange_guest_passport(
     accessible = await list_guest_accessible_channels(db, guest_user)
     if passport_channel_id is not None:
         accessible = [ch for ch in accessible if ch.id == passport_channel_id]
+        if not accessible:
+            # Phase 9.8: allow gch-scoped guest JWT for an active federated DM call
+            dm_ch = await db.get(Channel, passport_channel_id)
+            if dm_ch is not None and dm_ch.type == "dm":
+                dm_part = await db.get(DmParticipant, (dm_ch.id, guest_user.id))
+                grant = await db.get(FederatedGuestGrant, (guest_user.id, dm_ch.id))
+                dm_calls_mgr: DmCallManager | None = getattr(request.app.state, "dm_calls", None)
+                active_call = (
+                    dm_calls_mgr.get_call(dm_ch.id) if dm_calls_mgr is not None else None
+                )
+                other_part = (
+                    await db.execute(
+                        select(DmParticipant.user_id).where(
+                            DmParticipant.dm_thread_id == dm_ch.id,
+                            DmParticipant.user_id != guest_user.id,
+                        )
+                    )
+                ).scalars().first()
+                not_blocked = True
+                if other_part is not None:
+                    not_blocked = not await is_pair_blocked(db, guest_user.id, other_part)
+                grant_active = grant is not None and ensure_utc(grant.expires_at) > now
+                if dm_part is not None and grant_active and active_call is not None and not_blocked:
+                    accessible = [dm_ch]
     return GuestExchangeResponse(
         access_token=access_token,
         expires_in_seconds=access_ttl,

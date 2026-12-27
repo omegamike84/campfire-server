@@ -28,7 +28,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from campfire_server.config import Settings
 from campfire_server.db.models import Attachment, CustomAvatarAsset, Message, ServerSettings, User
-from campfire_server.federation.service import get_active_guest_grant
+from campfire_server.federation.service import (
+    check_dm_domain_allowed,
+    get_active_guest_grant,
+    signed_s2s_call,
+)
+from campfire_server.federation.transport import FederationTransportError
 from campfire_server.routers.channels import ensure_channel_access
 from campfire_server.routers.friends import ensure_dm_not_blocked
 from campfire_server.routers.schemas import AttachmentSummary
@@ -75,7 +80,7 @@ def _attachment_to_public(row: Attachment) -> AttachmentPublic:
         attachment_id=row.id,
         channel_id=row.channel_id,
         ciphertext_byte_size=row.ciphertext_byte_size,
-        has_preview=bool(row.preview_uuid_path),
+        has_preview=bool(row.preview_uuid_path or row.origin_has_preview),
         created_at=row.created_at,
     )
 
@@ -362,7 +367,8 @@ async def load_attachments_by_message_ids(
             AttachmentSummary(
                 attachment_id=row.id,
                 ciphertext_byte_size=row.ciphertext_byte_size,
-                has_preview=bool(row.preview_uuid_path),
+                has_preview=bool(row.preview_uuid_path or row.origin_has_preview),
+                origin_domain=row.origin_domain,
             )
         )
     return dict(grouped)
@@ -622,7 +628,7 @@ async def download_attachment(
     request: Request,
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
-) -> StreamingResponse:
+) -> Response:
     row = await db.get(Attachment, attachment_id)
     if row is None:
         raise HTTPException(
@@ -652,7 +658,65 @@ async def download_attachment(
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail="Attachment belongs to an epoch before guest grant min_epoch",
                 )
+    await ensure_dm_not_blocked(db, channel, auth.user.id)
     _ensure_not_kicked(request, channel.id, auth.user.id)
+
+    if row.origin_domain is not None:
+        origin_domain = row.origin_domain.strip().lower()
+        server_cfg = await db.get(ServerSettings, 1)
+        if server_cfg is None or not server_cfg.federation_enabled:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="federation_disabled",
+            )
+        allowed, deny_reason = await check_dm_domain_allowed(db, origin_domain)
+        if not allowed:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=deny_reason or "federation_denied",
+            )
+        ch_id = channel.id
+        proxy_max = min(int(row.ciphertext_byte_size) + 1024, 60 * 1024 * 1024)
+        await db.close()
+        session_factory = getattr(request.app.state, "db_session_factory", None)
+        try:
+            async with session_factory() as s2s_db:
+                resp = await signed_s2s_call(
+                    request.app.state,
+                    s2s_db,
+                    target_domain=origin_domain,
+                    method="GET",
+                    endpoint_path=f"/api/v1/federation/dm/{ch_id}/attachments/{attachment_id}",
+                    max_bytes=proxy_max,
+                )
+        except FederationTransportError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Failed fetching remote attachment blob: {type(exc).__name__}",
+            ) from exc
+        if resp.status_code == 404:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Remote attachment blob not found",
+            )
+        if resp.status_code == 403:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Remote peer denied attachment download",
+            )
+        if resp.status_code != 200:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Remote attachment fetch returned HTTP {resp.status_code}",
+            )
+        return Response(
+            content=resp.content,
+            media_type="application/octet-stream",
+            headers={
+                "Content-Disposition": f'attachment; filename="{attachment_id}.enc"',
+                **_DOWNLOAD_SECURITY_HEADERS,
+            },
+        )
 
     cfg: Settings = request.app.state.settings
     blob_path = resolve_safe_upload_path(cfg.uploads_dir, row.storage_uuid_path)
@@ -678,9 +742,9 @@ async def download_attachment_preview(
     request: Request,
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
-) -> StreamingResponse:
+) -> Response:
     row = await db.get(Attachment, attachment_id)
-    if row is None or not row.preview_uuid_path:
+    if row is None or not (row.preview_uuid_path or row.origin_has_preview):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Attachment preview not found",
@@ -708,10 +772,69 @@ async def download_attachment_preview(
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail="Attachment preview belongs to an epoch before guest grant min_epoch",
                 )
+    await ensure_dm_not_blocked(db, channel, auth.user.id)
     _ensure_not_kicked(request, channel.id, auth.user.id)
 
+    if row.origin_domain is not None:
+        origin_domain = row.origin_domain.strip().lower()
+        server_cfg = await db.get(ServerSettings, 1)
+        if server_cfg is None or not server_cfg.federation_enabled:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="federation_disabled",
+            )
+        allowed, deny_reason = await check_dm_domain_allowed(db, origin_domain)
+        if not allowed:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=deny_reason or "federation_denied",
+            )
+        ch_id = channel.id
+        await db.close()
+        session_factory = getattr(request.app.state, "db_session_factory", None)
+        try:
+            async with session_factory() as s2s_db:
+                resp = await signed_s2s_call(
+                    request.app.state,
+                    s2s_db,
+                    target_domain=origin_domain,
+                    method="GET",
+                    endpoint_path=(
+                        f"/api/v1/federation/dm/{ch_id}/attachments/{attachment_id}/preview"
+                    ),
+                    max_bytes=MAX_PREVIEW_BYTES,
+                )
+        except FederationTransportError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Failed fetching remote attachment preview: {type(exc).__name__}",
+            ) from exc
+        if resp.status_code == 404:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Remote attachment preview not found",
+            )
+        if resp.status_code == 403:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Remote peer denied attachment preview download",
+            )
+        if resp.status_code != 200:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Remote attachment preview fetch returned HTTP {resp.status_code}",
+            )
+        return Response(
+            content=resp.content,
+            media_type="application/octet-stream",
+            headers={
+                "Content-Disposition": f'attachment; filename="{attachment_id}.preview.enc"',
+                **_DOWNLOAD_SECURITY_HEADERS,
+            },
+        )
+
     cfg: Settings = request.app.state.settings
-    blob_path = resolve_safe_upload_path(cfg.uploads_dir, row.preview_uuid_path)
+    blob_path = resolve_safe_upload_path(cfg.uploads_dir, row.preview_uuid_path or "")
     if blob_path is None or not blob_path.is_file():
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

@@ -80,6 +80,7 @@ from campfire_server.pqc import (
     sig_public_from_private,
 )
 from campfire_server.rooms import (
+    DmCallManager,
     LiveKitService,
     LiveKitServiceProtocol,
     RoomManifestRegistry,
@@ -97,6 +98,7 @@ from campfire_server.routers import (
     custom_avatars,
     custom_rooms,
     discovery,
+    dm_calls,
     dms,
     emojis,
     federation,
@@ -125,6 +127,7 @@ _MAINTENANCE_INTERVAL_SECONDS = 900.0
 _GUEST_REAPER_INTERVAL_SECONDS = 60.0
 _OUTBOX_TICK_INTERVAL_SECONDS = 15.0
 _DISCOVERY_SYNC_INTERVAL_SECONDS = 1800.0
+_DM_CALL_REAPER_INTERVAL_SECONDS = 5.0
 _HEALTHZ_CACHE_TTL_SECONDS = 3.0
 _HEX_SHA384_RE = re.compile(r"^[0-9a-fA-F]{96}$")
 _ROLE_TYPE = Literal["owner", "admin", "moderator", "member"]
@@ -515,6 +518,7 @@ def create_app(
     room_state: RoomStateManager | None = None,
     ws_hub: AppWsHub | None = None,
     federation_client: FederationClientProtocol | None = None,
+    dm_calls_manager: DmCallManager | None = None,
 ) -> FastAPI:
     """Construct the FastAPI application with optional injected services."""
     cfg = settings or Settings()
@@ -582,6 +586,7 @@ def create_app(
         guest_reaper_task: asyncio.Task[None] | None = None
         outbox_task: asyncio.Task[None] | None = None
         discovery_task: asyncio.Task[None] | None = None
+        dm_call_reaper_task: asyncio.Task[None] | None = None
 
         async def _maintenance_loop() -> None:
             while True:
@@ -679,8 +684,61 @@ def create_app(
                         extra={"error": type(exc).__name__},
                     )
 
+        async def _dm_call_reaper_loop() -> None:
+            from campfire_server.db.models import DmParticipant, User, effective_username
+            from campfire_server.routers.dm_calls import cleanup_ended_dm_call
+
+            while True:
+                await asyncio.sleep(_DM_CALL_REAPER_INTERVAL_SECONDS)
+                try:
+                    expired_calls = await app.state.dm_calls.expire_stale_rings()
+                    if not expired_calls:
+                        continue
+                    db_factory = app.state.db_session_factory
+                    for call in expired_calls:
+                        local_user_ids = list(call.accepted_user_ids | call.ringing_user_ids)
+                        remote_info: tuple[str, str, str] | None = None
+                        if db_factory is not None:
+                            async with db_factory() as db_session:
+                                members = (
+                                    await db_session.execute(
+                                        select(User)
+                                        .join(DmParticipant, DmParticipant.user_id == User.id)
+                                        .where(DmParticipant.dm_thread_id == call.dm_id)
+                                    )
+                                ).scalars().all()
+                                local_user_ids = [m.id for m in members if not m.is_remote]
+                                remote_peer = next((m for m in members if m.is_remote), None)
+                                if remote_peer is not None:
+                                    remote_info = (
+                                        remote_peer.home_domain.strip().lower(),
+                                        call.initiator_handle,
+                                        effective_username(remote_peer).lower(),
+                                    )
+                        await cleanup_ended_dm_call(
+                            app.state,
+                            db_factory,
+                            call,
+                            local_user_ids=local_user_ids,
+                            remote_peer_info=remote_info,
+                            extra_event_types=["dm_call_timeout"],
+                            reason="timeout",
+                            notify_remote=call.is_federated and remote_info is not None,
+                        )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning(
+                        "dm call ring reaper failed",
+                        extra={"error": type(exc).__name__},
+                    )
+
         async with httpx.AsyncClient() as http_client:
             app.state.http_client = http_client
+            dm_call_reaper_task = asyncio.create_task(
+                _dm_call_reaper_loop(),
+                name="campfire-dm-call-reaper",
+            )
             if active_session_factory is not None:
                 maintenance_task = asyncio.create_task(
                     _maintenance_loop(),
@@ -712,7 +770,13 @@ def create_app(
             try:
                 yield
             finally:
-                for bg_task in (maintenance_task, guest_reaper_task, outbox_task, discovery_task):
+                for bg_task in (
+                    maintenance_task,
+                    guest_reaper_task,
+                    outbox_task,
+                    discovery_task,
+                    dm_call_reaper_task,
+                ):
                     if bg_task is not None:
                         bg_task.cancel()
                         with contextlib.suppress(asyncio.CancelledError):
@@ -749,6 +813,7 @@ def create_app(
     app.state.healthz_lock_by_loop = {}
     app.state.room_manifests = room_manifests or RoomManifestRegistry(cfg.room_manifests_dir)
     app.state.room_state = room_state or RoomStateManager()
+    app.state.dm_calls = dm_calls_manager or DmCallManager()
     app.state.ws_hub = ws_hub or AppWsHub()
     app.state.livekit_service = livekit_service or LiveKitService(cfg)
     app.state.federation_client = federation_client or HttpFederationClient()
@@ -983,6 +1048,7 @@ def create_app(
     app.include_router(users.router)
     app.include_router(friends.router)
     app.include_router(dms.router)
+    app.include_router(dm_calls.router)
     app.include_router(keys.router)
     app.include_router(channels.router)
     app.include_router(messages.router)

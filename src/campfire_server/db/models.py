@@ -713,6 +713,10 @@ class Attachment(Base):
     )
     storage_uuid_path: Mapped[str] = mapped_column(String(255), nullable=False)
     preview_uuid_path: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    origin_domain: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    origin_has_preview: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
     ciphertext_byte_size: Mapped[int] = mapped_column(BigInteger, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()

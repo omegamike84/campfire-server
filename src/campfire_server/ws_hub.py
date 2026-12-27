@@ -377,14 +377,23 @@ class AppWsHub:
         user_id: str | UUID,
         event_type: str,
         payload: dict[str, Any],
+        *,
+        device_id: str | UUID | None = None,
     ) -> int:
-        """Enqueue an event envelope non-blockingly to all active connections for ``user_id``."""
+        """Enqueue an event envelope non-blockingly to ``user_id``'s active connections."""
         ukey = _norm_id(user_id)
         bucket = self._connections.get(ukey)
         if not bucket:
             return 0
+        targets = (
+            [conn for conn in list(bucket) if conn.device_id == _norm_id(device_id)]
+            if device_id is not None
+            else list(bucket)
+        )
+        if not targets:
+            return 0
         raw_frame = self._serialize_envelope(event_type, payload)
-        return await self._fanout(list(bucket), raw_frame)
+        return await self._fanout(targets, raw_frame)
 
     async def send_to_users(
         self,

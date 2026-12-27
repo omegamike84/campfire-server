@@ -130,6 +130,7 @@ SERVER_SECRET_INFO_PREFIX: Final[bytes] = b"campfire-server-secret-v1|"
 FED_S2S_SIG_DOMAIN: Final[bytes] = b"campfire-fed-s2s-v1|"
 GUEST_PASSPORT_SIG_DOMAIN: Final[bytes] = b"campfire-guest-passport-v1|"
 SERVER_CARD_SIG_DOMAIN: Final[bytes] = b"campfire-server-card-v1|"
+P2P_SIG_DOMAIN: Final[bytes] = b"campfire-p2p-sig-v1|"
 FEDERATED_DM_NAMESPACE_UUID: Final[UUID] = UUID("6f4e6a9c-3b2a-4c11-9d8e-7a5b2c1d0e8f")
 
 
@@ -951,6 +952,32 @@ def build_message_edit_aad(
         + mid
         + b"|"
         + auth
+        + b"|"
+        + str(epoch).encode("ascii")
+    )
+
+
+def build_p2p_signal_aad(
+    dm_id: str | bytes,
+    transfer_id: str | bytes,
+    sender_user_id: str | bytes,
+    epoch: int,
+) -> bytes:
+    """Build canonical AES-256-GCM AAD for an ephemeral P2P signaling envelope."""
+    if epoch < 1:
+        raise ValueError(f"epoch must be >= 1, got {epoch}")
+    dm = _to_utf8_no_pipe(dm_id, "dm_id").lower()
+    tx = _to_utf8_no_pipe(transfer_id, "transfer_id").lower()
+    sender = _to_utf8_no_pipe(sender_user_id, "sender_user_id").lower()
+    if not dm or not tx or not sender:
+        raise ValueError("dm_id, transfer_id, and sender_user_id must be non-empty")
+    return (
+        b"campfire-p2p-signal-v1|"
+        + dm
+        + b"|"
+        + tx
+        + b"|"
+        + sender
         + b"|"
         + str(epoch).encode("ascii")
     )

@@ -210,6 +210,27 @@ async def receive_livekit_webhook(request: Request) -> dict[str, str]:
                 "max_occupants": max_occupants,
             },
         )
+        if result.occupant_count == 0:
+            dm_calls_mgr = getattr(request.app.state, "dm_calls", None)
+            if dm_calls_mgr is not None:
+                active_call = dm_calls_mgr.get_call(channel_id)
+                if active_call is not None and active_call.status != "ringing":
+                    ended_call = await dm_calls_mgr.force_end_call(channel_id)
+                    if ended_call is not None:
+                        from campfire_server.routers.dm_calls import cleanup_ended_dm_call
+
+                        session_factory = getattr(request.app.state, "db_session_factory", None)
+                        local_ids = (
+                            [UUID(uid) for uid in member_ids] if member_ids is not None else []
+                        )
+                        await cleanup_ended_dm_call(
+                            request.app.state,
+                            session_factory,
+                            ended_call,
+                            local_user_ids=local_ids,
+                            reason="empty",
+                            notify_remote=False,
+                        )
         return {"status": "ok", "event": event_name}
 
     if event_name == "room_finished":

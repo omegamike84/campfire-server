@@ -32,6 +32,9 @@ DEFAULT_CAPABILITIES: Final[list[str]] = [
     "encrypted_attachments",
     "federation_v1",
     "discovery_v1",
+    "dm_calling_v1",
+    "federated_dm_attachments_v1",
+    "p2p_file_transfer_v1",
 ]
 
 # Known .env.example / development placeholders rejected when CAMPFIRE_DEV_MODE=false
@@ -117,6 +120,13 @@ class Settings(BaseSettings):
     # private/loopback addresses for local/LAN/test federation peers.
     public_base_url: str | None = Field(default=None)
     federation_allowlist: str = Field(default="")
+
+    # Phase 9.8 optional P2P ICE (STUN/TURN) configuration — empty by default
+    # so zero third-party STUN leaks occur unless explicitly configured by operator.
+    p2p_stun_urls: str = Field(default="")
+    p2p_turn_urls: str = Field(default="")
+    p2p_turn_secret: SecretStr = Field(default_factory=lambda: SecretStr(""))
+    p2p_turn_ttl_seconds: int = Field(default=3600, ge=60, le=86400)
 
     log_level: str = Field(default="INFO")
 

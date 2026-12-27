@@ -157,9 +157,11 @@ class _RecordingWsHub(AppWsHub):
         user_id: str | UUID,
         event_type: str,
         payload: dict[str, Any],
+        *,
+        device_id: str | UUID | None = None,
     ) -> int:
         self.user_events.append((str(user_id).lower(), event_type, payload))
-        return await super().send_to_user(user_id, event_type, payload)
+        return await super().send_to_user(user_id, event_type, payload, device_id=device_id)
 
     async def disconnect_domain_guests(
         self, domain: str, *, code: int = 4403, reason: str = "peer_suspended"
@@ -449,7 +451,7 @@ def test_alembic_upgrade_downgrade_phase8(tmp_path: Path) -> None:
 
     command.upgrade(cfg, "head")
     script = ScriptDirectory.from_config(cfg)
-    assert script.get_current_head() == "0018_phase91_scalability_indexes"
+    assert script.get_current_head() == "0019_phase98_dm_attachments"
 
     eng = create_engine(f"sqlite:///{db_file}")
     try:

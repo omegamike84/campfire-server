@@ -897,6 +897,41 @@ async def remove_group_dm_member(
         summaries[uid] = await _load_dm_summary_for_user(db, dm_id, uid, ws_hub)
     await db.close()
 
+    dm_calls_mgr = getattr(request.app.state, "dm_calls", None)
+    if dm_calls_mgr is not None:
+        from campfire_server.rooms.dm_calls import DmCallManager
+        from campfire_server.routers.dm_calls import (
+            cleanup_ended_dm_call,
+            evict_users_from_dm_room,
+        )
+
+        updated_call, call_ended = await dm_calls_mgr.remove_user(dm_id, target_user_id)
+        if updated_call is not None:
+            if call_ended:
+                session_factory = getattr(request.app.state, "db_session_factory", None)
+                await cleanup_ended_dm_call(
+                    request.app.state,
+                    session_factory,
+                    updated_call,
+                    local_user_ids=[target_user_id, *remaining_ids],
+                    reason="member_removed",
+                    actor_id=auth.user.id,
+                    notify_remote=False,
+                )
+            else:
+                await evict_users_from_dm_room(request.app.state, dm_id, [target_user_id])
+                if ws_hub is not None:
+                    await ws_hub.send_to_user(
+                        target_user_id,
+                        "dm_call_end",
+                        {
+                            **DmCallManager.to_public_dict(updated_call),
+                            "ended": True,
+                            "reason": "member_removed",
+                            "actor_id": str(auth.user.id),
+                        },
+                    )
+
     if ws_hub is not None:
         await ws_hub.send_to_user(
             target_user_id,

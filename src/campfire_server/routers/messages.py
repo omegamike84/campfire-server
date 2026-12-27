@@ -513,6 +513,14 @@ async def post_message(
                     "nonce": b64_encode(nonce),
                     "ciphertext": b64_encode(ciphertext),
                     "sender_sig": b64_encode(sender_sig),
+                    "attachments": [
+                        {
+                            "attachment_id": str(a.attachment_id),
+                            "ciphertext_byte_size": a.ciphertext_byte_size,
+                            "has_preview": a.has_preview,
+                        }
+                        for a in attached_summaries
+                    ],
                     "devices": [
                         {
                             "device_id": str(k.device_id),
@@ -577,6 +585,7 @@ async def post_message(
                         "attachment_id": str(att.attachment_id),
                         "ciphertext_byte_size": att.ciphertext_byte_size,
                         "has_preview": att.has_preview,
+                        "origin_domain": att.origin_domain,
                     }
                     for att in public_msg.attachments
                 ],

@@ -386,6 +386,7 @@ async def signed_s2s_call(
     endpoint_path: str,
     body_bytes: bytes = b"",
     base_url_override: str | None = None,
+    max_bytes: int | None = None,
 ) -> Any:
     """Issue a signed S2S HTTP call to ``target_domain``."""
     state = getattr(request_or_state, "app", None)
@@ -418,13 +419,14 @@ async def signed_s2s_call(
 
     parsed_path = urlsplit(full_url)
     _ = parsed_path  # clarity
-    return await client.request(
-        method,
-        full_url,
-        headers=headers,
-        content=body_bytes if body_bytes else None,
-        allowlist=cfg.federation_allowlist_hosts,
-    )
+    req_kwargs: dict[str, Any] = {
+        "headers": headers,
+        "content": body_bytes if body_bytes else None,
+        "allowlist": cfg.federation_allowlist_hosts,
+    }
+    if max_bytes is not None:
+        req_kwargs["max_bytes"] = max_bytes
+    return await client.request(method, full_url, **req_kwargs)
 
 
 async def upsert_shadow_user_and_keys(
