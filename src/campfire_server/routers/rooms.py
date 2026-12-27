@@ -12,7 +12,7 @@ from typing import Annotated, Any, Literal
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import delete, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -85,6 +85,7 @@ from campfire_server.security.deps import (
     AuthContext,
     check_moderation_hierarchy,
     ensure_not_bot,
+    ensure_not_guest,
     ensure_staff_mfa_enrolled,
     get_current_auth,
     get_db,
@@ -342,8 +343,10 @@ class PostureResponse(BaseModel):
     posture: PostureType
 
 
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_SURFACE_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _FORBIDDEN_MEDIA_URL_RE = re.compile(
-    r"(?:https?://|rtsp://|file://|youtube|spotify)",
+    r"(?:https?://|rtsp://|rtmp://|file://|youtube|youtu\.be|spotify)",
     re.IGNORECASE,
 )
 
@@ -377,6 +380,13 @@ class BardEnqueueRequest(BaseModel):
     title_ciphertext: str | None = Field(default=None, max_length=1024)
     duration_ms: int = Field(default=0, ge=0, le=43200000)
 
+    @field_validator("title_ciphertext")
+    @classmethod
+    def _reject_control_chars_title(cls, value: str | None) -> str | None:
+        if value is not None and _CONTROL_CHARS_RE.search(value):
+            raise ValueError("title_ciphertext must not contain control characters")
+        return value
+
 
 class BardStateResponse(BaseModel):
     channel_id: str
@@ -399,6 +409,15 @@ class CoWatchTransportRequest(BaseModel):
     position_ms: int | None = Field(default=None, ge=0, le=86400000)
     playback_rate: float | None = Field(default=None, ge=0.25, le=2.0)
     requested_bitrate_kbps: int | None = Field(default=None, ge=250, le=20000)
+
+    @field_validator("surface_id")
+    @classmethod
+    def _validate_surface_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if _CONTROL_CHARS_RE.search(value) or not _SURFACE_ID_RE.fullmatch(value):
+            raise ValueError("surface_id contains invalid characters")
+        return value
 
 
 class CoWatchHandoffRequest(BaseModel):
@@ -428,9 +447,14 @@ async def _hydrate_snapshot_activities(
 ) -> None:
     """Attach visibility-scoped ephemeral Steam/game activities onto snapshot occupants."""
     occupants = snapshot.get("occupants")
-    if ws_hub is None or not occupants:
+    if not occupants:
         return
-    if not any(ws_hub.get_activity(occ.get("user_id", "")) is not None for occ in occupants):
+    if ws_hub is None or not any(
+        ws_hub.get_activity(occ.get("user_id", "")) is not None for occ in occupants
+    ):
+        for occ in occupants:
+            if occ.get("user_id"):
+                occ["activity"] = None
         return
     occ_uuids: list[UUID] = []
     for occ in occupants:
@@ -3251,6 +3275,8 @@ async def bard_transport(
 ) -> BardStateResponse:
     """Control room Bard playback, enable/disable, or claim aux."""
     ensure_not_bot(auth, "Bots cannot control room Bard mode")
+    if payload.action in ("claim_aux", "disable", "clear"):
+        ensure_not_guest(auth, "Guests cannot perform this Bard action")
     check_rate_limit(
         request,
         "bard_transport",

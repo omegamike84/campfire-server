@@ -543,6 +543,28 @@ class RoomStateManager:
         for uid in list(room.pending_postures.keys()):
             if uid not in room.occupants and uid not in room.reservations:
                 room.pending_postures.pop(uid, None)
+        if (
+            room.bard.controller_user_id is not None
+            and room.bard.controller_user_id not in room.occupants
+            and room.bard.controller_user_id not in room.reservations
+        ):
+            room.bard.controller_user_id = None
+            if room.bard.playing:
+                room.bard.playing = False
+            room.bard.updated_at_ms = _now_ms()
+        if (
+            room.cowatch.presenter_user_id is not None
+            and room.cowatch.presenter_user_id not in room.occupants
+            and room.cowatch.presenter_user_id not in room.reservations
+        ):
+            room.cowatch = CoWatchState(updated_at_ms=_now_ms())
+        elif (
+            room.cowatch.pending_handoff_to_user_id is not None
+            and room.cowatch.pending_handoff_to_user_id not in room.occupants
+            and room.cowatch.pending_handoff_to_user_id not in room.reservations
+        ):
+            room.cowatch.pending_handoff_to_user_id = None
+            room.cowatch.updated_at_ms = _now_ms()
 
     def _prune_stale_streams(self, room: _ChannelRoom) -> list[tuple[str, str | None]]:
         """Drop streams and surface bindings whose user is neither joined nor reserved."""
@@ -1774,6 +1796,18 @@ class RoomStateManager:
             now_ms = _now_ms()
 
             if action == "claim_aux":
+                if (
+                    bard.controller_user_id is not None
+                    and bard.controller_user_id != ukey
+                    and (
+                        bard.controller_user_id in room.occupants
+                        or bard.controller_user_id in room.reservations
+                    )
+                    and not allow_mod_override
+                ):
+                    raise PermissionError(
+                        "Only staff may override an active Bard controller"
+                    )
                 bard.enabled = True
                 bard.controller_user_id = ukey
                 bard.updated_at_ms = now_ms
@@ -1822,7 +1856,12 @@ class RoomStateManager:
             elif action == "pause":
                 bard.playing = False
                 if position_ms is not None:
-                    bard.position_ms = max(0, int(position_ms))
+                    pos = max(0, int(position_ms))
+                    if 0 <= bard.current_index < len(bard.queue):
+                        cur_dur = bard.queue[bard.current_index].duration_ms
+                        if cur_dur > 0:
+                            pos = min(pos, cur_dur)
+                    bard.position_ms = pos
             elif action == "seek":
                 if position_ms is None:
                     raise ValueError("position_ms is required for seek")

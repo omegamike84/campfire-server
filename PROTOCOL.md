@@ -1,10 +1,10 @@
-# Campfire Protocol Specification — v0.14 (Phase 11 — Cryptographic Spatial Booths & Graduated Presence Postures)
+# Campfire Protocol Specification — v0.15 (Phase 12 — Bard Mode, Co-Watch Sync, Mini-Overlay & Ephemeral Activity)
 
-> **Status:** Draft v0.14 (Phase 11: Cryptographic Spatial Booths, Graduated Presence Postures, and Wave 5 Audit Remediation)  
+> **Status:** Draft v0.15 (Phase 12: Synchronized "Pass the Aux" Bard Mode, Co-Watch Screenings, Anti-Cheat-Safe Mini-Overlay, Opt-In Local Steam Activity, and Wave 5 Audit Remediation)  
 > **Suite Version:** `mlkem768-mldsa65-aes256gcm-v1`  
 > **Transport Baseline:** TLS 1.3 with Post-Quantum Hybrid Key Exchange (`X25519MLKEM768`)
 
-This document defines the public wire contract between `campfire-server` and native clients (`campfire-client` or compatible third-party clients/bots) for Phase 0, Phase 1, Phase 2, Phase 3 Wave 1, Phase 5, Phase 5.1, Phase 5.5, Phase 6 Wave 1, Phase 7 Wave 1, Phase 8, Phase 9, Phase 9.1, Phase 9.8, Phase 10, and Phase 11. All byte layouts, domain-separation labels, and HTTP/WebSocket schemas in this spec are normative and verified by cross-language test vectors in `tests/vectors/pqc_v1_vectors.json`.
+This document defines the public wire contract between `campfire-server` and native clients (`campfire-client` or compatible third-party clients/bots) for Phase 0, Phase 1, Phase 2, Phase 3 Wave 1, Phase 5, Phase 5.1, Phase 5.5, Phase 6 Wave 1, Phase 7 Wave 1, Phase 8, Phase 9, Phase 9.1, Phase 9.8, Phase 10, Phase 11, and Phase 12. All byte layouts, domain-separation labels, and HTTP/WebSocket schemas in this spec are normative and verified by cross-language test vectors in `tests/vectors/pqc_v1_vectors.json`.
 
 ---
 
@@ -1583,3 +1583,43 @@ Phase 10 appends the following capability strings to `capabilities`:
 * Valid postures: `"open"` (default), `"listening"`, `"heads_down"`.
 * **REST:** `PUT /api/v1/channels/{channel_id}/posture` (`{"posture": "<value>"}`, non-bot, `campfire` channels, active occupant/reservation). Updates LiveKit Participant Attribute `posture` and broadcasts WS `posture_updated`.
 * **WebSocket:** Control frame `{"type": "set_posture", "channel_id": "<uuid>", "posture": "<value>"}`. Fails closed if the DB session factory or channel is unavailable, enforces `channel.type == "campfire"`, private-channel membership, guest `scoped_channel_id` and active DB `FederatedGuestGrant`, drains any pruned booth exits (`booth_state_changed`), updates LiveKit attribute `posture`, and broadcasts `posture_updated`.
+
+---
+
+## 16. Phase 12 — Synchronized Bard Mode, Co-Watch Screenings & Ephemeral Activity Presence
+
+### 16.1 Capabilities & Zero-Persistence Invariant
+
+* `GET /api/v1/info` advertises `"bard_mode"`, `"cowatch_sync"`, and `"ephemeral_activity"` in `capabilities`.
+* **Zero PostgreSQL Persistence:** Bard Mode queues, Co-Watch presenter/transport state, and local Steam game activity presence live **strictly in RAM** (zero new tables, columns, or Alembic migrations). No plaintext local filenames or gameplay histories are ever stored on the server.
+* **Strict Local Media + E2EE Jukebox Only:** External streaming URLs (`http://`, `https://`, `rtsp://`, `rtmp://`, `file://`, `youtube`, `youtu.be`, `spotify`) are rejected with HTTP `422` server-side and refused client-side.
+
+### 16.2 Room Media Sync REST Endpoints (`/api/v1/channels/{channel_id}`)
+
+All request bodies use `extra="forbid"`. Bots are rejected (`403`).
+
+* `GET /media-sync`: Returns `{ "channel_id", "bard": BardState, "cowatch": CoWatchState }` (also hydrated inside `room_snapshot`).
+* `POST /bard/queue`: Enqueues either a verified server E2EE jukebox track (`source_kind="jukebox"`, `jukebox_track_id` required) or a local SFrame-streamed audio slot (`source_kind="local_stream"`, `jukebox_track_id=null`, optional opaque `title_ciphertext`, zero plaintext filenames). Rejects ASCII/C1 control chars and forbidden URL tokens. Hard cap: `50` items (`409`). Broadcasts WS `bard_state_updated`.
+* `DELETE /bard/queue/{item_id}`: Allowed for item owner, active Bard controller, or staff (`403`/`404`). Broadcasts WS `bard_state_updated`.
+* `PUT /bard/transport`: Actions `enable | disable | play | pause | seek | next | prev | clear | claim_aux` (`position_ms` clamped to track duration on `play`/`pause`/`seek`). `claim_aux` rejects hijacking an active occupant's controller role without `STAFF_ROLES`; guests are blocked from `claim_aux`, `disable`, and `clear`. Broadcasts WS `bard_state_updated`.
+* `PUT /cowatch/transport`: Actions `start | stop | play | pause | seek` with `surface_id` constrained to `^[A-Za-z0-9._-]+$` (no control chars), `playback_rate` (`0.25..2.0`), and `requested_bitrate_kbps` clamped server-side to `ServerSettings.max_stream_bitrate_kbps`. `play`/`pause`/`seek` require the active presenter; `stop` allows presenter or staff. Broadcasts WS `cowatch_state_updated`.
+* `POST /cowatch/handoff` ("Pass the Remote"): Actions `offer | accept | decline | cancel` (`target_user_id` must be an active non-bot occupant on `offer`). On `accept`, transfers `presenter_user_id`, clears `pending_handoff_to_user_id`, preserves `position_ms`, sets `playing=false`, and preserves the server bitrate cap. Broadcasts WS `cowatch_state_updated`.
+* Room leave, kick, ban, flip-to-private eviction, `room_finished`, and expired-reservation pruning automatically clear orphaned Bard controller (and pause), Co-Watch presenter, and `pending_handoff_to_user_id`, broadcasting updated state (plus `booth_state_changed` on flip-to-private eviction).
+
+### 16.3 LiveKit E2EE Reliable Media Sync Topic (`campfire-media`)
+
+* Clients exchange monotonic clock beacons over LiveKit reliable data channel topic `"campfire-media"` (SFrame-encrypted by the room `MEK`).
+* Maximum payload size: `1024` bytes UTF-8 JSON (`{"v": 1, "kind": "bard_beacon"|"cowatch_beacon", "seq", "item_id", "playing", "pos_ms", "sender_mono_ms", "rate"}`). Receivers enforce per-peer rate limiting **before** JSON decoding, never use `bytes_to_var`, fail closed when `controller_user_id`/`presenter_user_id` is empty, and anchor elapsed extrapolation to the receiver's local arrival monotonic clock (`< 50 ms` drift tolerance).
+
+### 16.4 Ephemeral Local Steam Game Activity Presence
+
+* **Strictly Opt-In (`OFF` by default):** Local client polling resolves running Steam games offline from OS state + `libraryfolders.vdf`/`appmanifest_<appid>.acf` (zero Steam Web API keys, zero OAuth, zero DLL injection).
+* **WS Client->Server Frame `set_activity`:**
+  * `{"type": "set_activity", "activity": {"title": str (1..128, ASCII/C1 control chars stripped), "app_id": int (1..2147483647), "started_at": iso_str | null} | null, "visibility": "friends_only" | "all_communities"}`
+  * Bots and guests are rejected.
+  * Rate-limited (`ws_control` + `ws_activity`); an explicit `{"type": "set_activity", "activity": null}` kill switch from a non-bot, non-guest user with active activity bypasses `ws_control` so clearing always succeeds immediately.
+* **WS Server->Client Event `activity_updated`:** `{"user_id": str, "activity": {"title", "app_id", "started_at"} | null}`.
+  * `friends_only`: strictly scoped to accepted local friends (excluding bidirectional `Friendship.status == "blocked"` and bots) — never sent to non-friend channel peers.
+  * `all_communities`: scoped to related/channel/room peers minus bidirectional blocks and bots (guests only if co-occupants).
+  * Visibility downgrades (`all_communities` -> `friends_only`), `block_user()`, last-tab WS disconnect, and forced `disconnect_user()` (kick/ban/delete/revoke) immediately send `activity: null` to peers who lost visibility and clear `_activity_audience`.
+* Hydrated on `GET /api/v1/friends` (accepted non-blocked friends) and `room_snapshot` occupants (explicitly setting `activity: null` when absent or not visible so stale badges clear).

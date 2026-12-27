@@ -319,9 +319,7 @@ async def _can_subscribe_channel(
             grant = await db.get(BotChannelGrant, (user_id, channel_id))
             return grant is not None
         if is_guest:
-            ukey = str(user_id).lower()
-            ckey = str(channel_id).lower()
-            if ckey not in hub._guest_channel_grants.get(ukey, ()):
+            if not hub.has_guest_channel_grant(user_id, channel_id):
                 return False
             g_row = (
                 await db.execute(
@@ -446,8 +444,8 @@ async def _broadcast_presence_update(
     candidates.difference_update(blocked)
 
     # Never send presence updates to bots; guests only see active room co-occupants.
-    candidates.difference_update(hub._bot_users)
-    for gkey in list(hub._guest_users.keys()):
+    candidates.difference_update(hub.bot_user_ids())
+    for gkey in hub.guest_user_ids():
         if gkey in candidates and gkey not in room_peers:
             candidates.discard(gkey)
 
@@ -544,14 +542,18 @@ async def _broadcast_activity_cleared(
     app: object,
     hub: AppWsHub,
     user_id: UUID,
+    *,
+    prev_audience: set[str] | None = None,
 ) -> None:
-    prev_audience = hub.pop_activity_audience(user_id)
-    if not prev_audience:
+    audience = (
+        set(prev_audience) if prev_audience is not None else hub.pop_activity_audience(user_id)
+    )
+    if not audience:
         return
     _, _, blocked = await _load_activity_relationships(app, user_id)
-    targets = set(prev_audience)
+    targets = set(audience)
     targets.difference_update(blocked)
-    targets.difference_update(hub._bot_users)
+    targets.difference_update(hub.bot_user_ids())
     connected = set(hub.online_user_ids())
     recipients = targets & connected
     if not recipients:
@@ -578,8 +580,8 @@ async def _broadcast_activity_update(
     if visibility == "friends_only":
         candidates.update(accepted_friends)
         candidates.difference_update(blocked)
-        candidates.difference_update(hub._bot_users)
-        candidates.difference_update(hub._guest_users.keys())
+        candidates.difference_update(hub.bot_user_ids())
+        candidates.difference_update(hub.guest_user_ids())
     else:
         room_peers: set[str] = set()
         room_state = getattr(app.state, "room_state", None)  # type: ignore[attr-defined]
@@ -591,14 +593,14 @@ async def _broadcast_activity_update(
         candidates.update(room_peers)
         candidates.update(channel_peers)
         candidates.difference_update(blocked)
-        candidates.difference_update(hub._bot_users)
-        for gkey in list(hub._guest_users.keys()):
+        candidates.difference_update(hub.bot_user_ids())
+        for gkey in hub.guest_user_ids():
             if gkey in candidates and gkey not in room_peers:
                 candidates.discard(gkey)
 
     connected = set(hub.online_user_ids())
     new_recipients = candidates & connected
-    lost_recipients = (prev_audience - new_recipients) - blocked - hub._bot_users
+    lost_recipients = (prev_audience - new_recipients) - blocked - hub.bot_user_ids()
     lost_connected = lost_recipients & connected
 
     hub.set_activity_audience(user_id, candidates)
@@ -646,6 +648,32 @@ def _validate_activity_payload(raw_activity: Any) -> tuple[dict[str, Any] | None
     else:
         return None, "activity.started_at must be an ISO-8601 string or null"
     return {"title": clean_title, "app_id": raw_app_id, "started_at": started_at}, None
+
+
+def _parse_activity_kill_switch_frame(
+    raw: str,
+    *,
+    raw_size: int,
+    is_bot: bool,
+    is_guest: bool,
+    hub: AppWsHub,
+    user_id: UUID,
+) -> dict[str, Any] | None:
+    """Parse ``raw`` only when rate-limited to allow an active user's kill switch through."""
+    if is_bot or is_guest or raw_size > 4096 or hub.get_activity(user_id) is None:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    if (
+        isinstance(parsed, dict)
+        and parsed.get("type") == "set_activity"
+        and "activity" in parsed
+        and parsed["activity"] is None
+    ):
+        return parsed
+    return None
 
 
 @router.websocket("/api/v1/ws")
@@ -733,21 +761,9 @@ async def app_websocket(websocket: WebSocket) -> None:
                 await hub.close_connection(conn, drain=True)
                 await websocket.close(code=WS_CLOSE_UNAUTHORIZED, reason="Token expired")
                 return
-            frame: dict[str, Any] | None = None
-            is_activity_kill_switch = False
             raw_size = len(raw.encode("utf-8"))
-            if raw_size <= 4096:
-                try:
-                    parsed = json.loads(raw)
-                except json.JSONDecodeError:
-                    parsed = None
-                if isinstance(parsed, dict):
-                    frame = parsed
-                    is_activity_kill_switch = (
-                        frame.get("type") == "set_activity" and frame.get("activity") is None
-                    )
             limiter = getattr(websocket.app.state, "rate_limiter", None)
-            if limiter is not None and not is_activity_kill_switch:
+            if limiter is not None:
                 try:
                     limiter.check(
                         f"ws_control:{str(user_id).lower()}",
@@ -755,14 +771,26 @@ async def app_websocket(websocket: WebSocket) -> None:
                         window_seconds=60,
                     )
                 except HTTPException:
-                    hub.enqueue_json(
-                        conn,
-                        {
-                            "type": "error",
-                            "code": "rate_limited",
-                            "detail": "Rate limit exceeded; please retry shortly",
-                        },
+                    kill_switch_frame = _parse_activity_kill_switch_frame(
+                        raw,
+                        raw_size=raw_size,
+                        is_bot=is_bot,
+                        is_guest=is_guest,
+                        hub=hub,
+                        user_id=user_id,
                     )
+                    if kill_switch_frame is None:
+                        hub.enqueue_json(
+                            conn,
+                            {
+                                "type": "error",
+                                "code": "rate_limited",
+                                "detail": "Rate limit exceeded; please retry shortly",
+                            },
+                        )
+                        continue
+                    hub.clear_activity(user_id)
+                    await _broadcast_activity_cleared(websocket.app, hub, user_id)
                     continue
             if raw_size > 4096:
                 hub.enqueue_json(
@@ -774,8 +802,13 @@ async def app_websocket(websocket: WebSocket) -> None:
                     },
                 )
                 continue
-            if frame is None:
+            try:
+                parsed = json.loads(raw)
+            except json.JSONDecodeError:
                 continue
+            if not isinstance(parsed, dict):
+                continue
+            frame = parsed
 
             frame_type = frame.get("type")
             if frame_type == "ping":
@@ -893,12 +926,12 @@ async def app_websocket(websocket: WebSocket) -> None:
                         },
                     )
                     continue
-                raw_activity = frame.get("activity")
-                if raw_activity is None:
+                if "activity" in frame and frame["activity"] is None:
                     # Instant kill switch — always permitted even when rate-limited.
                     hub.clear_activity(user_id)
                     await _broadcast_activity_cleared(websocket.app, hub, user_id)
                     continue
+                raw_activity = frame.get("activity")
                 if limiter is not None:
                     try:
                         limiter.check(
@@ -1042,9 +1075,7 @@ async def app_websocket(websocket: WebSocket) -> None:
                         )
                         continue
                     if is_guest:
-                        ukey = str(user_id).lower()
-                        ckey = str(posture_cid).lower()
-                        if ckey not in hub._guest_channel_grants.get(ukey, ()):
+                        if not hub.has_guest_channel_grant(user_id, posture_cid):
                             hub.enqueue_json(
                                 conn,
                                 {

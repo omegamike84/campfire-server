@@ -7,6 +7,7 @@ import contextlib
 import json
 import logging
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -85,9 +86,45 @@ class AppWsHub:
         self._conn_channel: dict[WsConnection, str] = {}
         self._activities: dict[str, dict[str, Any]] = {}
         self._activity_audience: dict[str, set[str]] = {}
+        self._activity_cleared_callback: (
+            Callable[[str, set[str]], Awaitable[None]] | None
+        ) = None
         self._max_connections_per_user = max_connections_per_user
         self._send_timeout_seconds = send_timeout_seconds
         self._queue_maxsize = queue_maxsize
+
+    def set_activity_cleared_callback(
+        self,
+        callback: Callable[[str, set[str]], Awaitable[None]] | None,
+    ) -> None:
+        """Register an async hook invoked when ``disconnect_user`` clears an activity audience."""
+        self._activity_cleared_callback = callback
+
+    def is_bot_user(self, user_id: str | UUID) -> bool:
+        """Return ``True`` if ``user_id`` is registered as a bot user."""
+        return _norm_id(user_id) in self._bot_users
+
+    def bot_user_ids(self) -> frozenset[str]:
+        """Return a snapshot of known bot user IDs."""
+        return frozenset(self._bot_users)
+
+    def is_guest_user(self, user_id: str | UUID) -> bool:
+        """Return ``True`` if ``user_id`` is currently registered as a guest user."""
+        return _norm_id(user_id) in self._guest_users
+
+    def guest_user_ids(self) -> frozenset[str]:
+        """Return a snapshot of currently registered guest user IDs."""
+        return frozenset(self._guest_users.keys())
+
+    def has_guest_channel_grant(
+        self,
+        guest_user_id: str | UUID,
+        channel_id: str | UUID,
+    ) -> bool:
+        """Return ``True`` if ``channel_id`` is in the guest's cached WS allowlist."""
+        return _norm_id(channel_id) in self._guest_channel_grants.get(
+            _norm_id(guest_user_id), ()
+        )
 
     def set_bot_channels(
         self,
@@ -452,6 +489,22 @@ class AppWsHub:
         """Clear and return the last broadcast audience user IDs for ``user_id``'s activity."""
         return self._activity_audience.pop(_norm_id(user_id), set())
 
+    def remove_from_activity_audience(
+        self,
+        subject_user_id: str | UUID,
+        viewer_user_id: str | UUID,
+    ) -> bool:
+        """Remove ``viewer_user_id`` from ``subject_user_id``'s cached activity audience."""
+        skey = _norm_id(subject_user_id)
+        vkey = _norm_id(viewer_user_id)
+        audience = self._activity_audience.get(skey)
+        if not audience or vkey not in audience:
+            return False
+        audience.discard(vkey)
+        if not audience:
+            del self._activity_audience[skey]
+        return True
+
     def online_user_ids(self) -> list[str]:
         return list(self._connections.keys())
 
@@ -661,27 +714,43 @@ class AppWsHub:
         code: int = 4403,
         reason: str = "kicked",
     ) -> int:
-        """Close all WebSocket connections owned by ``user_id``."""
+        """Close all WebSocket connections owned by ``user_id`` and clear activity audience."""
         ukey = _norm_id(user_id)
         bucket = self._connections.pop(ukey, None)
         self._presence.pop(ukey, None)
         self._activities.pop(ukey, None)
-        if not bucket:
-            return 0
+        cleared_audience = self._activity_audience.pop(ukey, set())
+        was_guest = self._guest_users.pop(ukey, None) is not None
         closed = 0
-        for conn in list(bucket):
-            conn.closed = True
-            self._remove_conn_channel(conn)
-            if conn.writer_task is not None and not conn.writer_task.done():
-                conn.writer_task.cancel()
-            try:
-                await conn.websocket.close(code=code, reason=reason)
-            except Exception as exc:
-                logger.debug(
-                    "failed closing websocket during disconnect_user",
-                    extra={"user_id": ukey, "error": type(exc).__name__},
-                )
-            closed += 1
+        if bucket:
+            for conn in list(bucket):
+                conn.closed = True
+                self._remove_conn_channel(conn)
+                if conn.writer_task is not None and not conn.writer_task.done():
+                    conn.writer_task.cancel()
+                try:
+                    await conn.websocket.close(code=code, reason=reason)
+                except Exception as exc:
+                    logger.debug(
+                        "failed closing websocket during disconnect_user",
+                        extra={"user_id": ukey, "error": type(exc).__name__},
+                    )
+                closed += 1
+        if cleared_audience and not was_guest:
+            if self._activity_cleared_callback is not None:
+                await self._activity_cleared_callback(ukey, cleared_audience)
+            else:
+                recipients = {
+                    peer
+                    for peer in cleared_audience
+                    if peer in self._connections and peer not in self._bot_users
+                }
+                if recipients:
+                    await self.send_to_users(
+                        recipients,
+                        "activity_updated",
+                        {"user_id": ukey, "activity": None},
+                    )
         return closed
 
     async def disconnect_domain_guests(

@@ -952,9 +952,23 @@ async def block_user(
                 )
 
     if ws_hub is not None:
+        caller_had_target = ws_hub.remove_from_activity_audience(target_id, caller_id)
+        target_had_caller = ws_hub.remove_from_activity_audience(caller_id, target_id)
         await ws_hub.send_to_user(
             caller_id, "friend_updated", _ws_friendship_payload(caller_pub)
         )
+        if caller_had_target:
+            await ws_hub.send_to_user(
+                caller_id,
+                "activity_updated",
+                {"user_id": str(target_id), "activity": None},
+            )
+        if target_had_caller and not target_is_remote:
+            await ws_hub.send_to_user(
+                target_id,
+                "activity_updated",
+                {"user_id": str(caller_id), "activity": None},
+            )
         if target_had_non_blocked:
             await ws_hub.send_to_user(
                 target_id,

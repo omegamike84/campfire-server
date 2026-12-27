@@ -861,6 +861,24 @@ def create_app(
     app.state.dm_calls = dm_calls_manager or DmCallManager()
     app.state.campfire_lit_state = hearth.CampfireLitTracker()
     app.state.ws_hub = ws_hub or AppWsHub()
+    if hasattr(app.state.ws_hub, "set_activity_cleared_callback"):
+
+        async def _on_disconnect_activity_cleared(
+            user_id_str: str,
+            prev_audience: set[str],
+        ) -> None:
+            try:
+                uid = UUID(user_id_str)
+            except ValueError:
+                return
+            await ws._broadcast_activity_cleared(
+                app,
+                app.state.ws_hub,
+                uid,
+                prev_audience=prev_audience,
+            )
+
+        app.state.ws_hub.set_activity_cleared_callback(_on_disconnect_activity_cleared)
     app.state.livekit_service = livekit_service or LiveKitService(cfg)
     app.state.federation_client = federation_client or HttpFederationClient()
 

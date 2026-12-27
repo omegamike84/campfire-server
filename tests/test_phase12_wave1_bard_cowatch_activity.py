@@ -7,7 +7,7 @@ import json
 import os
 import secrets
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -20,6 +20,7 @@ from sqlalchemy.pool import StaticPool
 
 from campfire_server.config import Settings
 from campfire_server.db import Base, CustomJukeboxTrack, ServerSettings, User
+from campfire_server.db.models import Channel, FederatedGuestGrant, FederatedPeer
 from campfire_server.main import create_app
 from campfire_server.pqc import (
     ARGON2_HASH_LEN,
@@ -1140,3 +1141,551 @@ def test_flip_to_private_broadcasts_booth_bard_and_cowatch_cleanup(tmp_path: Pat
 
         cw_evt = next(e for e in ws_hub.channel_events if e["type"] == "cowatch_state_updated")
         assert cw_evt["payload"]["cowatch"]["active"] is False
+
+
+def test_multitab_ws_disconnect_and_forced_disconnect_user_activity_cleanup(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+
+    env = _build_env(tmp_path)
+    ws_hub: _RecordingWsHub = env["ws_hub"]
+    with TestClient(env["app"]) as client:
+        owner_b = _make_device_bundle()
+        owner = _register_user(
+            client, "owner_mt", owner_b, promote_engine=env["engine"], role="owner"
+        )
+        owner_tok = owner["access_token"]
+        owner_id = owner["user"]["id"]
+
+        inv = _create_invite(client, owner_tok)
+        friend_b = _make_device_bundle()
+        friend = _register_user(client, "friend_mt", friend_b, invite_code=inv)
+        friend_tok = friend["access_token"]
+
+        blocked_b = _make_device_bundle()
+        blocked = _register_user(client, "blocked_mt", blocked_b, invite_code=inv)
+        blocked_tok = blocked["access_token"]
+        blocked_id = blocked["user"]["id"]
+
+        ch_id = client.post(
+            "/api/v1/channels",
+            json={"name": "mt-room", "type": "campfire"},
+            headers=_bearer(owner_tok),
+        ).json()["id"]
+
+        # Friendship owner <-> friend.
+        client.post(
+            "/api/v1/friends/request",
+            json={"handle": "friend_mt"},
+            headers=_bearer(owner_tok),
+        )
+        assert (
+            client.post(
+                f"/api/v1/friends/{owner_id}/accept",
+                headers=_bearer(friend_tok),
+            ).status_code
+            == 200
+        )
+
+        # Multi-tab: open tab1 + tab2 for owner; closing tab1 preserves activity.
+        with client.websocket_connect("/api/v1/ws") as friend_ws:
+            _ws_auth(friend_ws, friend_tok)
+            tab1_cm = client.websocket_connect("/api/v1/ws")
+            tab2_cm = client.websocket_connect("/api/v1/ws")
+            tab1 = tab1_cm.__enter__()
+            tab2 = tab2_cm.__enter__()
+            try:
+                _ws_auth(tab1, owner_tok)
+                _ws_auth(tab2, owner_tok)
+                tab1.send_text(
+                    json.dumps(
+                        {
+                            "type": "set_activity",
+                            "activity": {"title": "Balatro", "app_id": 2379780},
+                            "visibility": "friends_only",
+                        }
+                    )
+                )
+                _drain_until(tab1, "activity_updated")
+                f_evt = _drain_until(friend_ws, "activity_updated")
+                assert f_evt["payload"]["activity"]["title"] == "Balatro"
+
+                # Close tab1 first; tab2 is STILL connected -> activity must persist.
+                tab1_cm.__exit__(None, None, None)
+                tab1_cm = None
+                assert ws_hub.get_activity(owner_id) is not None
+                assert ws_hub.connection_count(owner_id) == 1
+            finally:
+                if tab1_cm is not None:
+                    tab1_cm.__exit__(None, None, None)
+                tab2_cm.__exit__(None, None, None)
+
+            # Closing tab2 (last socket) clears activity & broadcasts activity: None.
+            assert ws_hub.get_activity(owner_id) is None
+            assert ws_hub.get_activity_audience(owner_id) == set()
+            clr_evt = _drain_until(friend_ws, "activity_updated")
+            assert clr_evt["payload"]["user_id"] == owner_id
+            assert clr_evt["payload"]["activity"] is None
+
+        # Forced disconnect_user() clears _activity_audience and broadcasts activity: None,
+        # while excluding blocked users and bots.
+        bot_tok = _create_bot_token(client, owner_tok, ch_id)
+        with (
+            client.websocket_connect("/api/v1/ws") as owner_ws,
+            client.websocket_connect("/api/v1/ws") as friend_ws,
+            client.websocket_connect("/api/v1/ws") as blocked_ws,
+            client.websocket_connect("/api/v1/ws") as bot_ws,
+        ):
+            _ws_auth(owner_ws, owner_tok)
+            _ws_auth(friend_ws, friend_tok)
+            _ws_auth(blocked_ws, blocked_tok)
+            _ws_auth(bot_ws, bot_tok)
+
+            for ws in (owner_ws, friend_ws, blocked_ws):
+                ws.send_text(json.dumps({"type": "subscribe_channel", "channel_id": ch_id}))
+                _drain_until(ws, "subscribed")
+
+            owner_ws.send_text(
+                json.dumps(
+                    {
+                        "type": "set_activity",
+                        "activity": {"title": "Hades II", "app_id": 1145350},
+                        "visibility": "all_communities",
+                    }
+                )
+            )
+            _drain_until(owner_ws, "activity_updated")
+            _drain_until(friend_ws, "activity_updated")
+            _drain_until(blocked_ws, "activity_updated")
+
+            # Block AFTER blocked_ws was in the audience, and verify block clears audience & sends
+            # activity_updated: null immediately.
+            ws_hub.user_events.clear()
+            b_resp = client.post(
+                f"/api/v1/friends/{blocked_id}/block",
+                headers=_bearer(owner_tok),
+            )
+            assert b_resp.status_code == 200
+            blk_clear = _drain_until(blocked_ws, "activity_updated")
+            assert blk_clear["payload"]["user_id"] == owner_id
+            assert blk_clear["payload"]["activity"] is None
+
+            # Force disconnect_user (e.g., kick/ban/revocation path).
+            ws_hub.user_events.clear()
+            assert ws_hub.get_activity_audience(owner_id)
+            closed = asyncio.run(ws_hub.disconnect_user(owner_id, code=4403, reason="kicked"))
+            assert closed == 1
+            assert ws_hub.get_activity(owner_id) is None
+            assert ws_hub.get_activity_audience(owner_id) == set()
+
+            f_clear = _drain_until(friend_ws, "activity_updated")
+            assert f_clear["payload"]["user_id"] == owner_id
+            assert f_clear["payload"]["activity"] is None
+
+            for evt in ws_hub.user_events:
+                if evt["type"] == "activity_updated" and evt["payload"]["user_id"] == owner_id:
+                    assert blocked_id.lower() not in evt["user_ids"]
+                    assert not (evt["user_ids"] & ws_hub.bot_user_ids())
+
+
+def test_bard_claim_aux_guards_guest_restriction_remove_edges_and_pause_clamp(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+
+    env = _build_env(tmp_path)
+    with TestClient(env["app"]) as client:
+        owner_b = _make_device_bundle()
+        owner = _register_user(
+            client, "owner_bg", owner_b, promote_engine=env["engine"], role="owner"
+        )
+        owner_tok = owner["access_token"]
+        owner_id = owner["user"]["id"]
+
+        inv = _create_invite(client, owner_tok)
+        alice_b = _make_device_bundle()
+        alice = _register_user(client, "alice_bg", alice_b, invite_code=inv)
+        alice_tok = alice["access_token"]
+        alice_id = alice["user"]["id"]
+
+        bob_b = _make_device_bundle()
+        bob = _register_user(client, "bob_bg", bob_b, invite_code=inv)
+        bob_tok = bob["access_token"]
+        bob_id = bob["user"]["id"]
+
+        ch_id = client.post(
+            "/api/v1/channels",
+            json={"name": "bard-guard", "type": "campfire"},
+            headers=_bearer(owner_tok),
+        ).json()["id"]
+
+        # Create a visiting federated guest with an active grant to ch_id.
+        guest_b = _make_device_bundle()
+        guest = _register_user(client, "guest_bg", guest_b, invite_code=inv)
+        guest_tok = guest["access_token"]
+        guest_id = UUID(guest["user"]["id"])
+        with SyncSession(env["engine"]) as s:
+            cfg_row = s.get(ServerSettings, 1)
+            assert cfg_row is not None
+            cfg_row.federation_enabled = True
+            s.add(
+                FederatedPeer(
+                    domain="remote.example",
+                    base_url="https://remote.example",
+                    community_name="Remote Camp",
+                    server_sig_public_key=b"\x02" * 32,
+                    fingerprint_sha384="b" * 96,
+                    status="peered",
+                    allow_campfires=True,
+                )
+            )
+            ch_row = s.get(Channel, UUID(ch_id))
+            assert ch_row is not None
+            ch_row.federation_access = "federated_public"
+            gu = s.get(User, guest_id)
+            assert gu is not None
+            gu.role = "guest"
+            gu.is_remote = True
+            gu.home_domain = "remote.example"
+            s.add(
+                FederatedGuestGrant(
+                    user_id=guest_id,
+                    channel_id=UUID(ch_id),
+                    peer_domain="remote.example",
+                    min_epoch=1,
+                    granted_at=datetime.now(UTC),
+                    expires_at=datetime.now(UTC) + timedelta(hours=1),
+                )
+            )
+            s.commit()
+
+        for tok in (owner_tok, alice_tok, bob_tok, guest_tok):
+            r = client.post(f"/api/v1/channels/{ch_id}/join", json={}, headers=_bearer(tok))
+            assert r.status_code == 200, r.text
+
+        # Guest rejected from claim_aux, disable, clear.
+        for action in ("claim_aux", "disable", "clear"):
+            gr = client.put(
+                f"/api/v1/channels/{ch_id}/bard/transport",
+                json={"action": action},
+                headers=_bearer(guest_tok),
+            )
+            assert gr.status_code == 403, f"Expected 403 for guest action={action}"
+
+        # Empty-queue next/prev reset safely.
+        en = client.put(
+            f"/api/v1/channels/{ch_id}/bard/transport",
+            json={"action": "enable"},
+            headers=_bearer(alice_tok),
+        )
+        assert en.status_code == 200
+        assert en.json()["bard"]["controller_user_id"] == alice_id
+        for action in ("next", "prev"):
+            rr = client.put(
+                f"/api/v1/channels/{ch_id}/bard/transport",
+                json={"action": action},
+                headers=_bearer(alice_tok),
+            )
+            assert rr.status_code == 200
+            assert rr.json()["bard"]["current_index"] == 0
+            assert rr.json()["bard"]["position_ms"] == 0
+            assert rr.json()["bard"]["playing"] is False
+
+        # Non-staff Bob cannot hijack claim_aux while Alice is active in room -> 403.
+        hijack = client.put(
+            f"/api/v1/channels/{ch_id}/bard/transport",
+            json={"action": "claim_aux"},
+            headers=_bearer(bob_tok),
+        )
+        assert hijack.status_code == 403
+
+        # Staff owner CAN override claim_aux.
+        override = client.put(
+            f"/api/v1/channels/{ch_id}/bard/transport",
+            json={"action": "claim_aux"},
+            headers=_bearer(owner_tok),
+        )
+        assert override.status_code == 200
+        assert override.json()["bard"]["controller_user_id"] == owner_id
+
+        # Enqueue 3 items; test pause position clamp + remove before/at/after current_index.
+        ids = []
+        for dur in (10_000, 20_000, 30_000):
+            qr = client.post(
+                f"/api/v1/channels/{ch_id}/bard/queue",
+                json={"source_kind": "local_stream", "duration_ms": dur},
+                headers=_bearer(owner_tok),
+            )
+            assert qr.status_code == 200
+            ids.append(qr.json()["bard"]["queue"][-1]["item_id"])
+
+        client.put(
+            f"/api/v1/channels/{ch_id}/bard/transport",
+            json={"action": "play", "queue_index": 1},
+            headers=_bearer(owner_tok),
+        )
+        # Pause clamps position_ms to current track duration (20_000).
+        ps = client.put(
+            f"/api/v1/channels/{ch_id}/bard/transport",
+            json={"action": "pause", "position_ms": 999_999},
+            headers=_bearer(owner_tok),
+        )
+        assert ps.status_code == 200
+        assert ps.json()["bard"]["position_ms"] == 20_000
+
+        # Remove AFTER current_index (idx 2 while cur=1) -> cur stays 1.
+        r_after = client.delete(
+            f"/api/v1/channels/{ch_id}/bard/queue/{ids[2]}",
+            headers=_bearer(owner_tok),
+        )
+        assert r_after.status_code == 200
+        assert r_after.json()["bard"]["current_index"] == 1
+
+        # Remove BEFORE current_index (idx 0 while cur=1) -> cur decrements to 0.
+        r_before = client.delete(
+            f"/api/v1/channels/{ch_id}/bard/queue/{ids[0]}",
+            headers=_bearer(owner_tok),
+        )
+        assert r_before.status_code == 200
+        assert r_before.json()["bard"]["current_index"] == 0
+
+        # Re-add item and remove AT current_index (idx 1 -> end of queue) -> cur moves back & stops.
+        q_extra = client.post(
+            f"/api/v1/channels/{ch_id}/bard/queue",
+            json={"source_kind": "local_stream", "duration_ms": 15_000},
+            headers=_bearer(owner_tok),
+        )
+        extra_id = q_extra.json()["bard"]["queue"][-1]["item_id"]
+        client.put(
+            f"/api/v1/channels/{ch_id}/bard/transport",
+            json={"action": "play", "queue_index": 1},
+            headers=_bearer(owner_tok),
+        )
+        r_at = client.delete(
+            f"/api/v1/channels/{ch_id}/bard/queue/{extra_id}",
+            headers=_bearer(owner_tok),
+        )
+        assert r_at.status_code == 200
+        assert r_at.json()["bard"]["current_index"] == 0
+        assert r_at.json()["bard"]["position_ms"] == 0
+        assert r_at.json()["bard"]["playing"] is False
+
+        # After controller leaves, Bob CAN claim_aux.
+        leave_owner = client.post(
+            f"/api/v1/channels/{ch_id}/leave", headers=_bearer(owner_tok)
+        )
+        assert leave_owner.status_code == 200
+        bob_claim = client.put(
+            f"/api/v1/channels/{ch_id}/bard/transport",
+            json={"action": "claim_aux"},
+            headers=_bearer(bob_tok),
+        )
+        assert bob_claim.status_code == 200
+        assert bob_claim.json()["bard"]["controller_user_id"] == bob_id
+
+        # Validation hardening: rtmp://, youtu.be, control chars, surface_id regex.
+        for bad_title in (
+            "rtmp://live.example/stream",
+            "https://youtu.be/dQw4w9WgXcQ",
+            "youtu.be/shortlink",
+            "bad\x00title",
+            "bad\ntitle",
+            "bad\x7ftitle",
+            "bad\x85title",
+        ):
+            vr = client.post(
+                f"/api/v1/channels/{ch_id}/bard/queue",
+                json={"source_kind": "local_stream", "title_ciphertext": bad_title},
+                headers=_bearer(bob_tok),
+            )
+            assert vr.status_code == 422, f"Expected 422 for {bad_title!r}"
+
+        for bad_surf in ("Screen main", "Screen/1", "Screen\nmain", "Screen\x001", "a;b"):
+            sr = client.put(
+                f"/api/v1/channels/{ch_id}/cowatch/transport",
+                json={"action": "start", "surface_id": bad_surf},
+                headers=_bearer(bob_tok),
+            )
+            assert sr.status_code == 422, f"Expected 422 for surface_id={bad_surf!r}"
+
+        # _hydrate_snapshot_activities sets activity=None when zero occupants have activity.
+        asyncio.run(env["room_state"].mark_joined(ch_id, alice_id, {"display_name": "Alice"}))
+        snap_resp = client.post(
+            f"/api/v1/channels/{ch_id}/join", json={}, headers=_bearer(bob_tok)
+        )
+        assert snap_resp.status_code == 200
+        for occ in snap_resp.json()["room_snapshot"]["occupants"]:
+            assert "activity" in occ
+            assert occ["activity"] is None
+
+
+def test_cowatch_pending_handoff_leave_and_expired_reservation_cleanup() -> None:
+    import asyncio
+
+    now = [100.0]
+    rs = RoomStateManager(clock=lambda: now[0])
+    ch = uuid4()
+    alice = str(uuid4())
+    bob = str(uuid4())
+
+    async def _run() -> None:
+        # 1. pending_handoff_to_user_id cleared when target leaves.
+        assert await rs.reserve_slot(ch, alice, 4, ttl_s=30.0)
+        assert await rs.reserve_slot(ch, bob, 4, ttl_s=30.0)
+        await rs.bard_transport(ch, alice, "enable")
+        await rs.bard_enqueue(ch, alice, source_kind="local_stream", duration_ms=10_000)
+        await rs.bard_transport(ch, alice, "play")
+        await rs.cowatch_transport(ch, alice, "start")
+        await rs.cowatch_handoff(ch, alice, "offer", target_user_id=bob)
+
+        leave_bob = await rs.mark_left(ch, bob)
+        assert leave_bob.cowatch_updated is not None
+        assert leave_bob.cowatch_updated["active"] is True
+        assert leave_bob.cowatch_updated["presenter_user_id"] == alice
+        assert leave_bob.cowatch_updated["pending_handoff_to_user_id"] is None
+
+        # 2. Expired reservation clears orphaned Bard controller (+ pauses) & Co-Watch presenter.
+        now[0] = 200.0
+        snap = await rs.get_media_sync_snapshot(ch)
+        assert snap["bard"]["controller_user_id"] is None
+        assert snap["bard"]["playing"] is False
+        assert snap["cowatch"]["active"] is False
+        assert snap["cowatch"]["presenter_user_id"] is None
+
+        # 3. Expired reservation also clears pending_handoff_to_user_id while presenter stays.
+        assert await rs.reserve_slot(ch, alice, 4, ttl_s=30.0)
+        await rs.mark_joined(ch, alice)
+        assert await rs.reserve_slot(ch, bob, 4, ttl_s=10.0)
+        await rs.cowatch_transport(ch, alice, "start")
+        await rs.cowatch_handoff(ch, alice, "offer", target_user_id=bob)
+        now[0] = 215.0
+        snap2 = await rs.get_media_sync_snapshot(ch)
+        assert snap2["cowatch"]["active"] is True
+        assert snap2["cowatch"]["presenter_user_id"] == alice
+        assert snap2["cowatch"]["pending_handoff_to_user_id"] is None
+
+    asyncio.run(_run())
+
+
+def test_ws_control_rate_limit_kill_switch_hardening(tmp_path: Path) -> None:
+    env = _build_env(tmp_path)
+    with TestClient(env["app"]) as client:
+        owner_b = _make_device_bundle()
+        owner = _register_user(
+            client, "owner_rl", owner_b, promote_engine=env["engine"], role="owner"
+        )
+        owner_tok = owner["access_token"]
+        owner_id = owner["user"]["id"]
+
+        inv = _create_invite(client, owner_tok)
+        guest_b = _make_device_bundle()
+        guest = _register_user(client, "guest_rl", guest_b, invite_code=inv)
+        guest_tok = guest["access_token"]
+        guest_id = UUID(guest["user"]["id"])
+
+        ch_id = client.post(
+            "/api/v1/channels",
+            json={"name": "rl-room", "type": "campfire"},
+            headers=_bearer(owner_tok),
+        ).json()["id"]
+
+        with SyncSession(env["engine"]) as s:
+            cfg_row = s.get(ServerSettings, 1)
+            assert cfg_row is not None
+            cfg_row.federation_enabled = True
+            s.add(
+                FederatedPeer(
+                    domain="remote.example",
+                    base_url="https://remote.example",
+                    community_name="Remote Camp",
+                    server_sig_public_key=b"\x02" * 32,
+                    fingerprint_sha384="b" * 96,
+                    status="peered",
+                    allow_campfires=True,
+                )
+            )
+            ch_row = s.get(Channel, UUID(ch_id))
+            assert ch_row is not None
+            ch_row.federation_access = "federated_public"
+            gu = s.get(User, guest_id)
+            assert gu is not None
+            gu.role = "guest"
+            gu.is_remote = True
+            gu.home_domain = "remote.example"
+            s.add(
+                FederatedGuestGrant(
+                    user_id=guest_id,
+                    channel_id=UUID(ch_id),
+                    peer_domain="remote.example",
+                    min_epoch=1,
+                    granted_at=datetime.now(UTC),
+                    expires_at=datetime.now(UTC) + timedelta(hours=1),
+                )
+            )
+            s.commit()
+
+        bot_tok = _create_bot_token(client, owner_tok, ch_id)
+
+        # Bot spamming {"type":"set_activity","activity":null} MUST hit ws_control rate_limited.
+        with client.websocket_connect("/api/v1/ws") as bot_ws:
+            _ws_auth(bot_ws, bot_tok)
+            got_rl = False
+            for _ in range(35):
+                bot_ws.send_text(json.dumps({"type": "set_activity", "activity": None}))
+                msg = bot_ws.receive_json()
+                if msg.get("type") == "error" and msg.get("code") == "rate_limited":
+                    got_rl = True
+                    break
+            assert got_rl, "Bot must be rate-limited by ws_control on set_activity: null"
+
+        # Guest spamming {"type":"set_activity","activity":null} MUST hit ws_control rate_limited.
+        with client.websocket_connect("/api/v1/ws") as guest_ws:
+            _ws_auth(guest_ws, guest_tok)
+            got_rl = False
+            for _ in range(35):
+                guest_ws.send_text(json.dumps({"type": "set_activity", "activity": None}))
+                msg = guest_ws.receive_json()
+                if msg.get("type") == "error" and msg.get("code") == "rate_limited":
+                    got_rl = True
+                    break
+            assert got_rl, "Guest must be rate-limited by ws_control on set_activity: null"
+
+        # Real user WITH active activity can bypass ws_control ONCE to kill-switch,
+        # and once cleared, subsequent set_activity: null frames hit rate_limited.
+        with client.websocket_connect("/api/v1/ws") as owner_ws:
+            _ws_auth(owner_ws, owner_tok)
+            owner_ws.send_text(
+                json.dumps(
+                    {
+                        "type": "set_activity",
+                        "activity": {"title": "Stardew Valley", "app_id": 413150},
+                        "visibility": "friends_only",
+                    }
+                )
+            )
+            _drain_until(owner_ws, "activity_updated")
+            assert env["ws_hub"].get_activity(owner_id) is not None
+
+            # Exhaust ws_control with pings.
+            hit_rl = False
+            for _ in range(35):
+                owner_ws.send_text(json.dumps({"type": "ping"}))
+                msg = owner_ws.receive_json()
+                if msg.get("type") == "error" and msg.get("code") == "rate_limited":
+                    hit_rl = True
+                    break
+            assert hit_rl
+
+            # Kill switch succeeds while ws_control is exhausted & activity is active.
+            owner_ws.send_text(json.dumps({"type": "set_activity", "activity": None}))
+            cleared_msg = _drain_until(owner_ws, "activity_updated")
+            assert cleared_msg["payload"]["user_id"] == owner_id
+            assert cleared_msg["payload"]["activity"] is None
+            assert env["ws_hub"].get_activity(owner_id) is None
+
+            # Once cleared, subsequent set_activity: null frames hit rate_limited.
+            owner_ws.send_text(json.dumps({"type": "set_activity", "activity": None}))
+            rl_after = owner_ws.receive_json()
+            assert rl_after["type"] == "error"
+            assert rl_after["code"] == "rate_limited"
