@@ -1,0 +1,10 @@
+# Docker Compose override for LAN / internal CA deployment mode.
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.lan.yml up -d --build
+#
+# Clients verify the server certificate via TOFU SHA-384 fingerprint pinning.
+
+services:
+  caddy:
+    volumes:
+      - ./Caddyfile.lan:/etc/caddy/Caddyfile:ro

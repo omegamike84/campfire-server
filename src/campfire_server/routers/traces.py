@@ -482,6 +482,11 @@ async def create_trace(
 ) -> TracePublic:
     """Create a zero-knowledge expiring Hearth Trace anchored to a scene surface."""
     channel = await _require_non_dm_channel(db, channel_id, auth)
+    if channel.is_archived:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="channel_archived",
+        )
     check_rate_limit(
         request,
         "hearth_trace_create",

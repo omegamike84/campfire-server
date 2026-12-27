@@ -905,6 +905,7 @@ def create_app(
             "hearth_rituals",
             "webpush_wakeup",
             "hearth_traces",
+            "archive_import",
         ):
             if cap not in caps:
                 caps.append(cap)

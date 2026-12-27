@@ -1,0 +1,37 @@
+#cloud-config
+# Campfire Self-Hosted Server — Generic Ubuntu / Debian Cloud-Init Template
+# Replace campfire.example.com and admin@example.com before provisioning.
+
+package_update: true
+package_upgrade: true
+packages:
+  - ca-certificates
+  - curl
+  - git
+  - openssl
+  - python3
+  - ufw
+
+write_files:
+  - path: /etc/campfire/bootstrap.env
+    permissions: "0600"
+    content: |
+      CAMPFIRE_MODE=acme
+      CAMPFIRE_DOMAIN=campfire.example.com
+      CAMPFIRE_COMMUNITY_NAME=My Campfire Community
+      CAMPFIRE_OWNER_USERNAME=owner
+      CAMPFIRE_OWNER_DISPLAY_NAME=Owner
+
+runcmd:
+  - curl -fsSL https://get.docker.com | sh
+  - systemctl enable --now docker
+  - ufw default deny incoming
+  - ufw default allow outgoing
+  - ufw allow 22/tcp
+  - ufw allow 80/tcp
+  - ufw allow 443/tcp
+  - ufw allow 7881/tcp
+  - ufw allow 7882/udp
+  - ufw --force enable
+  - git clone --branch main https://github.com/campfire/campfire-server.git /opt/campfire-server
+  - bash -lc 'source /etc/campfire/bootstrap.env && /opt/campfire-server/scripts/bootstrap_campfire.sh --non-interactive --mode "$CAMPFIRE_MODE" --domain "$CAMPFIRE_DOMAIN" --community-name "$CAMPFIRE_COMMUNITY_NAME" --owner-username "$CAMPFIRE_OWNER_USERNAME" --owner-display-name "$CAMPFIRE_OWNER_DISPLAY_NAME" | tee /root/campfire-bootstrap.log && chmod 600 /root/campfire-bootstrap.log'

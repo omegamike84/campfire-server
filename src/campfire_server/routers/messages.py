@@ -8,8 +8,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import UTC, datetime
-from typing import Annotated
+from datetime import UTC, datetime, timedelta
+from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
@@ -71,6 +71,7 @@ from campfire_server.security.deps import (
     ensure_staff_mfa_enrolled,
     get_current_auth,
     get_db,
+    require_role,
 )
 from campfire_server.security.rate_limit import check_rate_limit
 from campfire_server.security.server_secrets import encrypt_mod_log_note
@@ -82,6 +83,46 @@ logger = logging.getLogger("campfire_server.routers.messages")
 router = APIRouter(prefix="/api/v1/channels/{channel_id}/messages", tags=["messages"])
 
 _MAX_CIPHERTEXT_BYTES = 64 * 1024  # 64 KiB encrypted message envelope cap
+_IMPORT_SIG_VERIFY_CONCURRENCY = 4
+_MIN_IMPORT_CREATED_AT = datetime(1990, 1, 1, tzinfo=UTC)
+_MAX_IMPORT_FUTURE_SKEW = timedelta(minutes=5)
+
+
+class ImportMessageItem(BaseModel):
+    """Strict ciphertext-only message item for batch archive import."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: UUID
+    epoch: Annotated[int, Field(ge=1)]
+    reply_to_id: UUID | None = None
+    message_type: Literal["default", "system"] = "default"
+    nonce: str
+    ciphertext: str
+    sender_sig: str
+    created_at: datetime | None = None
+    attachment_ids: list[UUID] = Field(
+        default_factory=list,
+        max_length=MAX_ATTACHMENTS_PER_MESSAGE,
+    )
+
+
+class ImportMessageBatchRequest(BaseModel):
+    """Strict batch archive import request (owner/admin only, ciphertext-only)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    sender_device_id: UUID
+    messages: Annotated[list[ImportMessageItem], Field(min_length=1, max_length=100)]
+
+
+class ImportMessageBatchResponse(BaseModel):
+    """Summary returned after an idempotent batch archive import."""
+
+    channel_id: UUID
+    imported_count: int
+    skipped_duplicate_count: int
+    imported_ids: list[UUID]
 
 
 class CreateMessageRequest(BaseModel):
@@ -172,6 +213,47 @@ def _message_to_public(
     )
 
 
+async def _advance_read_seq_for_users(
+    db: AsyncSession,
+    channel_id: UUID,
+    user_ids: list[UUID],
+    *,
+    delta: int,
+    now: datetime,
+) -> None:
+    if not user_ids or delta <= 0:
+        return
+    if hasattr(db, "get_bind"):
+        bind = db.get_bind()
+    else:
+        raw_session = getattr(db, "_s", None)
+        bind = raw_session.get_bind() if raw_session is not None else None
+    dialect_name = bind.dialect.name if bind is not None else "postgresql"
+    if dialect_name == "sqlite":
+        from sqlalchemy.dialects.sqlite import insert as dialect_insert
+    else:
+        from sqlalchemy.dialects.postgresql import insert as dialect_insert
+
+    for uid in user_ids:
+        stmt = dialect_insert(ChannelReadState).values(
+            user_id=uid,
+            channel_id=channel_id,
+            last_read_message_id=None,
+            unread_count=0,
+            last_read_seq=delta,
+            muted=False,
+            updated_at=now,
+        )
+        stmt = stmt.on_conflict_do_update(
+            index_elements=[ChannelReadState.user_id, ChannelReadState.channel_id],
+            set_={
+                "last_read_seq": ChannelReadState.last_read_seq + delta,
+                "updated_at": now,
+            },
+        )
+        await db.execute(stmt)
+
+
 async def _increment_unread_counts(
     db: AsyncSession,
     channel: Channel,
@@ -213,38 +295,7 @@ async def _increment_unread_counts(
             )
         ).scalars().all()
     )
-    if not skip_ids:
-        return
-
-    if hasattr(db, "get_bind"):
-        bind = db.get_bind()
-    else:
-        raw_session = getattr(db, "_s", None)
-        bind = raw_session.get_bind() if raw_session is not None else None
-    dialect_name = bind.dialect.name if bind is not None else "postgresql"
-    if dialect_name == "sqlite":
-        from sqlalchemy.dialects.sqlite import insert as dialect_insert
-    else:
-        from sqlalchemy.dialects.postgresql import insert as dialect_insert
-
-    for uid in skip_ids:
-        stmt = dialect_insert(ChannelReadState).values(
-            user_id=uid,
-            channel_id=channel.id,
-            last_read_message_id=None,
-            unread_count=0,
-            last_read_seq=1,
-            muted=False,
-            updated_at=now,
-        )
-        stmt = stmt.on_conflict_do_update(
-            index_elements=[ChannelReadState.user_id, ChannelReadState.channel_id],
-            set_={
-                "last_read_seq": ChannelReadState.last_read_seq + 1,
-                "updated_at": now,
-            },
-        )
-        await db.execute(stmt)
+    await _advance_read_seq_for_users(db, channel.id, skip_ids, delta=1, now=now)
 
 
 @router.post("", response_model=MessagePublic, status_code=status.HTTP_201_CREATED)
@@ -272,6 +323,11 @@ async def post_message(
     channel = await ensure_channel_access(
         db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
     )
+    if channel.is_archived:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="channel_archived",
+        )
     if auth.role == "guest" or auth.user.is_remote:
         grant = await get_active_guest_grant(db, auth.user.id, channel.id)
         if grant is None:
@@ -622,6 +678,310 @@ async def post_message(
     return public_msg
 
 
+@router.post(
+    "/import-batch",
+    response_model=ImportMessageBatchResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def import_message_batch(
+    channel_id: UUID,
+    payload: ImportMessageBatchRequest,
+    request: Request,
+    auth: AuthContext = Depends(require_role("owner", "admin")),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> ImportMessageBatchResponse:
+    """Idempotently import a batch of client-encrypted historical messages."""
+    await ensure_staff_mfa_enrolled(db, auth)
+    check_rate_limit(
+        request,
+        "channel_import_batch",
+        limit=300,
+        window_seconds=60,
+        extra_key=str(auth.user.id),
+    )
+
+    channel = await db.get(Channel, channel_id)
+    if channel is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Channel not found",
+        )
+    if channel.type == "dm":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Archive import is not supported in DM channels",
+        )
+
+    sender_key = await require_active_device(db, auth.user.id, payload.sender_device_id)
+
+    now = datetime.now(UTC)
+    max_created_at = now + _MAX_IMPORT_FUTURE_SKEW
+
+    seen_ids: set[UUID] = set()
+    decoded_items: list[tuple[ImportMessageItem, bytes, bytes, bytes, datetime]] = []
+    seen_attachment_ids: set[UUID] = set()
+
+    for item in payload.messages:
+        if item.id in seen_ids:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Duplicate message id {item.id} within import batch",
+            )
+        seen_ids.add(item.id)
+
+        if item.epoch > channel.current_key_epoch:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"Invalid message epoch {item.epoch} (> current {channel.current_key_epoch})"
+                ),
+            )
+        if item.epoch < channel.current_key_epoch:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f"Stale message epoch {item.epoch} "
+                    f"(current is {channel.current_key_epoch}); rotate/refresh CEK and retry"
+                ),
+            )
+
+        if item.created_at is None:
+            item_ts = now
+        else:
+            if item.created_at.tzinfo is None:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail="created_at must include a timezone offset",
+                )
+            item_ts = item.created_at.astimezone(UTC)
+            if item_ts < _MIN_IMPORT_CREATED_AT or item_ts > max_created_at:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail="created_at is outside the allowed historical timestamp range",
+                )
+
+        nonce = decode_b64_bytes(
+            item.nonce, field_name="nonce", exact_len=AES256GCM_NONCE_LEN
+        )
+        ciphertext = decode_b64_bytes(
+            item.ciphertext,
+            field_name="ciphertext",
+            min_len=AES256GCM_TAG_LEN,
+            max_len=_MAX_CIPHERTEXT_BYTES,
+        )
+        sender_sig = decode_b64_bytes(
+            item.sender_sig, field_name="sender_sig", exact_len=HYBRID_SIG_LEN
+        )
+
+        for att_id in item.attachment_ids:
+            if att_id in seen_attachment_ids:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Duplicate attachment_ids are not allowed across import batch",
+                )
+            seen_attachment_ids.add(att_id)
+
+        decoded_items.append((item, nonce, ciphertext, sender_sig, item_ts))
+
+    epoch_row = await db.get(ChannelKeyEpoch, (channel.id, channel.current_key_epoch))
+    if epoch_row is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Channel epoch {channel.current_key_epoch} does not exist",
+        )
+
+    # Bounded concurrency for Hybrid Ed25519 + ML-DSA-65 verification.
+    sem = asyncio.Semaphore(_IMPORT_SIG_VERIFY_CONCURRENCY)
+
+    async def _verify_item(
+        item: ImportMessageItem,
+        nonce: bytes,
+        ciphertext: bytes,
+        sender_sig: bytes,
+    ) -> bool:
+        aad = build_message_aad(
+            str(channel.id),
+            str(item.id),
+            str(auth.user.id),
+            item.epoch,
+            str(item.reply_to_id) if item.reply_to_id is not None else None,
+        )
+        sig_payload = aad + b"|" + nonce + ciphertext
+        async with sem:
+            return await sig_verify_async(
+                sender_key.ik_sig_pub,
+                sig_payload,
+                sender_sig,
+                domain_prefix=MSG_SIG_DOMAIN,
+            )
+
+    verify_results = await asyncio.gather(
+        *(_verify_item(item, nonce, ct, sig) for item, nonce, ct, sig, _ts in decoded_items)
+    )
+    for ok in verify_results:
+        if not ok:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid hybrid sender_sig signature over imported message envelope",
+            )
+
+    existing_rows = (
+        await db.execute(
+            select(Message.id, Message.channel_id).where(Message.id.in_(seen_ids))
+        )
+    ).all()
+    existing_same_channel: set[UUID] = set()
+    for ex_id, ex_ch_id in existing_rows:
+        if ex_ch_id != channel.id:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Message ID {ex_id} already exists in a different channel",
+            )
+        existing_same_channel.add(ex_id)
+
+    to_import: list[tuple[ImportMessageItem, bytes, bytes, bytes, datetime]] = []
+    skipped_duplicate_count = 0
+    for entry in decoded_items:
+        if entry[0].id in existing_same_channel:
+            skipped_duplicate_count += 1
+        else:
+            to_import.append(entry)
+
+    # Validate reply_to_id references (DB in channel, skipped dupes, or earlier batch item).
+    earlier_ids: set[UUID] = set(existing_same_channel)
+    needed_db_replies: set[UUID] = set()
+    for item, _n, _c, _s, _ts in to_import:
+        if item.reply_to_id is not None and item.reply_to_id not in earlier_ids:
+            needed_db_replies.add(item.reply_to_id)
+        earlier_ids.add(item.id)
+
+    if needed_db_replies:
+        valid_reply_rows = (
+            await db.execute(
+                select(Message.id).where(
+                    Message.id.in_(needed_db_replies),
+                    Message.channel_id == channel.id,
+                )
+            )
+        ).scalars().all()
+        if set(valid_reply_rows) != needed_db_replies:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="reply_to_id does not reference a message in this channel",
+            )
+
+    # Validate all attachment_ids for non-skipped items.
+    all_att_ids: list[UUID] = []
+    for item, _n, _c, _s, _ts in to_import:
+        all_att_ids.extend(item.attachment_ids)
+
+    if all_att_ids:
+        att_rows = (
+            await db.execute(select(Attachment).where(Attachment.id.in_(all_att_ids)))
+        ).scalars().all()
+        if len(att_rows) != len(all_att_ids):
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="One or more attachments were not found",
+            )
+        att_by_id = {att.id: att for att in att_rows}
+        for att_id in all_att_ids:
+            att = att_by_id[att_id]
+            if att.uploader_id != auth.user.id:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Cannot attach an attachment uploaded by another user",
+                )
+            if att.channel_id != channel.id:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Cannot attach an attachment from another channel",
+                )
+            if att.message_id is not None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Attachment is already linked to a message",
+                )
+
+    imported_ids: list[UUID] = []
+    for item, nonce, ciphertext, sender_sig, item_ts in to_import:
+        db.add(
+            Message(
+                id=item.id,
+                channel_id=channel.id,
+                author_id=auth.user.id,
+                sender_device_id=payload.sender_device_id,
+                epoch=item.epoch,
+                reply_to_id=item.reply_to_id,
+                message_type=item.message_type,
+                nonce=nonce,
+                ciphertext=ciphertext,
+                sender_sig=sender_sig,
+                created_at=item_ts,
+            )
+        )
+        imported_ids.append(item.id)
+
+    imported_count = len(imported_ids)
+    if imported_count > 0:
+        try:
+            await db.flush()
+        except IntegrityError as exc:
+            await db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Message ID conflict during import batch",
+            ) from exc
+
+        for item, _n, _c, _s, _ts in to_import:
+            if item.attachment_ids:
+                link_result = await db.execute(
+                    update(Attachment)
+                    .where(
+                        Attachment.id.in_(item.attachment_ids),
+                        Attachment.uploader_id == auth.user.id,
+                        Attachment.channel_id == channel.id,
+                        Attachment.message_id.is_(None),
+                    )
+                    .values(message_id=item.id)
+                )
+                if link_result.rowcount != len(item.attachment_ids):
+                    await db.rollback()
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail="One or more attachments are already linked to a message",
+                    )
+
+        new_seq = (
+            await db.execute(
+                update(Channel)
+                .where(Channel.id == channel.id)
+                .values(last_message_seq=Channel.last_message_seq + imported_count)
+                .returning(Channel.last_message_seq)
+            )
+        ).scalar_one()
+        channel.last_message_seq = int(new_seq)
+        await _advance_read_seq_for_users(
+            db, channel.id, [auth.user.id], delta=imported_count, now=now
+        )
+
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Message ID conflict during import batch",
+        ) from exc
+
+    return ImportMessageBatchResponse(
+        channel_id=channel.id,
+        imported_count=imported_count,
+        skipped_duplicate_count=skipped_duplicate_count,
+        imported_ids=imported_ids,
+    )
+
+
 @router.patch("/{message_id}", response_model=MessagePublic)
 async def edit_message(
     channel_id: UUID,
@@ -641,6 +1001,11 @@ async def edit_message(
     channel = await ensure_channel_access(
         db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
     )
+    if channel.is_archived:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="channel_archived",
+        )
     if auth.role == "guest" or auth.user.is_remote:
         grant = await get_active_guest_grant(db, auth.user.id, channel.id)
         if grant is None:
@@ -767,6 +1132,11 @@ async def delete_message(
     channel = await ensure_channel_access(
         db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
     )
+    if channel.is_archived and auth.role not in ("owner", "admin"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="channel_archived",
+        )
     room_state = getattr(request.app.state, "room_state", None)
     if room_state is not None and room_state.is_kicked_excluded(channel.id, auth.user.id):
         raise HTTPException(

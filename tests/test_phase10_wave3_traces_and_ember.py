@@ -414,7 +414,7 @@ def test_alembic_0022_single_head_and_roundtrip(tmp_path: Path) -> None:
     alembic_cfg = AlembicConfig(str(_SERVER_ROOT / "alembic.ini"))
     alembic_cfg.set_main_option("script_location", str(_SERVER_ROOT / "alembic"))
     script = ScriptDirectory.from_config(alembic_cfg)
-    assert script.get_heads() == ["0022_phase10_wave3_traces_and_ember"]
+    assert script.get_heads() == ["0023_phase10_wave4_archived_channels"]
 
     db_path = tmp_path / "mig_0022.db"
     db_url = f"sqlite:///{db_path}"

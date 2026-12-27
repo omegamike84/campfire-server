@@ -99,6 +99,7 @@ class ChannelPublic(BaseModel):
     type: ChannelType
     position: int
     is_private: bool
+    is_archived: bool = False
     is_listed: bool = False
     federation_access: FederationAccessType
     current_key_epoch: int
@@ -127,6 +128,7 @@ class CreateChannelRequest(BaseModel):
     type: ChannelType
     position: int = Field(default=0, ge=0, le=10_000)
     is_private: bool = False
+    is_archived: bool = False
     is_listed: bool = False
     federation_access: FederationAccessType = "local_only"
     theme_tag: str | None = Field(default=None, max_length=64)
@@ -152,6 +154,7 @@ class UpdateChannelRequest(BaseModel):
     name_ciphertext: str | None = None
     position: int | None = Field(default=None, ge=0, le=10_000)
     is_private: bool | None = None
+    is_archived: bool | None = None
     is_listed: bool | None = None
     federation_access: FederationAccessType | None = None
     theme_tag: str | None = Field(default=None, max_length=64)
@@ -341,6 +344,7 @@ def _channel_to_public(
         type=row.type,  # type: ignore[arg-type]
         position=row.position,
         is_private=row.is_private,
+        is_archived=bool(row.is_archived),
         is_listed=bool(row.is_listed),
         federation_access=row.federation_access,  # type: ignore[arg-type]
         current_key_epoch=row.current_key_epoch,
@@ -611,12 +615,19 @@ async def create_channel(
             ),
         )
 
+    if payload.is_archived and payload.type == "dm":
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="DM channels cannot be archived",
+        )
+
     channel = Channel(
         name=payload.name.strip(),
         name_ciphertext=name_ct,
         type=payload.type,
         position=payload.position,
         is_private=payload.is_private,
+        is_archived=payload.is_archived,
         is_listed=payload.is_listed,
         federation_access=payload.federation_access,
         current_key_epoch=1,
@@ -746,6 +757,9 @@ async def update_channel(
             channel.scene_sha384 = None
             channel.workshop_id = None
         channel.scene_id = payload.scene_id
+
+    if "is_archived" in fields and payload.is_archived is not None:
+        channel.is_archived = payload.is_archived
 
     was_private = channel.is_private
     flipped_to_private = False
