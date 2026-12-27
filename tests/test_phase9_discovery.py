@@ -334,7 +334,7 @@ def test_alembic_0017_single_head_upgrade_and_downgrade(tmp_path: Path) -> None:
 
     script = ScriptDirectory.from_config(alembic_cfg)
     heads = script.get_heads()
-    assert heads == ["0021_phase10_wave2_hearth_and_push"]
+    assert heads == ["0022_phase10_wave3_traces_and_ember"]
 
     command.upgrade(alembic_cfg, "0016_phase8_federation")
     command.upgrade(alembic_cfg, "0017_phase9_discovery")

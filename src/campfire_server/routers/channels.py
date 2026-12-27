@@ -30,6 +30,7 @@ from campfire_server.db.models import (
     DmParticipant,
     DmThread,
     FederatedGuestGrant,
+    HearthTrace,
     ServerSettings,
     User,
     UserIdentityKey,
@@ -113,6 +114,8 @@ class ChannelPublic(BaseModel):
     bot_count: int = 0
     bot_names: list[str] = Field(default_factory=list)
     ai_agents: list[AiAgentBadgePublic] = Field(default_factory=list)
+    ember_warmth: float = 0.0
+    ember_tier: str = "cold"
     created_at: datetime
 
 
@@ -324,6 +327,13 @@ def _channel_to_public(
 ) -> ChannelPublic:
     names = list(bot_names) if bot_names else []
     badges = list(ai_agents) if ai_agents else []
+    from campfire_server.routers.traces import compute_decayed_ember_warmth
+
+    warmth, tier = compute_decayed_ember_warmth(
+        float(row.ember_score or 0.0),
+        row.ember_updated_at,
+        datetime.now(UTC),
+    )
     return ChannelPublic(
         id=row.id,
         name=row.name,
@@ -346,6 +356,8 @@ def _channel_to_public(
         bot_count=len(names),
         bot_names=names,
         ai_agents=badges,
+        ember_warmth=warmth,
+        ember_tier=tier,
         created_at=row.created_at,
     )
 
@@ -998,6 +1010,18 @@ async def delete_channel(
     for jb_path in jukebox_paths:
         if jb_path:
             files_to_unlink.append(jb_path)
+
+    trace_paths = (
+        await db.execute(
+            select(HearthTrace.storage_uuid_path).where(
+                HearthTrace.channel_id == channel.id,
+                HearthTrace.storage_uuid_path.is_not(None),
+            )
+        )
+    ).scalars().all()
+    for tr_path in trace_paths:
+        if tr_path:
+            files_to_unlink.append(tr_path)
 
     cfg: Settings = request.app.state.settings
     await db.delete(channel)

@@ -20,6 +20,7 @@ from sqlalchemy import (
     Boolean,
     CheckConstraint,
     DateTime,
+    Float,
     ForeignKey,
     ForeignKeyConstraint,
     Index,
@@ -461,6 +462,12 @@ class Channel(Base):
     )
     last_message_seq: Mapped[int] = mapped_column(
         BigInteger, nullable=False, default=0, server_default=text("0")
+    )
+    ember_score: Mapped[float] = mapped_column(
+        Float, nullable=False, default=0.0, server_default=text("0.0")
+    )
+    ember_updated_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
     )
     cek_rotation_pending: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=text("false")
@@ -1574,3 +1581,54 @@ class UserNotificationPreferences(Base):
         onupdate=_utcnow,
         server_default=func.now(),
     )
+
+
+# ---------------------------------------------------------------------------
+# Phase 10 Wave 3: Async E2EE Hearth Traces & Living Ember Warmth
+# ---------------------------------------------------------------------------
+
+
+class HearthTrace(Base):
+    """Zero-knowledge expiring artifact pinned to a scene surface."""
+
+    __tablename__ = "hearth_traces"
+    __table_args__ = (
+        CheckConstraint(
+            "trace_kind IN ('pin_note','pin_image','audio_postcard')",
+            name="trace_kind_valid",
+        ),
+        CheckConstraint("epoch >= 1", name="epoch_positive"),
+        CheckConstraint("ciphertext_byte_size >= 0", name="ciphertext_byte_size_non_negative"),
+        CheckConstraint("expected_blob_bytes >= 0", name="expected_blob_bytes_non_negative"),
+        Index("ix_hearth_traces_channel_id_expires_at", "channel_id", "expires_at"),
+        Index("ix_hearth_traces_author_id", "author_id"),
+    )
+
+    id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
+    channel_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("channels.id", ondelete="CASCADE"), nullable=False
+    )
+    author_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    sender_device_id: Mapped[UUID] = mapped_column(_UUID, nullable=False)
+    surface_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    trace_kind: Mapped[str] = mapped_column(String(24), nullable=False)
+    epoch: Mapped[int] = mapped_column(Integer, nullable=False)
+    meta_nonce: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    meta_ciphertext: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    sender_sig: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    storage_uuid_path: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    ciphertext_byte_size: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=text("0")
+    )
+    expected_blob_bytes: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=text("0")
+    )
+    blob_uploaded: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)

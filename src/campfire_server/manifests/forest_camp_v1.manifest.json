@@ -338,6 +338,26 @@
 			]
 		}
 	],
+	"traces": [
+		{
+			"id": "Trace_noticeboard_01",
+			"position": [
+				0.0,
+				1.5,
+				-6.0
+			],
+			"surface_type": "noticeboard"
+		},
+		{
+			"id": "Trace_table_01",
+			"position": [
+				5.5,
+				0.8,
+				-2.0
+			],
+			"surface_type": "table"
+		}
+	],
 	"colliders": [
 		"Firepit-col",
 		"Ground-col",

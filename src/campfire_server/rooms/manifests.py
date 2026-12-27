@@ -46,6 +46,7 @@ class RoomManifest:
     seat_ids: frozenset[str]
     screen_ids: frozenset[str]
     raw: dict[str, Any]
+    trace_ids: frozenset[str] = frozenset()
     renderer: str = "3d"
     display_name: str = ""
     tile_size: int | None = None
@@ -170,6 +171,9 @@ class RoomManifestRegistry:
                 screen_ids=_extract_ids(
                     data.get("screens"), field_name="screen", manifest_name=manifest_path.name
                 ),
+                trace_ids=_extract_ids(
+                    data.get("traces"), field_name="trace", manifest_name=manifest_path.name
+                ),
                 raw=data,
                 renderer=raw_renderer,
                 display_name=display_name,
@@ -230,6 +234,15 @@ class RoomManifestRegistry:
             return frozenset()
         return manifest.screen_ids
 
+    def valid_trace_ids(self, scene_id: str | None) -> frozenset[str]:
+        """Return allowlisted trace surface IDs, falling back to ``Trace_noticeboard_01``."""
+        if not scene_id:
+            return frozenset({"Trace_noticeboard_01"})
+        manifest = self._manifests.get(scene_id)
+        if manifest is None or not manifest.trace_ids:
+            return frozenset({"Trace_noticeboard_01"})
+        return manifest.trace_ids
+
     def max_occupants(self, scene_id: str, default: int = 16) -> int:
         """Return the manifest's ``max_occupants`` for ``scene_id``."""
         manifest = self._manifests.get(scene_id)
@@ -268,6 +281,9 @@ def manifest_from_custom_room(row: Any) -> RoomManifest:
         seat_ids=_extract_ids(data.get("seats"), field_name="seat", manifest_name=row.scene_id),
         screen_ids=_extract_ids(
             data.get("screens"), field_name="screen", manifest_name=row.scene_id
+        ),
+        trace_ids=_extract_ids(
+            data.get("traces"), field_name="trace", manifest_name=row.scene_id
         ),
         raw=data,
         renderer=row.renderer,

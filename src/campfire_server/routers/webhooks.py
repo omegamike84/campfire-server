@@ -149,6 +149,29 @@ async def receive_livekit_webhook(request: Request) -> dict[str, str]:
         session_factory = getattr(request.app.state, "db_session_factory", None)
         if session_factory is not None:
             from campfire_server.routers.hearth import evaluate_campfire_lit_trigger
+            from campfire_server.routers.traces import (
+                EMBER_DELTA_ROOM_JOIN,
+                apply_channel_ember_bump,
+                emit_ember_warmth_updated,
+            )
+
+            ember_res: tuple[float, str, bool] | None = None
+            async with session_factory() as db_session:
+                ch_row = await db_session.get(Channel, channel_id)
+                if ch_row is not None and ch_row.type in ("campfire", "video"):
+                    ember_res = await apply_channel_ember_bump(
+                        db_session, channel_id, EMBER_DELTA_ROOM_JOIN
+                    )
+                    if ember_res is not None:
+                        await db_session.commit()
+            if ember_res is not None and ember_res[2]:
+                await emit_ember_warmth_updated(
+                    ws_hub,
+                    channel_id,
+                    member_ids,
+                    ember_res[0],
+                    ember_res[1],
+                )
 
             try:
                 actor_uuid = UUID(str(identity))

@@ -37,6 +37,7 @@ DEFAULT_CAPABILITIES: Final[list[str]] = [
     "p2p_file_transfer_v1",
     "hearth_rituals",
     "webpush_wakeup",
+    "hearth_traces",
 ]
 
 # Known .env.example / development placeholders rejected when CAMPFIRE_DEV_MODE=false

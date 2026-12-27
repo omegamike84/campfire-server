@@ -50,6 +50,7 @@ from campfire_server.db.models import (
     FederationDmOutbox,
     FederationReplayNonce,
     HearthSpark,
+    HearthTrace,
     PasswordResetToken,
     RecoveryResetChallenge,
     ServerSettings,
@@ -113,6 +114,7 @@ from campfire_server.routers import (
     reactions,
     read_states,
     rooms,
+    traces,
     users,
     webhooks,
     ws,
@@ -300,6 +302,7 @@ async def run_maintenance_sweep(
     federation_outbox_deleted = 0
     directory_cards_deleted = 0
     expired_sparks_deleted = 0
+    expired_traces_deleted = 0
     orphan_attachments_deleted = 0
     outbox_delivered_cutoff = now - timedelta(days=7)
     outbox_failed_cutoff = now - timedelta(days=30)
@@ -408,6 +411,34 @@ async def run_maintenance_sweep(
             if len(rows) < batch_size:
                 break
 
+        while True:
+            async with session_factory() as db:
+                trace_rows = (
+                    await db.execute(
+                        select(HearthTrace.id, HearthTrace.storage_uuid_path)
+                        .where(HearthTrace.expires_at <= now)
+                        .limit(batch_size)
+                    )
+                ).all()
+                if not trace_rows:
+                    break
+                trace_ids = [row[0] for row in trace_rows]
+                trace_paths_to_unlink = [row[1] for row in trace_rows if row[1]]
+                trace_res = await db.execute(
+                    delete(HearthTrace).where(HearthTrace.id.in_(trace_ids))
+                )
+                await db.commit()
+                expired_traces_deleted += int(trace_res.rowcount or len(trace_ids))
+
+            for stored_path in trace_paths_to_unlink:
+                await asyncio.to_thread(
+                    attachments.safe_unlink_upload,
+                    uploads_dir,
+                    stored_path,
+                )
+            if len(trace_rows) < batch_size:
+                break
+
     rooms_pruned = await room_state.prune_idle_rooms() if room_state is not None else 0
     return {
         "sessions_deleted": sessions_deleted,
@@ -418,6 +449,7 @@ async def run_maintenance_sweep(
         "federation_outbox_deleted": federation_outbox_deleted,
         "directory_cards_deleted": directory_cards_deleted,
         "expired_sparks_deleted": expired_sparks_deleted,
+        "expired_traces_deleted": expired_traces_deleted,
         "orphan_attachments_deleted": orphan_attachments_deleted,
         "rooms_pruned": rooms_pruned,
     }
@@ -872,6 +904,7 @@ def create_app(
             "ai_agents_opt_in",
             "hearth_rituals",
             "webpush_wakeup",
+            "hearth_traces",
         ):
             if cap not in caps:
                 caps.append(cap)
@@ -1087,6 +1120,7 @@ def create_app(
     app.include_router(federation.router)
     app.include_router(discovery.router)
     app.include_router(hearth.router)
+    app.include_router(traces.router)
 
     if cfg.dev_mode:
 

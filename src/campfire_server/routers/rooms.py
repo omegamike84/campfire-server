@@ -584,10 +584,31 @@ async def join_channel(
         session_factory = getattr(request.app.state, "db_session_factory", None)
         if session_factory is not None:
             from campfire_server.routers.hearth import evaluate_campfire_lit_trigger
+            from campfire_server.routers.traces import (
+                EMBER_DELTA_ROOM_JOIN,
+                apply_channel_ember_bump,
+                emit_ember_warmth_updated,
+            )
+
+            await db.close()
+            ember_res: tuple[float, str, bool] | None = None
+            async with session_factory() as ember_db:
+                ember_res = await apply_channel_ember_bump(
+                    ember_db, ch_id, EMBER_DELTA_ROOM_JOIN
+                )
+                if ember_res is not None:
+                    await ember_db.commit()
+            if ember_res is not None and ember_res[2]:
+                await emit_ember_warmth_updated(
+                    ws_hub,
+                    ch_id,
+                    member_ids,
+                    ember_res[0],
+                    ember_res[1],
+                )
 
             effective_count = len(room_state.occupant_ids(ch_id))
             if effective_count >= 2:
-                await db.close()
                 await evaluate_campfire_lit_trigger(
                     request.app.state,
                     session_factory,

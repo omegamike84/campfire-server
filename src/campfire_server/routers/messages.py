@@ -534,6 +534,11 @@ async def post_message(
                 },
             )
             fed_outbox_id = outbox_row.id
+    ember_res: tuple[float, str, bool] | None = None
+    if not is_dm_channel:
+        from campfire_server.routers.traces import EMBER_DELTA_MESSAGE, apply_channel_ember_bump
+
+        ember_res = await apply_channel_ember_bump(db, channel.id, EMBER_DELTA_MESSAGE)
     try:
         await db.commit()
     except IntegrityError as exc:
@@ -591,6 +596,16 @@ async def post_message(
                 ],
             },
         )
+        if ember_res is not None and ember_res[2]:
+            from campfire_server.routers.traces import emit_ember_warmth_updated
+
+            await emit_ember_warmth_updated(
+                ws_hub,
+                public_msg.channel_id,
+                member_ids,
+                ember_res[0],
+                ember_res[1],
+            )
     if is_dm_channel and dm_push_target_ids:
         session_factory = getattr(request.app.state, "db_session_factory", None)
         if session_factory is not None:

@@ -81,6 +81,18 @@
 			"size": [4.0, 2.25]
 		}
 	],
+	"traces": [
+		{
+			"id": "Trace_noticeboard_01",
+			"position": [0.0, 0.0, -6.5],
+			"surface_type": "noticeboard"
+		},
+		{
+			"id": "Trace_table_01",
+			"position": [7.75, 0.0, -2.5],
+			"surface_type": "table"
+		}
+	],
 	"colliders": [
 		"Firepit-col",
 		"PerimeterTrees-col",

@@ -133,6 +133,9 @@ SERVER_CARD_SIG_DOMAIN: Final[bytes] = b"campfire-server-card-v1|"
 P2P_SIG_DOMAIN: Final[bytes] = b"campfire-p2p-sig-v1|"
 SPARK_NOTE_AAD_PREFIX: Final[bytes] = b"campfire-spark-note-v1|"
 SPARK_SIG_DOMAIN: Final[bytes] = b"campfire-spark-sig-v1|"
+TRACE_META_AAD_PREFIX: Final[bytes] = b"campfire-trace-meta-v1|"
+TRACE_BLOB_AAD_PREFIX: Final[bytes] = b"campfire-trace-blob-v1|"
+TRACE_SIG_DOMAIN: Final[bytes] = b"campfire-trace-sig-v1|"
 FEDERATED_DM_NAMESPACE_UUID: Final[UUID] = UUID("6f4e6a9c-3b2a-4c11-9d8e-7a5b2c1d0e8f")
 
 
@@ -1009,6 +1012,50 @@ def build_spark_note_aad(
         + b"|"
         + str(epoch).encode("ascii")
     )
+
+
+def build_trace_meta_aad(
+    channel_id: str | bytes,
+    trace_id: str | bytes,
+    surface_id: str | bytes,
+    author_id: str | bytes,
+    epoch: int,
+) -> bytes:
+    """Build canonical AES-256-GCM AAD for an E2EE Hearth Trace metadata bundle."""
+    if isinstance(epoch, bool) or epoch < 1:
+        raise ValueError(f"epoch must be >= 1, got {epoch}")
+    ch = _to_utf8_no_pipe(channel_id, "channel_id").lower()
+    tid = _to_utf8_no_pipe(trace_id, "trace_id").lower()
+    surf = _to_utf8_no_pipe(surface_id, "surface_id")
+    aid = _to_utf8_no_pipe(author_id, "author_id").lower()
+    if not ch or not tid or not surf or not aid:
+        raise ValueError("channel_id, trace_id, surface_id, and author_id must be non-empty")
+    return (
+        TRACE_META_AAD_PREFIX
+        + ch
+        + b"|"
+        + tid
+        + b"|"
+        + surf
+        + b"|"
+        + aid
+        + b"|"
+        + str(epoch).encode("ascii")
+    )
+
+
+def build_trace_blob_aad(
+    channel_id: str | bytes,
+    trace_id: str | bytes,
+    surface_id: str | bytes,
+) -> bytes:
+    """Build canonical AES-256-GCM AAD for an E2EE Hearth Trace encrypted blob."""
+    ch = _to_utf8_no_pipe(channel_id, "channel_id").lower()
+    tid = _to_utf8_no_pipe(trace_id, "trace_id").lower()
+    surf = _to_utf8_no_pipe(surface_id, "surface_id")
+    if not ch or not tid or not surf:
+        raise ValueError("channel_id, trace_id, and surface_id must be non-empty")
+    return TRACE_BLOB_AAD_PREFIX + ch + b"|" + tid + b"|" + surf
 
 
 def build_cek_envelope_aad(

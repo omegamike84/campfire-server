@@ -33,6 +33,7 @@ from campfire_server.db.models import (
     CustomJukeboxTrack,
     CustomRoom,
     HearthSpark,
+    HearthTrace,
     ModerationLog,
     PasswordResetToken,
     PushSubscription,
@@ -1680,8 +1681,20 @@ async def get_admin_health(
                 ).where(CustomAvatarAsset.ciphertext_byte_size > 0)
             )
         ).one()
-        uploads_bytes = int(att_bytes) + int(rm_bytes) + int(jb_bytes) + int(av_bytes)
-        uploads_file_count = int(att_count) + int(rm_count) + int(jb_count) + int(av_count)
+        tr_bytes, tr_count = (
+            await db.execute(
+                select(
+                    func.coalesce(func.sum(HearthTrace.ciphertext_byte_size), 0),
+                    func.count(HearthTrace.id),
+                ).where(HearthTrace.ciphertext_byte_size > 0)
+            )
+        ).one()
+        uploads_bytes = (
+            int(att_bytes) + int(rm_bytes) + int(jb_bytes) + int(av_bytes) + int(tr_bytes)
+        )
+        uploads_file_count = (
+            int(att_count) + int(rm_count) + int(jb_count) + int(av_count) + int(tr_count)
+        )
 
     livekit_status, (disk_free_bytes, disk_total_bytes) = await asyncio.gather(
         _probe_admin_livekit(request, cfg),

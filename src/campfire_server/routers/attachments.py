@@ -27,7 +27,14 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from campfire_server.config import Settings
-from campfire_server.db.models import Attachment, CustomAvatarAsset, Message, ServerSettings, User
+from campfire_server.db.models import (
+    Attachment,
+    CustomAvatarAsset,
+    HearthTrace,
+    Message,
+    ServerSettings,
+    User,
+)
 from campfire_server.federation.service import (
     check_dm_domain_allowed,
     get_active_guest_grant,
@@ -226,7 +233,7 @@ async def get_user_used_bytes(
     *,
     exclude_avatar_asset_id: UUID | None = None,
 ) -> int:
-    """Return total stored ciphertext bytes across both attachments and custom avatar assets."""
+    """Return total stored ciphertext bytes across attachments, avatars, and hearth traces."""
     att_total = (
         await db.execute(
             select(func.coalesce(func.sum(Attachment.ciphertext_byte_size), 0)).where(
@@ -240,7 +247,14 @@ async def get_user_used_bytes(
     if exclude_avatar_asset_id is not None:
         asset_stmt = asset_stmt.where(CustomAvatarAsset.id != exclude_avatar_asset_id)
     asset_total = (await db.execute(asset_stmt)).scalar_one()
-    return int(att_total or 0) + int(asset_total or 0)
+    trace_total = (
+        await db.execute(
+            select(func.coalesce(func.sum(HearthTrace.ciphertext_byte_size), 0)).where(
+                HearthTrace.author_id == user_id
+            )
+        )
+    ).scalar_one()
+    return int(att_total or 0) + int(asset_total or 0) + int(trace_total or 0)
 
 
 async def _get_user_used_bytes(db: AsyncSession, user_id: UUID) -> int:

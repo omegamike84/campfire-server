@@ -38,6 +38,7 @@ from campfire_server.db.models import (
     DmThread,
     Friendship,
     HearthSpark,
+    HearthTrace,
     Invite,
     ModerationLog,
     PasswordResetToken,
@@ -1457,6 +1458,21 @@ async def delete_me(
     )
     await db.execute(delete(ChannelReadState).where(ChannelReadState.user_id == user_id))
     await db.execute(delete(HearthSpark).where(HearthSpark.user_id == user_id))
+    trace_paths = [
+        p
+        for p in (
+            await db.execute(
+                select(HearthTrace.storage_uuid_path).where(
+                    HearthTrace.author_id == user_id,
+                    HearthTrace.storage_uuid_path.is_not(None),
+                )
+            )
+        )
+        .scalars()
+        .all()
+        if p
+    ]
+    await db.execute(delete(HearthTrace).where(HearthTrace.author_id == user_id))
     await db.execute(delete(PushSubscription).where(PushSubscription.user_id == user_id))
     await db.execute(
         delete(UserNotificationPreferences).where(UserNotificationPreferences.user_id == user_id)
@@ -1606,10 +1622,10 @@ async def delete_me(
     # Release DB connection before disk cleanup, external LiveKit RPCs, and WS fan-out.
     await db.close()
 
-    if avatar_asset_paths:
+    if avatar_asset_paths or trace_paths:
         from campfire_server.routers.attachments import safe_unlink_upload
 
-        for stored_path in avatar_asset_paths:
+        for stored_path in (*avatar_asset_paths, *trace_paths):
             await asyncio.to_thread(safe_unlink_upload, settings.uploads_dir, stored_path)
 
     lk_service: LiveKitServiceProtocol | None = getattr(request.app.state, "livekit_service", None)

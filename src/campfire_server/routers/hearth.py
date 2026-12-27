@@ -253,6 +253,8 @@ class LitChannelPublic(BaseModel):
     channel_id: UUID
     occupant_count: int
     max_occupants: int
+    ember_warmth: float = 0.0
+    ember_tier: str = "cold"
 
 
 class HearthStatusResponse(BaseModel):
@@ -587,16 +589,25 @@ async def get_hearth_status(
     lit_channels: list[LitChannelPublic] = []
     room_state: RoomStateManager | None = getattr(request.app.state, "room_state", None)
     if room_state is not None:
+        from campfire_server.routers.traces import compute_decayed_ember_warmth
+
         for ch_id, ch in accessible_ch_map.items():
             if ch.type not in _LIT_CHANNEL_TYPES:
                 continue
             occ = room_state.occupancy_count(ch_id)
             if occ >= CAMPFIRE_LIT_MIN_OCCUPANTS:
+                warmth, tier = compute_decayed_ember_warmth(
+                    float(ch.ember_score or 0.0),
+                    ch.ember_updated_at,
+                    now,
+                )
                 lit_channels.append(
                     LitChannelPublic(
                         channel_id=ch_id,
                         occupant_count=occ,
                         max_occupants=int(ch.max_occupants),
+                        ember_warmth=warmth,
+                        ember_tier=tier,
                     )
                 )
 
@@ -760,6 +771,13 @@ async def create_spark(
         expires_at=expires_at,
     )
     db.add(spark)
+    ember_res: tuple[float, str, bool] | None = None
+    if payload.channel_id is not None:
+        from campfire_server.routers.traces import EMBER_DELTA_SPARK, apply_channel_ember_bump
+
+        ember_res = await apply_channel_ember_bump(
+            db, payload.channel_id, EMBER_DELTA_SPARK, now=now
+        )
     try:
         await db.commit()
     except IntegrityError as exc:
@@ -775,6 +793,11 @@ async def create_spark(
         channel_id=payload.channel_id,
         channel_is_private=channel_is_private,
     )
+    ember_member_ids: set[str] | None = None
+    if channel is not None and ember_res is not None and ember_res[2]:
+        from campfire_server.routers.rooms import get_channel_member_ids
+
+        ember_member_ids = await get_channel_member_ids(db, channel)
     public = _spark_to_public(spark)
     actor_id = auth.user.id
     target_channel_id = payload.channel_id
@@ -786,6 +809,21 @@ async def create_spark(
             audience_ids,
             "spark_lit",
             _spark_ws_payload(public),
+        )
+    if (
+        ws_hub is not None
+        and target_channel_id is not None
+        and ember_res is not None
+        and ember_res[2]
+    ):
+        from campfire_server.routers.traces import emit_ember_warmth_updated
+
+        await emit_ember_warmth_updated(
+            ws_hub,
+            target_channel_id,
+            ember_member_ids,
+            ember_res[0],
+            ember_res[1],
         )
 
     db_factory = getattr(request.app.state, "db_session_factory", None)
