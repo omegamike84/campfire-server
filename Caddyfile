@@ -9,6 +9,10 @@
 
 {
 	admin off
+	# If deploying behind an upstream reverse proxy or CDN (e.g. Cloudflare,
+	# nginx, HAProxy), configure `servers { trusted_proxies static <CIDRs> }`
+	# so Caddy forwards verified client IPs to FastAPI rate limiters instead
+	# of trusting spoofed X-Forwarded-For headers from arbitrary clients.
 }
 
 {$CAMPFIRE_DOMAIN} {

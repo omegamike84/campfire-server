@@ -159,6 +159,11 @@ class User(Base):
             name="recovery_auth_hash_required_when_active",
         ),
         CheckConstraint("username = lower(username)", name="username_lowercase"),
+        CheckConstraint(
+            "inbound_reachability IN "
+            "('friends_only','peered_servers','message_requests','contact_card_only')",
+            name="inbound_reachability_valid",
+        ),
         Index(
             "uq_users_remote_identity",
             "remote_username",
@@ -216,6 +221,12 @@ class User(Base):
     avatar_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
     is_banned: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    inbound_reachability: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        default="peered_servers",
+        server_default=text("'peered_servers'"),
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
@@ -421,7 +432,8 @@ class Channel(Base):
     __table_args__ = (
         CheckConstraint("type IN ('text','video','campfire','dm')", name="type_valid"),
         CheckConstraint(
-            "federation_access IN ('local_only','federated_public','federated_allowlist')",
+            "federation_access IN "
+            "('local_only','federated_public','federated_allowlist','peered_only','open_guests')",
             name="federation_access_valid",
         ),
         CheckConstraint("current_key_epoch >= 1", name="current_key_epoch_positive"),
@@ -455,7 +467,7 @@ class Channel(Base):
         Boolean, nullable=False, default=False, server_default=text("false")
     )
     federation_access: Mapped[str] = mapped_column(
-        String(24),
+        String(32),
         nullable=False,
         default="local_only",
         server_default=text("'local_only'"),
@@ -1666,3 +1678,66 @@ class HearthTrace(Base):
         DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
     )
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+# ---------------------------------------------------------------------------
+# Phase 14 Wave 14.1: Diegetic Portals & Open Reachability Contact Cards
+# ---------------------------------------------------------------------------
+
+
+class PortalBinding(Base):
+    """Per-channel binding connecting a manifest portal anchor to a remote/local target."""
+
+    __tablename__ = "portal_bindings"
+    __table_args__ = (
+        UniqueConstraint("channel_id", "portal_id", name="uq_portal_bindings_channel_portal"),
+        Index("ix_portal_bindings_channel_id", "channel_id"),
+    )
+
+    id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
+    channel_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("channels.id", ondelete="CASCADE"), nullable=False
+    )
+    portal_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    target_domain: Mapped[str] = mapped_column(String(255), nullable=False)
+    target_channel_id: Mapped[UUID | None] = mapped_column(_UUID, nullable=True)
+    display_label: Mapped[str] = mapped_column(
+        String(80), nullable=False, default="", server_default=text("''")
+    )
+    created_by: Mapped[UUID | None] = mapped_column(
+        _UUID, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+
+
+class UserContactCard(Base):
+    """Single-secret PQ Contact Card intro token (stores ONLY hex SHA-384 hash)."""
+
+    __tablename__ = "user_contact_cards"
+    __table_args__ = (
+        CheckConstraint("max_uses >= 1", name="max_uses_positive"),
+        CheckConstraint("uses_count >= 0", name="uses_count_non_negative"),
+        Index("ix_user_contact_cards_user_id", "user_id"),
+    )
+
+    id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
+    user_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    intro_token_hash: Mapped[str] = mapped_column(String(96), nullable=False, unique=True)
+    label: Mapped[str] = mapped_column(
+        String(64), nullable=False, default="", server_default=text("''")
+    )
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    max_uses: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=10, server_default=text("10")
+    )
+    uses_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )

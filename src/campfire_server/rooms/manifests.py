@@ -56,6 +56,55 @@ class TableSpec:
     seat_ids: tuple[str, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class PortalSpec:
+    """Parsed diegetic portal anchor descriptor from a room manifest."""
+
+    id: str
+    position: tuple[float, float, float]
+    target_hint: str = ""
+
+
+def _parse_portals(
+    entries: Any, *, manifest_name: str
+) -> tuple[tuple[PortalSpec, ...], frozenset[str]]:
+    if not isinstance(entries, list):
+        return (), frozenset()
+    portals: list[PortalSpec] = []
+    portal_ids: set[str] = set()
+    for item in entries:
+        if not isinstance(item, dict):
+            continue
+        raw_id = item.get("id")
+        if not isinstance(raw_id, str) or not raw_id:
+            continue
+        if not _ELEMENT_ID_RE.fullmatch(raw_id):
+            raise ValueError(
+                f"Manifest {manifest_name} has invalid portal id {raw_id!r}"
+            )
+        if raw_id in portal_ids:
+            raise ValueError(f"Manifest {manifest_name} has duplicate portal id {raw_id!r}")
+        position = _parse_vec3(
+            item.get("position"),
+            field_name=f"portal {raw_id!r} position",
+            manifest_name=manifest_name,
+        )
+        raw_hint = item.get("target_hint", "")
+        if not isinstance(raw_hint, str):
+            raise ValueError(
+                f"Manifest {manifest_name} portal {raw_id!r} target_hint must be a string"
+            )
+        portals.append(
+            PortalSpec(
+                id=raw_id,
+                position=position,
+                target_hint=raw_hint.strip()[:120],
+            )
+        )
+        portal_ids.add(raw_id)
+    return tuple(portals), frozenset(portal_ids)
+
+
 def _parse_tables(
     entries: Any, *, manifest_name: str
 ) -> tuple[tuple[TableSpec, ...], frozenset[str]]:
@@ -210,6 +259,8 @@ class RoomManifest:
     crypto_booth_ids: frozenset[str] = frozenset()
     tables: tuple[TableSpec, ...] = ()
     table_ids: frozenset[str] = frozenset()
+    portals: tuple[PortalSpec, ...] = ()
+    portal_ids: frozenset[str] = frozenset()
     renderer: str = "3d"
     display_name: str = ""
     tile_size: int | None = None
@@ -326,6 +377,9 @@ class RoomManifestRegistry:
             tables, table_ids = _parse_tables(
                 data.get("tables"), manifest_name=manifest_path.name
             )
+            portals, portal_ids = _parse_portals(
+                data.get("portals"), manifest_name=manifest_path.name
+            )
             loaded[scene_id] = RoomManifest(
                 scene_id=scene_id,
                 schema_version=schema_version,
@@ -347,6 +401,8 @@ class RoomManifestRegistry:
                 crypto_booth_ids=crypto_booth_ids,
                 tables=tables,
                 table_ids=table_ids,
+                portals=portals,
+                portal_ids=portal_ids,
                 raw=data,
                 renderer=raw_renderer,
                 display_name=display_name,
@@ -434,6 +490,15 @@ class RoomManifestRegistry:
             return frozenset()
         return manifest.table_ids
 
+    def valid_portal_ids(self, scene_id: str | None) -> frozenset[str]:
+        """Return allowlisted diegetic portal anchor IDs for ``scene_id``."""
+        if not scene_id:
+            return frozenset()
+        manifest = self._manifests.get(scene_id)
+        if manifest is None:
+            return frozenset()
+        return manifest.portal_ids
+
     def get_audio_zone(self, scene_id: str | None, zone_id: str) -> AudioZoneSpec | None:
         """Return the ``AudioZoneSpec`` matching ``zone_id`` in ``scene_id``, or ``None``."""
         if not scene_id:
@@ -481,6 +546,9 @@ def manifest_from_custom_room(row: Any) -> RoomManifest:
     tables, table_ids = _parse_tables(
         data.get("tables"), manifest_name=row.scene_id
     )
+    portals, portal_ids = _parse_portals(
+        data.get("portals"), manifest_name=row.scene_id
+    )
     return RoomManifest(
         scene_id=row.scene_id,
         schema_version=schema_version,
@@ -498,6 +566,8 @@ def manifest_from_custom_room(row: Any) -> RoomManifest:
         crypto_booth_ids=crypto_booth_ids,
         tables=tables,
         table_ids=table_ids,
+        portals=portals,
+        portal_ids=portal_ids,
         raw=data,
         renderer=row.renderer,
         display_name=row.display_name,

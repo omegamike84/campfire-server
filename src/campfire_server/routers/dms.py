@@ -77,6 +77,7 @@ class CreateDmRequest(BaseModel):
 
     peer_user_id: UUID | None = None
     peer_handle: str | None = None
+    intro_token: str | None = Field(default=None, max_length=256)
 
 
 class CreateGroupDmRequest(BaseModel):
@@ -544,6 +545,39 @@ async def create_or_get_dm(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Unable to interact with this user",
         )
+
+    if not peer.is_remote:
+        dm_friend_edge = (
+            await db.execute(
+                select(Friendship).where(
+                    Friendship.user_id == auth.user.id,
+                    Friendship.peer_user_id == peer.id,
+                    Friendship.status == "accepted",
+                )
+            )
+        ).scalar_one_or_none()
+        from campfire_server.routers.portals_party import check_inbound_reachability
+
+        reach_ok, reach_reason = await check_inbound_reachability(
+            db,
+            peer,
+            caller_is_remote=False,
+            caller_is_peered=True,
+            already_friends=dm_friend_edge is not None,
+            intro_token=payload.intro_token,
+        )
+        if not reach_ok and reach_reason in (
+            "contact_card_required",
+            "invalid_contact_card_token",
+            "contact_card_revoked",
+            "contact_card_expired",
+            "contact_card_exhausted",
+            "friends_only",
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=reach_reason,
+            )
 
     is_federated_dm = bool(peer.is_remote)
     if is_federated_dm:

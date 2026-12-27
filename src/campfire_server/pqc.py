@@ -148,6 +148,10 @@ SPARK_SIG_DOMAIN: Final[bytes] = b"campfire-spark-sig-v1|"
 TRACE_META_AAD_PREFIX: Final[bytes] = b"campfire-trace-meta-v1|"
 TRACE_BLOB_AAD_PREFIX: Final[bytes] = b"campfire-trace-blob-v1|"
 TRACE_SIG_DOMAIN: Final[bytes] = b"campfire-trace-sig-v1|"
+PARTY_WHISPER_AAD_PREFIX: Final[bytes] = b"campfire-party-whisper-v1|"
+PARTY_WHISPER_SIG_DOMAIN: Final[bytes] = b"campfire-party-whisper-sig-v1|"
+VISIT_KEY_AAD_PREFIX: Final[bytes] = b"campfire-visit-key-v1|"
+VISIT_KEY_SIG_DOMAIN: Final[bytes] = b"campfire-visit-key-sig-v1|"
 FEDERATED_DM_NAMESPACE_UUID: Final[UUID] = UUID("6f4e6a9c-3b2a-4c11-9d8e-7a5b2c1d0e8f")
 
 
@@ -1599,6 +1603,47 @@ def build_booth_key_aad(
         if "|" in val:
             raise ValueError(f"AAD field {field_name!r} must not contain '|'")
     return BOOTH_KEY_AAD_PREFIX + f"{cid}|{bid}|{booth_epoch}|{sdev}|{rdev}".encode()
+
+
+def _validate_aad_uuid_field(value: UUID | str, field_name: str) -> str:
+    cleaned = str(value).strip().lower()
+    if not cleaned:
+        raise ValueError(f"AAD field {field_name!r} must be non-empty")
+    if "|" in cleaned or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        raise ValueError(f"AAD field {field_name!r} must not contain '|' or control characters")
+    return cleaned
+
+
+def build_party_whisper_aad(
+    channel_id: UUID | str,
+    party_id: UUID | str,
+    party_epoch: int,
+    sender_device_id: UUID | str,
+    recipient_device_id: UUID | str,
+) -> bytes:
+    """Build canonical AES-256-GCM AAD for a PQ-wrapped squad whisper key (``MEK_party``)."""
+    if isinstance(party_epoch, bool) or not isinstance(party_epoch, int) or party_epoch < 1:
+        raise ValueError(f"party_epoch must be >= 1, got {party_epoch}")
+    cid = _validate_aad_uuid_field(channel_id, "channel_id")
+    pid = _validate_aad_uuid_field(party_id, "party_id")
+    sdev = _validate_aad_uuid_field(sender_device_id, "sender_device_id")
+    rdev = _validate_aad_uuid_field(recipient_device_id, "recipient_device_id")
+    return PARTY_WHISPER_AAD_PREFIX + f"{cid}|{pid}|{party_epoch}|{sdev}|{rdev}".encode()
+
+
+def build_visit_key_aad(
+    channel_id: UUID | str,
+    visit_epoch: int,
+    sender_device_id: UUID | str,
+    recipient_device_id: UUID | str,
+) -> bytes:
+    """Build canonical AES-256-GCM AAD for a PQ-wrapped ephemeral ``CEK_visit`` envelope."""
+    if isinstance(visit_epoch, bool) or not isinstance(visit_epoch, int) or visit_epoch < 1:
+        raise ValueError(f"visit_epoch must be >= 1, got {visit_epoch}")
+    cid = _validate_aad_uuid_field(channel_id, "channel_id")
+    sdev = _validate_aad_uuid_field(sender_device_id, "sender_device_id")
+    rdev = _validate_aad_uuid_field(recipient_device_id, "recipient_device_id")
+    return VISIT_KEY_AAD_PREFIX + f"{cid}|{visit_epoch}|{sdev}|{rdev}".encode()
 
 
 def derive_booth_mek(

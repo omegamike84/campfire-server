@@ -75,6 +75,10 @@ from campfire_server.security.server_secrets import (
     save_encrypted_server_secrets,
 )
 from campfire_server.security.smtp import has_control_chars
+from campfire_server.security.ssrf import (
+    SsrfValidationError,
+    validate_and_resolve_federation_url,
+)
 from campfire_server.security.tokens import (
     decode_b64_bytes,
     generate_opaque_token,
@@ -1405,6 +1409,20 @@ async def update_admin_settings(
                             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                             detail=f"smtp.{key} must not contain control characters",
                         )
+                    if key == "host":
+                        raw_host = str(value).strip()
+                        try:
+                            validate_and_resolve_federation_url(
+                                f"https://{raw_host}",
+                                allowlist=(),
+                                resolve_dns=False,
+                            )
+                        except SsrfValidationError as exc:
+                            raise HTTPException(
+                                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                                detail=f"smtp.host rejected by SSRF guard: {exc}",
+                            ) from exc
+                        value = raw_host
                     smtp_cfg[key] = value
         if not cfg.dev_mode and smtp_cfg.get("host"):
             eff_use_tls, eff_starttls = _resolve_smtp_tls_flags(smtp_cfg)

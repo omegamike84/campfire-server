@@ -710,6 +710,9 @@ async def create_channel(
 
     await db.commit()
     await db.refresh(channel)
+    from campfire_server.federation.discovery import invalidate_local_server_card_cache
+
+    invalidate_local_server_card_cache(request.app.state)
 
     ch_public = _channel_to_public(channel)
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
@@ -870,6 +873,9 @@ async def update_channel(
 
     await db.commit()
     await db.refresh(channel)
+    from campfire_server.federation.discovery import invalidate_local_server_card_cache
+
+    invalidate_local_server_card_cache(request.app.state)
 
     ch_id = channel.id
     ch_type = channel.type
@@ -1138,6 +1144,9 @@ async def delete_channel(
     cfg: Settings = request.app.state.settings
     await db.delete(channel)
     await db.commit()
+    from campfire_server.federation.discovery import invalidate_local_server_card_cache
+
+    invalidate_local_server_card_cache(request.app.state)
     # Release DB connection before disk cleanup, room cleanup, LiveKit RPCs, and WS broadcasts.
     await db.close()
 

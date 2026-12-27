@@ -374,6 +374,17 @@
 			]
 		}
 	],
+	"portals": [
+		{
+			"id": "Portal_north_01",
+			"position": [
+				0.0,
+				0.0,
+				-10.5
+			],
+			"target_hint": ""
+		}
+	],
 	"colliders": [
 		"Firepit-col",
 		"Ground-col",

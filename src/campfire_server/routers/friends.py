@@ -9,7 +9,7 @@ from typing import Any, Literal
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import and_, delete, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -147,6 +147,7 @@ class FriendRequestInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     handle: str
+    intro_token: str | None = Field(default=None, max_length=256)
 
 
 class FriendshipPublic(BaseModel):
@@ -338,6 +339,7 @@ async def send_friend_request(
                 "from_display_name": caller.display_name,
                 "avatar_sha256": caller.avatar_sha256,
                 "to_username": username,
+                **({"intro_token": payload.intro_token} if payload.intro_token else {}),
                 "devices": [
                     {
                         "device_id": str(k.device_id),
@@ -399,6 +401,34 @@ async def send_friend_request(
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=_BLOCKED_GENERIC_DETAIL,
+        )
+
+    existing_mutual = (
+        await db.execute(
+            select(Friendship).where(
+                Friendship.user_id == auth.user.id,
+                Friendship.peer_handle == peer_handle,
+            )
+        )
+    ).scalar_one_or_none()
+    is_already_friends_or_reply = existing_mutual is not None and existing_mutual.status in (
+        "accepted",
+        "pending_in",
+    )
+    from campfire_server.routers.portals_party import check_inbound_reachability
+
+    reach_ok, reach_reason = await check_inbound_reachability(
+        db,
+        target,
+        caller_is_remote=False,
+        caller_is_peered=True,
+        already_friends=is_already_friends_or_reply,
+        intro_token=payload.intro_token,
+    )
+    if not reach_ok:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=reach_reason or "reachability_denied",
         )
 
     caller = await db.get(User, auth.user.id)

@@ -666,6 +666,26 @@ async def s2s_receive_friend_request(
             existing_edge.status = "accepted"
             existing_edge.updated_at = now
         elif existing_edge is None:
+            from campfire_server.routers.portals_party import check_inbound_reachability
+
+            peer_row = await db.get(FederatedPeer, from_domain)
+            is_peered = peer_row is not None and peer_row.status == "peered"
+            raw_intro = body.get("intro_token")
+            intro_tok = raw_intro if isinstance(raw_intro, str) and raw_intro.strip() else None
+            reach_ok, reach_reason = await check_inbound_reachability(
+                db,
+                target,
+                caller_is_remote=True,
+                caller_is_peered=is_peered,
+                already_friends=False,
+                intro_token=intro_tok,
+            )
+            if not reach_ok:
+                await db.rollback()
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=reach_reason or "reachability_denied",
+                )
             existing_edge = Friendship(
                 id=uuid4(),
                 user_id=target.id,
@@ -2573,6 +2593,9 @@ async def admin_add_peer(
             detail="Peer already exists",
         ) from exc
     await db.refresh(peer)
+    from campfire_server.federation.discovery import invalidate_local_server_card_cache
+
+    invalidate_local_server_card_cache(request.app.state)
     return _peer_to_public(peer)
 
 

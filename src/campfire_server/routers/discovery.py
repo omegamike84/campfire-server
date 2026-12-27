@@ -33,6 +33,7 @@ from campfire_server.federation.discovery import (
     build_and_sign_server_card,
     checkin_to_nexus,
     has_url_query,
+    invalidate_local_server_card_cache,
     sync_peer_directory_gossip,
     validate_discovery_tags,
     validate_public_link,
@@ -405,6 +406,7 @@ async def update_admin_discovery_settings(
 
     await db.commit()
     await db.refresh(server_cfg)
+    invalidate_local_server_card_cache(request.app.state)
     return await _build_settings_response(db, server_cfg)
 
 

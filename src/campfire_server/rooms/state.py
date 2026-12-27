@@ -15,10 +15,13 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 DEFAULT_RESERVATION_TTL_S = 30.0
 DEFAULT_KICK_EXCLUSION_TTL_S = 900.0
+MAX_PARTY_SIZE = 6
+MAX_PARTY_WHISPER_ENVELOPES_STORED = 256
+MAX_VISIT_KEY_ENVELOPES_STORED = 256
 VALID_POSTURES = frozenset({"open", "listening", "heads_down"})
 MAX_BOOTH_ENVELOPES_PER_BATCH = 64
 MAX_BOOTH_ENVELOPES_STORED = 256
@@ -250,6 +253,22 @@ class TableSliceConflictError(Exception):
         self.seat_index = seat_index
         self.recipient_device_id = recipient_device_id
         super().__init__("table_slice_already_exists")
+
+
+class PartyCapacityError(Exception):
+    """Raised when an atomic all-or-nothing party reservation lacks capacity."""
+
+    def __init__(
+        self,
+        *,
+        requested: int,
+        open_seats: int,
+        open_guest_slots: int | None = None,
+    ) -> None:
+        self.requested = requested
+        self.open_seats = open_seats
+        self.open_guest_slots = open_guest_slots
+        super().__init__("party_insufficient_capacity")
 
 
 def _now_ms() -> int:
@@ -625,6 +644,70 @@ class ToastUpdateResult:
     expires_at: datetime | None
 
 
+@dataclass(frozen=True, slots=True)
+class PartyWhisperEnvelopeRecord:
+    """Ephemeral PQ-wrapped squad whisper (``MEK_party``) envelope held strictly in memory."""
+
+    channel_id: str
+    party_id: str
+    party_epoch: int
+    sender_user_id: str
+    sender_device_id: str
+    sender_ik_sig_pub: bytes
+    recipient_user_id: str
+    recipient_device_id: str
+    kem_ciphertext: bytes
+    wrapped_key: bytes
+    sender_sig: bytes
+    created_at: datetime
+
+
+@dataclass(slots=True)
+class PartyState:
+    """Ephemeral in-memory party travel squad state (2-6 friends)."""
+
+    party_id: str
+    channel_id: str
+    leader_user_id: str
+    member_ids: set[str] = field(default_factory=set)
+    target_domain: str = ""
+    target_channel_id: str | None = None
+    party_epoch: int = 1
+    whisper_envelopes: dict[tuple[int, str], PartyWhisperEnvelopeRecord] = field(
+        default_factory=dict
+    )
+    created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "party_id": self.party_id,
+            "channel_id": self.channel_id,
+            "leader_user_id": self.leader_user_id,
+            "member_ids": sorted(self.member_ids),
+            "party_size": len(self.member_ids),
+            "target_domain": self.target_domain,
+            "target_channel_id": self.target_channel_id,
+            "party_epoch": self.party_epoch,
+            "created_at": self.created_at.isoformat(),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class VisitKeyEnvelopeRecord:
+    """Ephemeral PQ-wrapped visitor key (``CEK_visit``) envelope held strictly in memory."""
+
+    channel_id: str
+    visit_epoch: int
+    sender_user_id: str
+    sender_device_id: str
+    sender_ik_sig_pub: bytes
+    recipient_device_id: str
+    kem_ciphertext: bytes
+    wrapped_key: bytes
+    sender_sig: bytes
+    created_at: datetime
+
+
 @dataclass(slots=True)
 class _ChannelRoom:
     max_occupants: int = 16
@@ -644,6 +727,9 @@ class _ChannelRoom:
     pending_postures: dict[str, str] = field(default_factory=dict)
     bard: BardModeState = field(default_factory=BardModeState)
     cowatch: CoWatchState = field(default_factory=CoWatchState)
+    parties: dict[str, PartyState] = field(default_factory=dict)
+    visit_epoch: int = 0
+    visit_envelopes: dict[tuple[int, str], VisitKeyEnvelopeRecord] = field(default_factory=dict)
     channel_id: str = ""
 
 
@@ -660,6 +746,8 @@ class RoomStateManager:
         self._rooms: dict[str, _ChannelRoom] = {}
         self._booth_epoch_floors: dict[tuple[str, str], int] = {}
         self._table_epoch_floors: dict[tuple[str, str], int] = {}
+        self._party_epoch_floors: dict[tuple[str, str], int] = {}
+        self._visit_epoch_floors: dict[str, int] = {}
 
     def _record_booth_epoch_floors(self, ckey: str, room: _ChannelRoom) -> None:
         for bid, booth in room.booths.items():
@@ -756,6 +844,7 @@ class RoomStateManager:
             del room.reservations[uid]
             if uid not in room.occupants:
                 room.pending_postures.pop(uid, None)
+                self._remove_user_from_parties_unlocked(room.channel_id, room, uid)
         for seat_id, holder in list(room.seats.items()):
             if holder not in room.occupants and holder not in room.reservations:
                 del room.seats[seat_id]
@@ -1172,6 +1261,7 @@ class RoomStateManager:
 
             exited_booth = self._remove_user_from_booth(ckey, room, ukey)
             tables_updated = self._remove_user_from_tables(ckey, room, ukey)
+            self._remove_user_from_parties_unlocked(ckey, room, ukey)
 
             stopped_stream = room.streams.pop(ukey, None) is not None
             released_surface_id: str | None = None
@@ -1289,6 +1379,13 @@ class RoomStateManager:
             self._record_table_epoch_floors(ckey, room)
             room.tables.clear()
             room.pending_table_updates.clear()
+            for pid, party in room.parties.items():
+                if party.party_epoch > self._party_epoch_floors.get((ckey, pid), 0):
+                    self._party_epoch_floors[(ckey, pid)] = party.party_epoch
+            room.parties.clear()
+            if room.visit_epoch > self._visit_epoch_floors.get(ckey, 0):
+                self._visit_epoch_floors[ckey] = room.visit_epoch
+            room.visit_envelopes.clear()
             room.pending_postures.clear()
             room.toast_user_id = None
             room.toast_expires_at = None
@@ -1942,11 +2039,18 @@ class RoomStateManager:
                 return {
                     "bard": BardModeState().to_dict(),
                     "cowatch": CoWatchState().to_dict(),
+                    "parties": [],
+                    "visit_epoch": self._visit_epoch_floors.get(ckey, 0),
                 }
             self._prune_expired_reservations(room, self._clock())
             return {
                 "bard": room.bard.to_dict(),
                 "cowatch": room.cowatch.to_dict(),
+                "parties": [
+                    p.to_dict()
+                    for p in sorted(room.parties.values(), key=lambda p: (p.created_at, p.party_id))
+                ],
+                "visit_epoch": max(room.visit_epoch, self._visit_epoch_floors.get(ckey, 0)),
             }
 
     async def bard_enqueue(
@@ -2651,6 +2755,351 @@ class RoomStateManager:
             rec = table.slices.get((target_epoch, caller_seat, dkey))
             return [rec] if rec is not None else []
 
+    # ------------------------------------------------------------------
+    # Phase 14 Wave 14.1: Ephemeral Party Travel, Squad Whisper & CEK_visit
+    # ------------------------------------------------------------------
+
+    def _remove_user_from_parties_unlocked(
+        self,
+        channel_key: str,
+        room: _ChannelRoom,
+        user_key: str,
+    ) -> list[dict[str, Any]]:
+        updated: list[dict[str, Any]] = []
+        for pid, party in list(room.parties.items()):
+            if user_key not in party.member_ids:
+                continue
+            party.member_ids.discard(user_key)
+            party.party_epoch += 1
+            party.whisper_envelopes.clear()
+            if party.party_epoch > self._party_epoch_floors.get((channel_key, pid), 0):
+                self._party_epoch_floors[(channel_key, pid)] = party.party_epoch
+            if not party.member_ids:
+                del room.parties[pid]
+                summary = party.to_dict()
+                summary["disbanded"] = True
+                updated.append(summary)
+            else:
+                if party.leader_user_id == user_key:
+                    party.leader_user_id = min(party.member_ids)
+                updated.append(party.to_dict())
+        return updated
+
+    async def gather_party(
+        self,
+        channel_id: str | UUID,
+        leader_user_id: str | UUID,
+        *,
+        target_domain: str = "",
+        target_channel_id: str | UUID | None = None,
+        party_id: str | UUID | None = None,
+    ) -> PartyState:
+        """Create a new ephemeral party in ``channel_id`` led by ``leader_user_id``."""
+        ckey = _norm_id(channel_id)
+        ukey = _norm_id(leader_user_id)
+        pid = _norm_id(party_id) if party_id is not None else str(uuid4())
+        t_ch = _norm_id(target_channel_id) if target_channel_id is not None else None
+        async with self._lock_for(ckey):
+            room = self._room_for(ckey)
+            self._prune_expired_reservations(room, self._clock())
+            self._remove_user_from_parties_unlocked(ckey, room, ukey)
+            floor = self._party_epoch_floors.get((ckey, pid), 0)
+            party = PartyState(
+                party_id=pid,
+                channel_id=ckey,
+                leader_user_id=ukey,
+                member_ids={ukey},
+                target_domain=target_domain.strip().lower(),
+                target_channel_id=t_ch,
+                party_epoch=max(1, floor + 1),
+            )
+            self._party_epoch_floors[(ckey, pid)] = party.party_epoch
+            room.parties[pid] = party
+            return party
+
+    async def join_party(
+        self,
+        channel_id: str | UUID,
+        party_id: str | UUID,
+        user_id: str | UUID,
+        *,
+        max_size: int = MAX_PARTY_SIZE,
+    ) -> PartyState:
+        """Add ``user_id`` to an existing party (max 6 members; bumps ``party_epoch``)."""
+        ckey = _norm_id(channel_id)
+        pid = _norm_id(party_id)
+        ukey = _norm_id(user_id)
+        async with self._lock_for(ckey):
+            room = self._rooms.get(ckey)
+            if room is None:
+                raise KeyError("party_not_found")
+            self._prune_expired_reservations(room, self._clock())
+            party = room.parties.get(pid)
+            if party is None:
+                raise KeyError("party_not_found")
+            if ukey in party.member_ids:
+                return party
+            if len(party.member_ids) >= max_size:
+                raise ValueError(f"party_full ({max_size}/{max_size})")
+            self._remove_user_from_parties_unlocked(ckey, room, ukey)
+            party.member_ids.add(ukey)
+            party.party_epoch += 1
+            party.whisper_envelopes.clear()
+            self._party_epoch_floors[(ckey, pid)] = party.party_epoch
+            return party
+
+    async def leave_party(
+        self,
+        channel_id: str | UUID,
+        party_id: str | UUID,
+        user_id: str | UUID,
+    ) -> PartyState | None:
+        """Remove ``user_id`` from ``party_id``; disband if empty and bump ``party_epoch``."""
+        ckey = _norm_id(channel_id)
+        pid = _norm_id(party_id)
+        ukey = _norm_id(user_id)
+        async with self._lock_for(ckey):
+            room = self._rooms.get(ckey)
+            if room is None:
+                return None
+            party = room.parties.get(pid)
+            if party is None:
+                return None
+            if ukey not in party.member_ids:
+                return party
+            party.member_ids.discard(ukey)
+            party.party_epoch += 1
+            party.whisper_envelopes.clear()
+            self._party_epoch_floors[(ckey, pid)] = party.party_epoch
+            if not party.member_ids:
+                del room.parties[pid]
+                return None
+            if party.leader_user_id == ukey:
+                party.leader_user_id = min(party.member_ids)
+            return party
+
+    async def get_party(
+        self,
+        channel_id: str | UUID,
+        party_id: str | UUID,
+    ) -> PartyState | None:
+        ckey = _norm_id(channel_id)
+        pid = _norm_id(party_id)
+        async with self._lock_for(ckey):
+            room = self._rooms.get(ckey)
+            if room is None:
+                return None
+            self._prune_expired_reservations(room, self._clock())
+            return room.parties.get(pid)
+
+    async def list_parties(self, channel_id: str | UUID) -> list[dict[str, Any]]:
+        ckey = _norm_id(channel_id)
+        async with self._lock_for(ckey):
+            room = self._rooms.get(ckey)
+            if room is None:
+                return []
+            self._prune_expired_reservations(room, self._clock())
+            return [
+                p.to_dict()
+                for p in sorted(room.parties.values(), key=lambda p: (p.created_at, p.party_id))
+            ]
+
+    async def reserve_party_slots(
+        self,
+        channel_id: str | UUID,
+        member_user_ids: list[str | UUID] | set[str | UUID],
+        max_occupants: int,
+        *,
+        max_concurrent_guests: int | None = None,
+        current_guest_count: int = 0,
+        ttl_s: float = DEFAULT_RESERVATION_TTL_S,
+    ) -> list[str]:
+        """Atomically reserve join slots for an entire party (ALL-OR-NOTHING).
+
+        Raises ``PartyCapacityError`` if open room seats OR open peer guest slots
+        are fewer than the number of new party members needing admission.
+        """
+        ckey = _norm_id(channel_id)
+        unique_members = sorted({_norm_id(uid) for uid in member_user_ids})
+        if not unique_members:
+            raise ValueError("member_user_ids must be non-empty")
+        async with self._lock_for(ckey):
+            room = self._room_for(ckey)
+            room.max_occupants = max_occupants
+            now = self._clock()
+            self._prune_expired_reservations(room, now)
+            self._prune_stale_streams(room)
+
+            new_members = [
+                uid
+                for uid in unique_members
+                if uid not in room.occupants and uid not in room.reservations
+            ]
+            active_reserved = sum(1 for uid in room.reservations if uid not in room.occupants)
+            used_seats = len(room.occupants) + active_reserved
+            open_seats = max(0, max_occupants - used_seats)
+            open_guest_slots: int | None = None
+            if max_concurrent_guests is not None:
+                open_guest_slots = max(0, int(max_concurrent_guests) - int(current_guest_count))
+
+            if len(new_members) > open_seats or (
+                open_guest_slots is not None and len(new_members) > open_guest_slots
+            ):
+                raise PartyCapacityError(
+                    requested=len(new_members),
+                    open_seats=open_seats,
+                    open_guest_slots=open_guest_slots,
+                )
+
+            expires_at = now + ttl_s
+            for uid in unique_members:
+                if uid not in room.occupants:
+                    room.reservations[uid] = expires_at
+            return unique_members
+
+    async def store_party_whisper_envelopes(
+        self,
+        channel_id: str | UUID,
+        party_id: str | UUID,
+        party_epoch: int,
+        sender_user_id: str | UUID,
+        records: list[PartyWhisperEnvelopeRecord],
+    ) -> list[PartyWhisperEnvelopeRecord]:
+        """Store PQ-wrapped ``MEK_party`` whisper envelopes strictly in RAM."""
+        if not records:
+            raise ValueError("records must be non-empty")
+        ckey = _norm_id(channel_id)
+        pid = _norm_id(party_id)
+        ukey = _norm_id(sender_user_id)
+        async with self._lock_for(ckey):
+            room = self._rooms.get(ckey)
+            if room is None:
+                raise KeyError("party_not_found")
+            self._prune_expired_reservations(room, self._clock())
+            party = room.parties.get(pid)
+            if party is None:
+                raise KeyError("party_not_found")
+            if ukey not in party.member_ids:
+                raise PermissionError("not_party_member")
+            if party_epoch != party.party_epoch:
+                raise ValueError(
+                    f"party_epoch_mismatch: current is {party.party_epoch}, got {party_epoch}"
+                )
+            for rec in records:
+                if rec.recipient_user_id.lower() not in party.member_ids:
+                    raise PermissionError("recipient_not_in_party")
+            new_count = sum(
+                1
+                for rec in records
+                if (party_epoch, rec.recipient_device_id.lower()) not in party.whisper_envelopes
+            )
+            if len(party.whisper_envelopes) + new_count > MAX_PARTY_WHISPER_ENVELOPES_STORED:
+                raise ValueError("Party whisper envelope storage limit exceeded")
+            stored: list[PartyWhisperEnvelopeRecord] = []
+            for rec in records:
+                key = (party_epoch, rec.recipient_device_id.lower())
+                party.whisper_envelopes[key] = rec
+                stored.append(rec)
+            return stored
+
+    async def get_party_whisper_envelopes(
+        self,
+        channel_id: str | UUID,
+        party_id: str | UUID,
+        user_id: str | UUID,
+        device_id: str | UUID,
+        *,
+        epoch: int | None = None,
+    ) -> list[PartyWhisperEnvelopeRecord]:
+        """Return ``MEK_party`` envelope scoped strictly to ``(party_member, device_id)``."""
+        ckey = _norm_id(channel_id)
+        pid = _norm_id(party_id)
+        ukey = _norm_id(user_id)
+        dkey = _norm_id(device_id)
+        async with self._lock_for(ckey):
+            room = self._rooms.get(ckey)
+            if room is None:
+                raise KeyError("party_not_found")
+            self._prune_expired_reservations(room, self._clock())
+            party = room.parties.get(pid)
+            if party is None:
+                raise KeyError("party_not_found")
+            if ukey not in party.member_ids:
+                raise PermissionError("not_party_member")
+            target_epoch = party.party_epoch if epoch is None else epoch
+            rec = party.whisper_envelopes.get((target_epoch, dkey))
+            return [rec] if rec is not None else []
+
+    async def advance_visit_epoch(self, channel_id: str | UUID) -> int:
+        """Ratchet ephemeral ``CEK_visit`` epoch floor and purge prior visitor envelopes."""
+        ckey = _norm_id(channel_id)
+        async with self._lock_for(ckey):
+            room = self._room_for(ckey)
+            next_epoch = max(room.visit_epoch, self._visit_epoch_floors.get(ckey, 0)) + 1
+            room.visit_epoch = next_epoch
+            self._visit_epoch_floors[ckey] = next_epoch
+            room.visit_envelopes.clear()
+            return next_epoch
+
+    async def get_visit_epoch(self, channel_id: str | UUID) -> int:
+        ckey = _norm_id(channel_id)
+        async with self._lock_for(ckey):
+            room = self._rooms.get(ckey)
+            current = room.visit_epoch if room is not None else 0
+            return max(current, self._visit_epoch_floors.get(ckey, 0))
+
+    async def store_visit_key_envelopes(
+        self,
+        channel_id: str | UUID,
+        visit_epoch: int,
+        records: list[VisitKeyEnvelopeRecord],
+    ) -> list[VisitKeyEnvelopeRecord]:
+        """Store PQ-wrapped ephemeral ``CEK_visit`` envelopes strictly in RAM."""
+        if not records:
+            raise ValueError("records must be non-empty")
+        ckey = _norm_id(channel_id)
+        async with self._lock_for(ckey):
+            room = self._room_for(ckey)
+            floor = max(room.visit_epoch, self._visit_epoch_floors.get(ckey, 0))
+            if visit_epoch < floor:
+                raise ValueError(
+                    f"visit_epoch_stale: current floor is {floor}, got {visit_epoch}"
+                )
+            if visit_epoch > floor:
+                room.visit_epoch = visit_epoch
+                self._visit_epoch_floors[ckey] = visit_epoch
+            new_count = sum(
+                1
+                for rec in records
+                if (visit_epoch, rec.recipient_device_id.lower()) not in room.visit_envelopes
+            )
+            if len(room.visit_envelopes) + new_count > MAX_VISIT_KEY_ENVELOPES_STORED:
+                raise ValueError("Visit key envelope storage limit exceeded")
+            stored: list[VisitKeyEnvelopeRecord] = []
+            for rec in records:
+                key = (visit_epoch, rec.recipient_device_id.lower())
+                room.visit_envelopes[key] = rec
+                stored.append(rec)
+            return stored
+
+    async def get_visit_key_envelopes(
+        self,
+        channel_id: str | UUID,
+        device_id: str | UUID,
+        *,
+        epoch: int | None = None,
+    ) -> list[VisitKeyEnvelopeRecord]:
+        """Return ephemeral ``CEK_visit`` envelope strictly scoped to ``device_id``."""
+        ckey = _norm_id(channel_id)
+        dkey = _norm_id(device_id)
+        async with self._lock_for(ckey):
+            room = self._rooms.get(ckey)
+            if room is None:
+                return []
+            target_epoch = room.visit_epoch if epoch is None else epoch
+            rec = room.visit_envelopes.get((target_epoch, dkey))
+            return [rec] if rec is not None else []
+
     async def snapshot(
         self,
         channel_id: str | UUID,
@@ -2678,6 +3127,8 @@ class RoomStateManager:
                     "toast": None,
                     "bard": BardModeState().to_dict(),
                     "cowatch": CoWatchState().to_dict(),
+                    "parties": [],
+                    "visit_epoch": self._visit_epoch_floors.get(ckey, 0),
                 }
 
             self._prune_expired_reservations(room, self._clock())
@@ -2734,4 +3185,9 @@ class RoomStateManager:
                 "toast": toast_obj,
                 "bard": room.bard.to_dict(),
                 "cowatch": room.cowatch.to_dict(),
+                "parties": [
+                    p.to_dict()
+                    for p in sorted(room.parties.values(), key=lambda p: (p.created_at, p.party_id))
+                ],
+                "visit_epoch": max(room.visit_epoch, self._visit_epoch_floors.get(ckey, 0)),
             }

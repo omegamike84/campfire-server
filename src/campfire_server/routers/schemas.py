@@ -10,7 +10,13 @@ from pydantic import BaseModel, ConfigDict, Field
 
 RoleType = Literal["owner", "admin", "moderator", "member", "guest"]
 ChannelType = Literal["text", "video", "campfire"]
-FederationAccessType = Literal["local_only", "federated_public", "federated_allowlist"]
+FederationAccessType = Literal[
+    "local_only",
+    "federated_public",
+    "federated_allowlist",
+    "peered_only",
+    "open_guests",
+]
 MessageType = Literal["default", "poll", "system"]
 
 

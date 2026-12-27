@@ -873,6 +873,9 @@ async def join_channel(
     snapshot["scene_source"] = scene_source
     snapshot["scene_sha384"] = scene_sha384
     snapshot["workshop_id"] = workshop_id
+    from campfire_server.routers.portals_party import load_channel_portals_with_warmth
+
+    snapshot["portals"] = await load_channel_portals_with_warmth(db, request.app.state, channel)
     await _hydrate_snapshot_activities(db, ws_hub, user_id, snapshot)
     if channel_type in ("campfire", "video"):
         session_factory = getattr(request.app.state, "db_session_factory", None)

@@ -102,6 +102,13 @@
 			"seat_ids": ["Seat_bench_01", "Seat_bench_02"]
 		}
 	],
+	"portals": [
+		{
+			"id": "Portal_north_01",
+			"position": [0.0, 0.0, -8.5],
+			"target_hint": ""
+		}
+	],
 	"colliders": [
 		"Firepit-col",
 		"PerimeterTrees-col",

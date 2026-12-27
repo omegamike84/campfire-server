@@ -120,6 +120,13 @@
 			"seat_ids": ["Seat_stool_01", "Seat_stool_02", "Seat_stool_03", "Seat_stool_04"]
 		}
 	],
+	"portals": [
+		{
+			"id": "Portal_door_01",
+			"position": [0.0, 0.0, 8.8],
+			"target_hint": ""
+		}
+	],
 	"colliders": [
 		"Hearth-col",
 		"BarCounter-col",

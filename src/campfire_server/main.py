@@ -111,6 +111,7 @@ from campfire_server.routers import (
     keys,
     messages,
     polls,
+    portals_party,
     reactions,
     read_states,
     rooms,
@@ -931,6 +932,10 @@ def create_app(
             "cowatch_sync",
             "ephemeral_activity",
             "tabletop_wasm",
+            "diegetic_portals",
+            "party_travel",
+            "open_reachability",
+            "cek_visit",
         ):
             if cap not in caps:
                 caps.append(cap)
@@ -1147,6 +1152,7 @@ def create_app(
     app.include_router(discovery.router)
     app.include_router(hearth.router)
     app.include_router(traces.router)
+    app.include_router(portals_party.router)
 
     if cfg.dev_mode:
 
