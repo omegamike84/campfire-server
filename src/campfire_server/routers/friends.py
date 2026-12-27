@@ -150,7 +150,7 @@ class FriendRequestInput(BaseModel):
 
 
 class FriendshipPublic(BaseModel):
-    """Enriched friendship row; ``presence`` is always ``None`` for ``blocked`` rows."""
+    """Enriched friendship row; ``presence`` is ``None`` for blocked rows and remote peers."""
 
     id: UUID
     peer_user_id: UUID | None = None
@@ -174,7 +174,13 @@ def _build_friendship_public(
     is_blocked = row.status == "blocked"
     has_avatar = bool(peer and peer.avatar_sha256)
     presence: str | None = None
-    if not is_blocked and peer is not None and peer.status == "active" and not peer.is_banned:
+    if (
+        not is_blocked
+        and peer is not None
+        and not peer.is_remote
+        and peer.status == "active"
+        and not peer.is_banned
+    ):
         presence = ws_hub.get_presence(peer.id) if ws_hub is not None else "offline"
     return FriendshipPublic(
         id=row.id,

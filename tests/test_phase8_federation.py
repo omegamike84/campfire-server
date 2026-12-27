@@ -684,6 +684,7 @@ def test_federated_friends_dms_offline_outbox_and_group_dm_block(tmp_path: Path)
             assert len(b_friends) == 1
             assert b_friends[0]["status"] == "pending_in"
             assert b_friends[0]["peer_handle"] == "alice@alpha.test"
+            assert b_friends[0]["presence"] is None
 
             acc = cb.post(
                 f"/api/v1/friends/{alice['user_id']}/accept",
@@ -691,9 +692,11 @@ def test_federated_friends_dms_offline_outbox_and_group_dm_block(tmp_path: Path)
             )
             assert acc.status_code == 200, acc.text
             assert acc.json()["status"] == "accepted"
+            assert acc.json()["presence"] is None
 
             a_friends = ca.get("/api/v1/friends", headers=alice["headers"]).json()
             assert a_friends[0]["status"] == "accepted"
+            assert a_friends[0]["presence"] is None
 
             # Federated Group DM explicitly rejected with 400
             gdm = ca.post(
