@@ -41,10 +41,15 @@ from campfire_server.federation.service import (
     revoke_guest_grants_matching,
 )
 from campfire_server.pqc import (
+    AES256GCM_NONCE_LEN,
     BOOTH_KEY_SIG_DOMAIN,
     HYBRID_KEM_CT_LEN,
     HYBRID_SIG_LEN,
+    TABLE_SLICE_SIG_DOMAIN,
+    TABLE_STATE_SIG_DOMAIN,
     build_booth_key_aad,
+    build_table_slice_aad,
+    build_table_state_aad,
     sig_verify_async,
 )
 from campfire_server.rooms.dm_calls import DmCallManager
@@ -59,6 +64,9 @@ from campfire_server.rooms.state import (
     DEFAULT_RESERVATION_TTL_S,
     MAX_BARD_QUEUE_ITEMS,
     MAX_BOOTH_ENVELOPES_PER_BATCH,
+    MAX_TABLE_ENVELOPE_BYTES,
+    MAX_TABLE_SEATS,
+    MAX_TABLE_WRAPPED_SLICE_BYTES,
     BardItemNotFoundError,
     BardQueueFullError,
     BoothEnvelopeConflictError,
@@ -76,6 +84,17 @@ from campfire_server.rooms.state import (
     StreamLimitError,
     StreamNotActiveError,
     SurfaceConflictError,
+    TableAlreadyOpenError,
+    TableEnvelopeRecord,
+    TableEpochMismatchError,
+    TableFullError,
+    TableNotOpenError,
+    TableNotSeatedError,
+    TableRecipientNotSeatedError,
+    TableSeatConflictError,
+    TableSeqConflictError,
+    TableSliceConflictError,
+    TableSliceRecord,
 )
 from campfire_server.routers.avatars import AvatarRecipe
 from campfire_server.routers.channels import ensure_channel_access, require_active_device
@@ -1002,6 +1021,17 @@ async def leave_channel(
             "booth_state_changed",
             result.exited_booth,
         )
+    for table_summary in result.tables_updated:
+        await ws_hub.broadcast_channel(
+            ch_id,
+            member_ids,
+            "table_session_updated",
+            {
+                "channel_id": str(ch_id),
+                "table": table_summary,
+                "actor_user_id": str(user_id),
+            },
+        )
     if result.bard_updated is not None:
         await ws_hub.broadcast_channel(
             ch_id,
@@ -1651,6 +1681,18 @@ async def kick_member(
                 ev_leave.exited_booth,
                 exclude_user_id=target_id,
             )
+        for table_summary in ev_leave.tables_updated:
+            await ws_hub.broadcast_channel(
+                ev_id,
+                ev_members,
+                "table_session_updated",
+                {
+                    "channel_id": str(ev_id),
+                    "table": table_summary,
+                    "actor_user_id": str(target_id),
+                },
+                exclude_user_id=target_id,
+            )
         if ev_leave.bard_updated is not None:
             await ws_hub.broadcast_channel(
                 ev_id,
@@ -1870,6 +1912,18 @@ async def _broadcast_pruned_streams(
             member_ids,
             "booth_state_changed",
             exited_booth,
+        )
+    pruned_table_updates = await room_state.drain_pruned_table_updates(channel_id)
+    for table_summary in pruned_table_updates:
+        await ws_hub.broadcast_channel(
+            channel_id,
+            member_ids,
+            "table_session_updated",
+            {
+                "channel_id": str(channel_id),
+                "table": table_summary,
+                "actor_user_id": None,
+            },
         )
 
 
@@ -3480,3 +3534,969 @@ async def cowatch_handoff(
         },
     )
     return CoWatchStateResponse(channel_id=str(ch_id), cowatch=cowatch_state)
+
+
+# ---------------------------------------------------------------------------
+# Ephemeral Tabletop WASM Sessions, Envelopes & Private Seat Slices (Phase 13)
+# ---------------------------------------------------------------------------
+
+_CARTRIDGE_ID_RE = re.compile(r"^[a-z0-9_]{1,48}$")
+_TABLE_HEX_SHA384_RE = re.compile(r"^[0-9a-fA-F]{96}$")
+_TABLE_SIG_VERIFY_CONCURRENCY = 4
+_MAX_TABLE_SLICES_PER_BATCH = 64
+
+TableSeatAction = Literal["join", "leave"]
+TableEnvelopeKind = Literal["state", "rng_commit", "rng_reveal"]
+
+
+class TablesListResponse(BaseModel):
+    channel_id: str
+    tables: list[dict[str, Any]]
+
+
+class TableSessionResponse(BaseModel):
+    channel_id: str
+    table: dict[str, Any]
+
+
+class OpenTableRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    cartridge_id: str
+    cartridge_sha384: str
+    max_seats: Annotated[int, Field(ge=1, le=MAX_TABLE_SEATS)]
+
+    @field_validator("cartridge_id")
+    @classmethod
+    def _validate_cartridge_id(cls, value: str) -> str:
+        if not _CARTRIDGE_ID_RE.fullmatch(value):
+            raise ValueError("cartridge_id must match ^[a-z0-9_]{1,48}$")
+        return value
+
+    @field_validator("cartridge_sha384")
+    @classmethod
+    def _validate_cartridge_sha384(cls, value: str) -> str:
+        if not _TABLE_HEX_SHA384_RE.fullmatch(value):
+            raise ValueError("cartridge_sha384 must be a 96-character hex SHA-384 digest")
+        return value.lower()
+
+
+class SeatTableRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    action: TableSeatAction
+    seat_index: Annotated[int, Field(ge=0, le=MAX_TABLE_SEATS - 1)] | None = None
+
+
+class TableEnvelopeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    table_epoch: Annotated[int, Field(ge=1)]
+    seq: Annotated[int, Field(ge=0)]
+    envelope_kind: TableEnvelopeKind
+    nonce_b64: str
+    ciphertext_b64: str
+    sender_device_id: UUID
+    sender_sig_b64: str
+
+
+class TableEnvelopeResponse(BaseModel):
+    channel_id: str
+    table_id: str
+    table_epoch: int
+    seq: int
+    envelope_kind: TableEnvelopeKind
+    sender_user_id: str
+    sender_device_id: str
+    sender_ik_sig_pub_b64: str
+    nonce_b64: str
+    ciphertext_b64: str
+    sender_sig_b64: str
+    created_at: str
+
+
+class TableSliceEnvelopeItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    recipient_user_id: UUID
+    recipient_device_id: UUID
+    kem_ciphertext_b64: str
+    wrapped_slice_b64: str
+    sender_sig_b64: str
+
+
+class UploadTableSlicesRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    table_epoch: Annotated[int, Field(ge=1)]
+    seat_index: Annotated[int, Field(ge=0, le=MAX_TABLE_SEATS - 1)]
+    sender_device_id: UUID
+    envelopes: Annotated[
+        list[TableSliceEnvelopeItem],
+        Field(min_length=1, max_length=_MAX_TABLE_SLICES_PER_BATCH),
+    ]
+
+
+class UploadTableSlicesResponse(BaseModel):
+    channel_id: str
+    table_id: str
+    table_epoch: int
+    seat_index: int
+    stored_count: int
+
+
+class TableSlicePublic(BaseModel):
+    channel_id: str
+    table_id: str
+    table_epoch: int
+    seat_index: int
+    sender_user_id: str
+    sender_device_id: str
+    sender_ik_sig_pub_b64: str
+    recipient_user_id: str
+    recipient_device_id: str
+    kem_ciphertext_b64: str
+    wrapped_slice_b64: str
+    sender_sig_b64: str
+    created_at: str
+
+
+def _validate_table_id(
+    manifests: RoomManifestRegistry,
+    scene_id: str | None,
+    table_id: str,
+) -> None:
+    valid_tables = manifests.valid_table_ids(scene_id)
+    if valid_tables:
+        if table_id not in valid_tables:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Unknown table_id '{table_id}' for scene '{scene_id}'",
+            )
+    elif table_id != "Table_hearth_01":
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"Unknown table_id '{table_id}' for scene '{scene_id}'",
+        )
+
+
+def _table_slice_record_to_dict(rec: TableSliceRecord) -> dict[str, Any]:
+    return {
+        "channel_id": rec.channel_id,
+        "table_id": rec.table_id,
+        "table_epoch": rec.table_epoch,
+        "seat_index": rec.seat_index,
+        "sender_user_id": rec.sender_user_id,
+        "sender_device_id": rec.sender_device_id,
+        "sender_ik_sig_pub_b64": b64_encode(rec.sender_ik_sig_pub),
+        "recipient_user_id": rec.recipient_user_id,
+        "recipient_device_id": rec.recipient_device_id,
+        "kem_ciphertext_b64": b64_encode(rec.kem_ciphertext),
+        "wrapped_slice_b64": b64_encode(rec.wrapped_slice),
+        "sender_sig_b64": b64_encode(rec.sender_sig),
+        "created_at": rec.created_at.isoformat(),
+    }
+
+
+def _table_envelope_record_to_dict(rec: TableEnvelopeRecord) -> dict[str, Any]:
+    return {
+        "channel_id": rec.channel_id,
+        "table_id": rec.table_id,
+        "table_epoch": rec.table_epoch,
+        "seq": rec.seq,
+        "envelope_kind": rec.envelope_kind,
+        "sender_user_id": rec.sender_user_id,
+        "sender_device_id": rec.sender_device_id,
+        "sender_ik_sig_pub_b64": b64_encode(rec.sender_ik_sig_pub),
+        "nonce_b64": b64_encode(rec.nonce),
+        "ciphertext_b64": b64_encode(rec.ciphertext),
+        "sender_sig_b64": b64_encode(rec.sender_sig),
+        "created_at": rec.created_at.isoformat(),
+    }
+
+
+@router.get("/tables", response_model=TablesListResponse)
+async def list_tables(
+    channel_id: UUID,
+    request: Request,
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> TablesListResponse:
+    """List open ephemeral tabletop WASM sessions in a campfire channel."""
+    ensure_not_bot(auth, "Bots cannot access tabletop sessions")
+    channel = await ensure_channel_access(
+        db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
+    if channel.type != "campfire":
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Tabletop sessions are only supported in campfire channels",
+        )
+    ch_id = channel.id
+    await db.close()
+
+    room_state: RoomStateManager = request.app.state.room_state
+    tables = await room_state.list_tables(ch_id)
+    return TablesListResponse(channel_id=str(ch_id), tables=tables)
+
+
+@router.post("/tables/{table_id}/open", response_model=TableSessionResponse)
+async def open_table(
+    channel_id: UUID,
+    table_id: str,
+    payload: OpenTableRequest,
+    request: Request,
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> TableSessionResponse:
+    """Open an ephemeral tabletop WASM session with a monotonic ``table_epoch``."""
+    ensure_not_bot(auth, "Bots cannot open tabletop sessions")
+    check_rate_limit(
+        request,
+        "table_open",
+        limit=30,
+        window_seconds=60,
+        extra_key=str(auth.user.id),
+    )
+    channel = await ensure_channel_access(
+        db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
+    if channel.type != "campfire":
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Tabletop sessions are only supported in campfire channels",
+        )
+    if (
+        (auth.role == "guest" or auth.user.is_remote)
+        and await get_active_guest_grant(db, auth.user.id, channel.id) is None
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Active guest grant required to open a tabletop session",
+        )
+    member_ids = await get_channel_member_ids(db, channel)
+    ch_id = channel.id
+    scene_id = channel.scene_id or "retro_forest_camp_2d_v1"
+    user_id = auth.user.id
+    await db.close()
+
+    manifests: RoomManifestRegistry = request.app.state.room_manifests
+    room_state: RoomStateManager = request.app.state.room_state
+    ws_hub: AppWsHub = request.app.state.ws_hub
+
+    if room_state.is_kicked_excluded(ch_id, user_id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You were recently kicked from this channel and cannot open a table yet",
+        )
+    _validate_table_id(manifests, scene_id, table_id)
+
+    try:
+        table_summary = await room_state.open_table(
+            ch_id,
+            table_id,
+            user_id,
+            cartridge_id=payload.cartridge_id,
+            cartridge_sha384=payload.cartridge_sha384,
+            max_seats=payload.max_seats,
+        )
+    except NotInRoomError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(exc),
+        ) from exc
+    except TableAlreadyOpenError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+    finally:
+        await _broadcast_pruned_streams(room_state, ws_hub, ch_id, member_ids)
+
+    await ws_hub.broadcast_channel(
+        ch_id,
+        member_ids,
+        "table_session_updated",
+        {
+            "channel_id": str(ch_id),
+            "table": table_summary,
+            "actor_user_id": str(user_id),
+        },
+    )
+    return TableSessionResponse(channel_id=str(ch_id), table=table_summary)
+
+
+@router.post("/tables/{table_id}/seat", response_model=TableSessionResponse)
+async def seat_table(
+    channel_id: UUID,
+    table_id: str,
+    payload: SeatTableRequest,
+    request: Request,
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> TableSessionResponse:
+    """Join or leave a seat at an open ephemeral tabletop session."""
+    ensure_not_bot(auth, "Bots cannot sit at tabletop sessions")
+    check_rate_limit(
+        request,
+        "table_seat",
+        limit=60,
+        window_seconds=60,
+        extra_key=str(auth.user.id),
+    )
+    channel = await ensure_channel_access(
+        db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
+    if channel.type != "campfire":
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Tabletop sessions are only supported in campfire channels",
+        )
+    if (
+        (auth.role == "guest" or auth.user.is_remote)
+        and await get_active_guest_grant(db, auth.user.id, channel.id) is None
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Active guest grant required to sit at a tabletop session",
+        )
+    member_ids = await get_channel_member_ids(db, channel)
+    ch_id = channel.id
+    scene_id = channel.scene_id or "retro_forest_camp_2d_v1"
+    user_id = auth.user.id
+    await db.close()
+
+    manifests: RoomManifestRegistry = request.app.state.room_manifests
+    room_state: RoomStateManager = request.app.state.room_state
+    ws_hub: AppWsHub = request.app.state.ws_hub
+
+    if room_state.is_kicked_excluded(ch_id, user_id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You were recently kicked from this channel and cannot join a table yet",
+        )
+    _validate_table_id(manifests, scene_id, table_id)
+
+    try:
+        table_summary = await room_state.seat_table(
+            ch_id,
+            table_id,
+            user_id,
+            payload.action,
+            seat_index=payload.seat_index,
+        )
+    except NotInRoomError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(exc),
+        ) from exc
+    except TableNotOpenError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except (TableFullError, TableSeatConflictError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+    finally:
+        await _broadcast_pruned_streams(room_state, ws_hub, ch_id, member_ids)
+
+    await ws_hub.broadcast_channel(
+        ch_id,
+        member_ids,
+        "table_session_updated",
+        {
+            "channel_id": str(ch_id),
+            "table": table_summary,
+            "actor_user_id": str(user_id),
+        },
+    )
+    return TableSessionResponse(channel_id=str(ch_id), table=table_summary)
+
+
+@router.post("/tables/{table_id}/close", response_model=TableSessionResponse)
+async def close_table(
+    channel_id: UUID,
+    table_id: str,
+    request: Request,
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> TableSessionResponse:
+    """Close an ephemeral tabletop session and purge its RAM envelopes & slices."""
+    ensure_not_bot(auth, "Bots cannot close tabletop sessions")
+    check_rate_limit(
+        request,
+        "table_close",
+        limit=30,
+        window_seconds=60,
+        extra_key=str(auth.user.id),
+    )
+    channel = await ensure_channel_access(
+        db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
+    if channel.type != "campfire":
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Tabletop sessions are only supported in campfire channels",
+        )
+    member_ids = await get_channel_member_ids(db, channel)
+    is_staff = auth.role in STAFF_ROLES
+    ch_id = channel.id
+    scene_id = channel.scene_id or "retro_forest_camp_2d_v1"
+    user_id = auth.user.id
+    await db.close()
+
+    manifests: RoomManifestRegistry = request.app.state.room_manifests
+    room_state: RoomStateManager = request.app.state.room_state
+    ws_hub: AppWsHub = request.app.state.ws_hub
+    _validate_table_id(manifests, scene_id, table_id)
+
+    try:
+        table_summary = await room_state.close_table(
+            ch_id,
+            table_id,
+            user_id,
+            is_staff=is_staff,
+        )
+    except TableNotOpenError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except PermissionError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(exc),
+        ) from exc
+    finally:
+        await _broadcast_pruned_streams(room_state, ws_hub, ch_id, member_ids)
+
+    await ws_hub.broadcast_channel(
+        ch_id,
+        member_ids,
+        "table_session_updated",
+        {
+            "channel_id": str(ch_id),
+            "table": table_summary,
+            "actor_user_id": str(user_id),
+        },
+    )
+    return TableSessionResponse(channel_id=str(ch_id), table=table_summary)
+
+
+@router.post("/tables/{table_id}/envelope", response_model=TableEnvelopeResponse)
+async def upload_table_envelope(
+    channel_id: UUID,
+    table_id: str,
+    payload: TableEnvelopeRequest,
+    request: Request,
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> TableEnvelopeResponse:
+    """Verify and relay an ephemeral signed tabletop state/RNG envelope strictly in RAM."""
+    ensure_not_bot(auth, "Bots cannot upload tabletop envelopes")
+    check_rate_limit(
+        request,
+        "table_envelope",
+        limit=180,
+        window_seconds=60,
+        extra_key=f"{auth.user.id}:{channel_id}",
+    )
+    if payload.sender_device_id != auth.device_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="sender_device_id must match the authenticated device",
+        )
+    channel = await ensure_channel_access(
+        db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
+    if channel.type != "campfire":
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Tabletop sessions are only supported in campfire channels",
+        )
+    if (
+        (auth.role == "guest" or auth.user.is_remote)
+        and await get_active_guest_grant(db, auth.user.id, channel.id) is None
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Active guest grant required to upload tabletop envelopes",
+        )
+    member_ids = await get_channel_member_ids(db, channel)
+    ch_id = channel.id
+    scene_id = channel.scene_id or "retro_forest_camp_2d_v1"
+    manifests: RoomManifestRegistry = request.app.state.room_manifests
+    room_state: RoomStateManager = request.app.state.room_state
+    ws_hub: AppWsHub = request.app.state.ws_hub
+
+    if room_state.is_kicked_excluded(ch_id, auth.user.id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You were recently kicked from this channel and cannot send table envelopes",
+        )
+    _validate_table_id(manifests, scene_id, table_id)
+
+    sender_key = await require_active_device(db, auth.user.id, payload.sender_device_id)
+    sender_ik_sig_pub = bytes(sender_key.ik_sig_pub)
+    sender_user_id = auth.user.id
+    sender_device_id = payload.sender_device_id
+    await db.close()
+
+    summary = await room_state.get_table_summary(ch_id, table_id)
+    if summary is None or not summary["open"]:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Table '{table_id}' is not open",
+        )
+    if str(sender_user_id).lower() not in summary["seats"].values():
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="not_seated_at_table",
+        )
+    current_epoch = int(summary["table_epoch"])
+    if payload.table_epoch != current_epoch:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"Table epoch mismatch: current is {current_epoch}, "
+                f"got {payload.table_epoch}"
+            ),
+        )
+    current_seq = int(summary["seq"])
+    if payload.seq <= current_seq:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Table seq must be strictly greater than {current_seq}, got {payload.seq}",
+        )
+
+    nonce = decode_b64_bytes(
+        payload.nonce_b64,
+        field_name="nonce_b64",
+        exact_len=AES256GCM_NONCE_LEN,
+    )
+    ciphertext = decode_b64_bytes(
+        payload.ciphertext_b64,
+        field_name="ciphertext_b64",
+        min_len=1,
+        max_len=MAX_TABLE_ENVELOPE_BYTES,
+    )
+    sender_sig = decode_b64_bytes(
+        payload.sender_sig_b64,
+        field_name="sender_sig_b64",
+        exact_len=HYBRID_SIG_LEN,
+    )
+    aad = build_table_state_aad(
+        ch_id,
+        table_id,
+        summary["cartridge_id"],
+        payload.table_epoch,
+        payload.seq,
+        sender_device_id,
+    )
+    sig_payload = aad + b"|" + nonce + ciphertext
+    is_valid = await sig_verify_async(
+        sender_ik_sig_pub,
+        sig_payload,
+        sender_sig,
+        domain_prefix=TABLE_STATE_SIG_DOMAIN,
+    )
+    if not is_valid:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid sender_sig for table envelope",
+        )
+
+    now = datetime.now(UTC)
+    record = TableEnvelopeRecord(
+        channel_id=str(ch_id).lower(),
+        table_id=table_id,
+        table_epoch=payload.table_epoch,
+        seq=payload.seq,
+        envelope_kind=payload.envelope_kind,
+        sender_user_id=str(sender_user_id).lower(),
+        sender_device_id=str(sender_device_id).lower(),
+        sender_ik_sig_pub=sender_ik_sig_pub,
+        nonce=nonce,
+        ciphertext=ciphertext,
+        sender_sig=sender_sig,
+        created_at=now,
+    )
+
+    try:
+        await room_state.store_table_envelope(
+            ch_id,
+            table_id,
+            payload.table_epoch,
+            payload.seq,
+            payload.envelope_kind,
+            sender_user_id,
+            record,
+        )
+    except TableNotOpenError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except TableNotSeatedError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="not_seated_at_table",
+        ) from exc
+    except (TableEpochMismatchError, TableSeqConflictError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+    finally:
+        await _broadcast_pruned_streams(room_state, ws_hub, ch_id, member_ids)
+
+    event_payload = _table_envelope_record_to_dict(record)
+    await ws_hub.broadcast_channel(
+        ch_id,
+        member_ids,
+        "table_state_updated",
+        event_payload,
+    )
+    return TableEnvelopeResponse(**event_payload)
+
+
+@router.post(
+    "/tables/{table_id}/slices",
+    response_model=UploadTableSlicesResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def upload_table_slices(
+    channel_id: UUID,
+    table_id: str,
+    payload: UploadTableSlicesRequest,
+    request: Request,
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> UploadTableSlicesResponse:
+    """Verify and relay PQ-wrapped private seat slices strictly to target devices."""
+    ensure_not_bot(auth, "Bots cannot upload tabletop private slices")
+    check_rate_limit(
+        request,
+        "table_slices_upload",
+        limit=120,
+        window_seconds=60,
+        extra_key=f"{auth.user.id}:{channel_id}",
+    )
+    if payload.sender_device_id != auth.device_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="sender_device_id must match the authenticated device",
+        )
+    channel = await ensure_channel_access(
+        db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
+    if channel.type != "campfire":
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Tabletop sessions are only supported in campfire channels",
+        )
+    if (
+        (auth.role == "guest" or auth.user.is_remote)
+        and await get_active_guest_grant(db, auth.user.id, channel.id) is None
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Active guest grant required to upload tabletop private slices",
+        )
+    ch_id = channel.id
+    scene_id = channel.scene_id or "retro_forest_camp_2d_v1"
+    manifests: RoomManifestRegistry = request.app.state.room_manifests
+    room_state: RoomStateManager = request.app.state.room_state
+    ws_hub: AppWsHub = request.app.state.ws_hub
+
+    if room_state.is_kicked_excluded(ch_id, auth.user.id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You were recently kicked from this channel and cannot send table slices",
+        )
+    _validate_table_id(manifests, scene_id, table_id)
+
+    sender_key = await require_active_device(db, auth.user.id, payload.sender_device_id)
+    sender_ik_sig_pub = bytes(sender_key.ik_sig_pub)
+
+    summary = await room_state.get_table_summary(ch_id, table_id)
+    if summary is None or not summary["open"]:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Table '{table_id}' is not open",
+        )
+    if str(auth.user.id).lower() not in summary["seats"].values():
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="not_seated_at_table",
+        )
+    current_epoch = int(summary["table_epoch"])
+    if payload.table_epoch != current_epoch:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"Table epoch mismatch: current is {current_epoch}, "
+                f"got {payload.table_epoch}"
+            ),
+        )
+    seat_holder = summary["seats"].get(str(payload.seat_index))
+    if seat_holder is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="recipient_not_in_table_seat",
+        )
+
+    seen_recipients: set[UUID] = set()
+    decoded_items: list[tuple[UUID, UUID, bytes, bytes, bytes, bytes]] = []
+    for item in payload.envelopes:
+        if item.recipient_device_id in seen_recipients:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Duplicate recipient_device_id in batch: {item.recipient_device_id}",
+            )
+        seen_recipients.add(item.recipient_device_id)
+        if str(item.recipient_user_id).lower() != seat_holder:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="recipient_not_in_table_seat",
+            )
+        kem_ct = decode_b64_bytes(
+            item.kem_ciphertext_b64,
+            field_name="kem_ciphertext_b64",
+            exact_len=HYBRID_KEM_CT_LEN,
+        )
+        wrapped_slice = decode_b64_bytes(
+            item.wrapped_slice_b64,
+            field_name="wrapped_slice_b64",
+            min_len=1,
+            max_len=MAX_TABLE_WRAPPED_SLICE_BYTES,
+        )
+        sender_sig = decode_b64_bytes(
+            item.sender_sig_b64,
+            field_name="sender_sig_b64",
+            exact_len=HYBRID_SIG_LEN,
+        )
+        aad = build_table_slice_aad(
+            ch_id,
+            table_id,
+            payload.table_epoch,
+            payload.seat_index,
+            payload.sender_device_id,
+            item.recipient_device_id,
+        )
+        sig_payload = aad + b"|" + kem_ct + wrapped_slice
+        decoded_items.append(
+            (
+                item.recipient_user_id,
+                item.recipient_device_id,
+                kem_ct,
+                wrapped_slice,
+                sender_sig,
+                sig_payload,
+            )
+        )
+
+    recipient_device_ids = [rec_dev for _, rec_dev, *_ in decoded_items]
+    recipient_key_rows = (
+        await db.execute(
+            select(UserIdentityKey).where(
+                UserIdentityKey.device_id.in_(recipient_device_ids),
+                UserIdentityKey.revoked_at.is_(None),
+            )
+        )
+    ).scalars().all()
+    recipient_keys_by_device = {row.device_id: row for row in recipient_key_rows}
+    for rec_uid, rec_dev, *_ in decoded_items:
+        key_row = recipient_keys_by_device.get(rec_dev)
+        if key_row is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Active recipient device not found: {rec_dev}",
+            )
+        if key_row.user_id != rec_uid:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Device {rec_dev} does not belong to recipient_user_id {rec_uid}",
+            )
+
+    sender_user_id = auth.user.id
+    sender_device_id = payload.sender_device_id
+    await db.close()
+
+    sem = asyncio.Semaphore(_TABLE_SIG_VERIFY_CONCURRENCY)
+
+    async def _verify_one(sig_payload: bytes, sender_sig: bytes) -> bool:
+        async with sem:
+            return await sig_verify_async(
+                sender_ik_sig_pub,
+                sig_payload,
+                sender_sig,
+                domain_prefix=TABLE_SLICE_SIG_DOMAIN,
+            )
+
+    verify_results = await asyncio.gather(
+        *(
+            _verify_one(sig_payload, sender_sig)
+            for _, _, _, _, sender_sig, sig_payload in decoded_items
+        )
+    )
+    for (_, rec_dev, _, _, _, _), is_valid in zip(decoded_items, verify_results, strict=True):
+        if not is_valid:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Invalid sender_sig for recipient device {rec_dev}",
+            )
+
+    now = datetime.now(UTC)
+    records = [
+        TableSliceRecord(
+            channel_id=str(ch_id).lower(),
+            table_id=table_id,
+            table_epoch=payload.table_epoch,
+            seat_index=payload.seat_index,
+            sender_user_id=str(sender_user_id).lower(),
+            sender_device_id=str(sender_device_id).lower(),
+            sender_ik_sig_pub=sender_ik_sig_pub,
+            recipient_user_id=str(rec_uid).lower(),
+            recipient_device_id=str(rec_dev).lower(),
+            kem_ciphertext=kem_ct,
+            wrapped_slice=wrapped_slice,
+            sender_sig=sender_sig,
+            created_at=now,
+        )
+        for rec_uid, rec_dev, kem_ct, wrapped_slice, sender_sig, _ in decoded_items
+    ]
+
+    try:
+        stored_records = await room_state.store_table_slices(
+            ch_id,
+            table_id,
+            payload.table_epoch,
+            payload.seat_index,
+            sender_user_id,
+            records,
+        )
+    except TableNotOpenError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except TableNotSeatedError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="not_seated_at_table",
+        ) from exc
+    except TableRecipientNotSeatedError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="recipient_not_in_table_seat",
+        ) from exc
+    except (TableEpochMismatchError, TableSliceConflictError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+
+    for rec in stored_records:
+        await ws_hub.send_to_user(
+            rec.recipient_user_id,
+            "table_private_slice",
+            _table_slice_record_to_dict(rec),
+            device_id=rec.recipient_device_id,
+        )
+
+    return UploadTableSlicesResponse(
+        channel_id=str(ch_id),
+        table_id=table_id,
+        table_epoch=payload.table_epoch,
+        seat_index=payload.seat_index,
+        stored_count=len(stored_records),
+    )
+
+
+@router.get("/tables/{table_id}/slices", response_model=list[TableSlicePublic])
+async def get_table_slices(
+    channel_id: UUID,
+    table_id: str,
+    request: Request,
+    epoch: int | None = Query(default=None, ge=1),
+    device_id: UUID | None = None,
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> list[TableSlicePublic]:
+    """Fetch ephemeral PQ-wrapped private seat slices for the caller's device & seat."""
+    ensure_not_bot(auth, "Bots cannot fetch tabletop private slices")
+    channel = await ensure_channel_access(
+        db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
+    if channel.type != "campfire":
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Tabletop sessions are only supported in campfire channels",
+        )
+    if (
+        (auth.role == "guest" or auth.user.is_remote)
+        and await get_active_guest_grant(db, auth.user.id, channel.id) is None
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Active guest grant required to fetch tabletop private slices",
+        )
+    target_device_id = device_id or auth.device_id
+    own_device = (
+        await db.execute(
+            select(UserIdentityKey.id).where(
+                UserIdentityKey.user_id == auth.user.id,
+                UserIdentityKey.device_id == target_device_id,
+                UserIdentityKey.revoked_at.is_(None),
+            )
+        )
+    ).scalar_one_or_none()
+    if own_device is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Cannot fetch tabletop private slices for another user's or revoked device",
+        )
+    ch_id = channel.id
+    user_id = auth.user.id
+    await db.close()
+
+    room_state: RoomStateManager = request.app.state.room_state
+    try:
+        records = await room_state.get_table_slices(
+            ch_id,
+            table_id,
+            user_id,
+            target_device_id,
+            epoch=epoch,
+        )
+    except TableNotSeatedError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="not_seated_at_table",
+        ) from exc
+
+    return [TableSlicePublic(**_table_slice_record_to_dict(rec)) for rec in records]

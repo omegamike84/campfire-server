@@ -1319,6 +1319,7 @@ async def execute_guest_eviction_post_commit(
         invalidate_auth_cache(app_state, user_id=uid)
 
     booth_exits_by_channel: dict[UUID, list[dict[str, Any]]] = {}
+    table_updates_by_channel: dict[UUID, list[dict[str, Any]]] = {}
     bard_updates_by_channel: dict[UUID, dict[str, Any]] = {}
     cowatch_updates_by_channel: dict[UUID, dict[str, Any]] = {}
     for ch_id, _ in plan.affected_channels:
@@ -1336,6 +1337,10 @@ async def execute_guest_eviction_post_commit(
                 leave_result = await room_state.mark_left(ch_id, uid)
                 if leave_result.exited_booth is not None:
                     booth_exits_by_channel.setdefault(ch_id, []).append(leave_result.exited_booth)
+                if leave_result.tables_updated:
+                    table_updates_by_channel.setdefault(ch_id, []).extend(
+                        leave_result.tables_updated
+                    )
                 if leave_result.bard_updated is not None:
                     bard_updates_by_channel[ch_id] = leave_result.bard_updated
                 if leave_result.cowatch_updated is not None:
@@ -1368,6 +1373,18 @@ async def execute_guest_eviction_post_commit(
                     None,
                     "booth_state_changed",
                     exited_booth,
+                    exclude_user_id=excluded_user_id,
+                )
+            for table_summary in table_updates_by_channel.get(ch_id, ()):
+                await ws_hub.broadcast_channel(
+                    ch_id,
+                    None,
+                    "table_session_updated",
+                    {
+                        "channel_id": str(ch_id),
+                        "table": table_summary,
+                        "actor_user_id": str(excluded_user_id) if excluded_user_id else None,
+                    },
                     exclude_user_id=excluded_user_id,
                 )
             if ch_id in bard_updates_by_channel:

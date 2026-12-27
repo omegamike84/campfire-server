@@ -22,8 +22,14 @@ DEFAULT_KICK_EXCLUSION_TTL_S = 900.0
 VALID_POSTURES = frozenset({"open", "listening", "heads_down"})
 MAX_BOOTH_ENVELOPES_PER_BATCH = 64
 MAX_BOOTH_ENVELOPES_STORED = 256
+MAX_TABLE_SEATS = 8
+MAX_TABLE_ENVELOPE_BYTES = 32768
+MAX_TABLE_WRAPPED_SLICE_BYTES = 8192
+MAX_TABLE_SLICES_STORED = 256
 MAX_BARD_QUEUE_ITEMS = 50
 DEFAULT_COWATCH_MAX_BITRATE_KBPS = 6000
+VALID_TABLE_ENVELOPE_KINDS = frozenset({"state", "rng_commit", "rng_reveal"})
+VALID_TABLE_SEAT_ACTIONS = frozenset({"join", "leave"})
 VALID_BARD_SOURCE_KINDS = frozenset({"jukebox", "local_stream"})
 VALID_BARD_ACTIONS = frozenset(
     {"enable", "disable", "play", "pause", "seek", "next", "prev", "clear", "claim_aux"}
@@ -159,6 +165,91 @@ class CoWatchNotActiveError(Exception):
 
     def __init__(self, detail: str = "Co-Watch is not active") -> None:
         super().__init__(detail)
+
+
+class TableNotOpenError(Exception):
+    """Raised when an operation targets a tabletop session that is not open."""
+
+    def __init__(self, table_id: str) -> None:
+        self.table_id = table_id
+        super().__init__(f"Table '{table_id}' is not open")
+
+
+class TableAlreadyOpenError(Exception):
+    """Raised when attempting to open a tabletop session that is already open."""
+
+    def __init__(self, table_id: str) -> None:
+        self.table_id = table_id
+        super().__init__(f"Table '{table_id}' is already open")
+
+
+class TableFullError(Exception):
+    """Raised when attempting to join a full tabletop session."""
+
+    def __init__(self, table_id: str, max_seats: int) -> None:
+        self.table_id = table_id
+        self.max_seats = max_seats
+        super().__init__(f"Table '{table_id}' is full ({max_seats}/{max_seats})")
+
+
+class TableSeatConflictError(Exception):
+    """Raised when attempting to claim a tabletop seat already occupied by another user."""
+
+    def __init__(self, table_id: str, seat_index: int, holder_user_id: str) -> None:
+        self.table_id = table_id
+        self.seat_index = seat_index
+        self.holder_user_id = holder_user_id
+        super().__init__(f"Table '{table_id}' seat {seat_index} is already occupied")
+
+
+class TableEpochMismatchError(Exception):
+    """Raised when a tabletop envelope or slice targets a stale or future table_epoch."""
+
+    def __init__(self, current_epoch: int, requested_epoch: int) -> None:
+        self.current_epoch = current_epoch
+        self.requested_epoch = requested_epoch
+        super().__init__(
+            f"Table epoch mismatch: current is {current_epoch}, got {requested_epoch}"
+        )
+
+
+class TableSeqConflictError(Exception):
+    """Raised when a tabletop envelope sequence number is not strictly monotonic."""
+
+    def __init__(self, current_seq: int, requested_seq: int) -> None:
+        self.current_seq = current_seq
+        self.requested_seq = requested_seq
+        super().__init__(
+            f"Table seq must be strictly greater than {current_seq}, got {requested_seq}"
+        )
+
+
+class TableNotSeatedError(Exception):
+    """Raised when a caller attempts a seated-only tabletop operation without holding a seat."""
+
+    def __init__(self, user_id: str, table_id: str) -> None:
+        self.user_id = user_id
+        self.table_id = table_id
+        super().__init__("not_seated_at_table")
+
+
+class TableRecipientNotSeatedError(Exception):
+    """Raised when a slice targets a user who does not hold the specified table seat."""
+
+    def __init__(self, recipient_user_id: str, seat_index: int) -> None:
+        self.recipient_user_id = recipient_user_id
+        self.seat_index = seat_index
+        super().__init__("recipient_not_in_table_seat")
+
+
+class TableSliceConflictError(Exception):
+    """Raised on conflicting overwrite of an existing tabletop private slice."""
+
+    def __init__(self, table_epoch: int, seat_index: int, recipient_device_id: str) -> None:
+        self.table_epoch = table_epoch
+        self.seat_index = seat_index
+        self.recipient_device_id = recipient_device_id
+        super().__init__("table_slice_already_exists")
 
 
 def _now_ms() -> int:
@@ -360,6 +451,90 @@ class BoothTransitionResult:
 
 
 @dataclass(frozen=True, slots=True)
+class TableEnvelopeRecord:
+    """Ephemeral signed tabletop state/RNG envelope held strictly in memory."""
+
+    channel_id: str
+    table_id: str
+    table_epoch: int
+    seq: int
+    envelope_kind: str
+    sender_user_id: str
+    sender_device_id: str
+    sender_ik_sig_pub: bytes
+    nonce: bytes
+    ciphertext: bytes
+    sender_sig: bytes
+    created_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class TableSliceRecord:
+    """Ephemeral PQ-wrapped private seat slice held strictly in memory."""
+
+    channel_id: str
+    table_id: str
+    table_epoch: int
+    seat_index: int
+    sender_user_id: str
+    sender_device_id: str
+    sender_ik_sig_pub: bytes
+    recipient_user_id: str
+    recipient_device_id: str
+    kem_ciphertext: bytes
+    wrapped_slice: bytes
+    sender_sig: bytes
+    created_at: datetime
+
+
+@dataclass(slots=True)
+class TableSessionState:
+    """In-memory authoritative state for one ephemeral tabletop WASM session."""
+
+    table_id: str
+    table_epoch: int = 0
+    cartridge_id: str = ""
+    cartridge_sha384: str = ""
+    max_seats: int = MAX_TABLE_SEATS
+    host_user_id: str | None = None
+    seats: dict[int, str] = field(default_factory=dict)
+    seq: int = -1
+    open: bool = False
+    latest_envelope: TableEnvelopeRecord | None = None
+    slices: dict[tuple[int, int, str], TableSliceRecord] = field(default_factory=dict)
+
+    def seat_index_of(self, user_key: str) -> int | None:
+        for seat_idx, holder in self.seats.items():
+            if holder == user_key:
+                return seat_idx
+        return None
+
+    def close_and_purge(self) -> None:
+        """Close the session and purge all ephemeral envelopes and slices from RAM."""
+        self.open = False
+        self.cartridge_id = ""
+        self.cartridge_sha384 = ""
+        self.host_user_id = None
+        self.seats.clear()
+        self.seq = -1
+        self.latest_envelope = None
+        self.slices.clear()
+
+    def to_summary_dict(self) -> dict[str, Any]:
+        return {
+            "table_id": self.table_id,
+            "table_epoch": self.table_epoch,
+            "cartridge_id": self.cartridge_id,
+            "cartridge_sha384": self.cartridge_sha384,
+            "max_seats": self.max_seats,
+            "host_user_id": self.host_user_id,
+            "seats": {str(idx): uid for idx, uid in sorted(self.seats.items())},
+            "seq": self.seq,
+            "open": self.open,
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class RoomLeaveResult:
     """Delta returned when a participant leaves or is kicked from a room."""
 
@@ -373,6 +548,7 @@ class RoomLeaveResult:
     exited_booth: dict[str, Any] | None = None
     bard_updated: dict[str, Any] | None = None
     cowatch_updated: dict[str, Any] | None = None
+    tables_updated: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass(frozen=True, slots=True)
@@ -391,6 +567,7 @@ class RoomFinishedResult:
     cleared_booths: list[dict[str, Any]] = field(default_factory=list)
     bard_updated: dict[str, Any] | None = None
     cowatch_updated: dict[str, Any] | None = None
+    tables_updated: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass(frozen=True, slots=True)
@@ -462,6 +639,8 @@ class _ChannelRoom:
     pending_pruned_streams: list[tuple[str, str | None]] = field(default_factory=list)
     booths: dict[str, BoothState] = field(default_factory=dict)
     pending_booth_exits: list[dict[str, Any]] = field(default_factory=list)
+    tables: dict[str, TableSessionState] = field(default_factory=dict)
+    pending_table_updates: list[dict[str, Any]] = field(default_factory=list)
     pending_postures: dict[str, str] = field(default_factory=dict)
     bard: BardModeState = field(default_factory=BardModeState)
     cowatch: CoWatchState = field(default_factory=CoWatchState)
@@ -480,6 +659,7 @@ class RoomStateManager:
         self._locks: dict[str, asyncio.Lock] = {}
         self._rooms: dict[str, _ChannelRoom] = {}
         self._booth_epoch_floors: dict[tuple[str, str], int] = {}
+        self._table_epoch_floors: dict[tuple[str, str], int] = {}
 
     def _record_booth_epoch_floors(self, ckey: str, room: _ChannelRoom) -> None:
         for bid, booth in room.booths.items():
@@ -487,6 +667,13 @@ class RoomStateManager:
             prev = self._booth_epoch_floors.get(key, 0)
             if booth.epoch > prev:
                 self._booth_epoch_floors[key] = booth.epoch
+
+    def _record_table_epoch_floors(self, ckey: str, room: _ChannelRoom) -> None:
+        for tid, table in room.tables.items():
+            key = (ckey, tid)
+            prev = self._table_epoch_floors.get(key, 0)
+            if table.table_epoch > prev:
+                self._table_epoch_floors[key] = table.table_epoch
 
     def _lock_for(self, channel_key: str) -> asyncio.Lock:
         lock = self._locks.get(channel_key)
@@ -522,6 +709,33 @@ class RoomStateManager:
             occ.booth_id = ""
         return exited
 
+    def _remove_user_from_tables(
+        self,
+        channel_key: str,
+        room: _ChannelRoom,
+        user_key: str,
+    ) -> list[dict[str, Any]]:
+        updated: list[dict[str, Any]] = []
+        for table in sorted(room.tables.values(), key=lambda t: t.table_id):
+            if not table.open:
+                continue
+            removed_any = False
+            for seat_idx, holder in list(table.seats.items()):
+                if holder == user_key:
+                    del table.seats[seat_idx]
+                    removed_any = True
+            if not removed_any:
+                continue
+            if not table.seats:
+                table.close_and_purge()
+                floor_key = (channel_key, table.table_id)
+                if table.table_epoch > self._table_epoch_floors.get(floor_key, 0):
+                    self._table_epoch_floors[floor_key] = table.table_epoch
+            elif table.host_user_id == user_key:
+                table.host_user_id = table.seats[min(table.seats.keys())]
+            updated.append(table.to_summary_dict())
+        return updated
+
     def _prune_expired_reservations(self, room: _ChannelRoom, now: float) -> None:
         expired = [uid for uid, exp in room.reservations.items() if exp <= now]
         for uid in expired:
@@ -540,6 +754,23 @@ class RoomStateManager:
                     room.pending_booth_exits.append(
                         booth.to_event_dict(room.channel_id, "leave", holder)
                     )
+        for table in sorted(room.tables.values(), key=lambda t: t.table_id):
+            if not table.open:
+                continue
+            table_changed = False
+            for seat_idx, holder in list(table.seats.items()):
+                if holder not in room.occupants and holder not in room.reservations:
+                    del table.seats[seat_idx]
+                    table_changed = True
+            if table_changed:
+                if not table.seats:
+                    table.close_and_purge()
+                    floor_key = (room.channel_id, table.table_id)
+                    if table.table_epoch > self._table_epoch_floors.get(floor_key, 0):
+                        self._table_epoch_floors[floor_key] = table.table_epoch
+                elif table.host_user_id not in table.seats.values():
+                    table.host_user_id = table.seats[min(table.seats.keys())]
+                room.pending_table_updates.append(table.to_summary_dict())
         for uid in list(room.pending_postures.keys()):
             if uid not in room.occupants and uid not in room.reservations:
                 room.pending_postures.pop(uid, None)
@@ -616,6 +847,20 @@ class RoomStateManager:
                 return []
             drained = list(room.pending_booth_exits)
             room.pending_booth_exits.clear()
+            return drained
+
+    async def drain_pruned_table_updates(
+        self,
+        channel_id: str | UUID,
+    ) -> list[dict[str, Any]]:
+        """Pop and return ``table_session_updated`` payloads pruned since last drain."""
+        ckey = _norm_id(channel_id)
+        async with self._lock_for(ckey):
+            room = self._rooms.get(ckey)
+            if room is None or not room.pending_table_updates:
+                return []
+            drained = list(room.pending_table_updates)
+            room.pending_table_updates.clear()
             return drained
 
     def _prune_expired_exclusions(self, room: _ChannelRoom, now: float) -> None:
@@ -716,6 +961,7 @@ class RoomStateManager:
                 or room.cowatch.pending_handoff_to_user_id == ukey
                 or any(holder == ukey for holder in room.seats.values())
                 or any(holder == ukey for holder in room.surface_bindings.values())
+                or any(ukey in table.seats.values() for table in room.tables.values() if table.open)
             ):
                 found.append(ckey)
         return found
@@ -909,6 +1155,7 @@ class RoomStateManager:
                     released_seat_id = s_id
 
             exited_booth = self._remove_user_from_booth(ckey, room, ukey)
+            tables_updated = self._remove_user_from_tables(ckey, room, ukey)
 
             stopped_stream = room.streams.pop(ukey, None) is not None
             released_surface_id: str | None = None
@@ -952,6 +1199,7 @@ class RoomStateManager:
                 exited_booth=exited_booth,
                 bard_updated=bard_updated,
                 cowatch_updated=cowatch_updated,
+                tables_updated=tables_updated,
             )
 
     async def mark_room_finished(self, channel_id: str | UUID) -> RoomFinishedResult:
@@ -987,6 +1235,12 @@ class RoomStateManager:
                     booth.envelopes.clear()
                     cleared_booths.append(booth.to_event_dict(ckey, "leave", ""))
 
+            tables_updated: list[dict[str, Any]] = []
+            for table in sorted(room.tables.values(), key=lambda t: t.table_id):
+                if table.open:
+                    table.close_and_purge()
+                    tables_updated.append(table.to_summary_dict())
+
             now_ms = _now_ms()
             bard_updated: dict[str, Any] | None = None
             if (
@@ -1016,6 +1270,9 @@ class RoomStateManager:
             self._record_booth_epoch_floors(ckey, room)
             room.booths.clear()
             room.pending_booth_exits.clear()
+            self._record_table_epoch_floors(ckey, room)
+            room.tables.clear()
+            room.pending_table_updates.clear()
             room.pending_postures.clear()
             room.toast_user_id = None
             room.toast_expires_at = None
@@ -1038,6 +1295,7 @@ class RoomStateManager:
                 cleared_booths=cleared_booths,
                 bard_updated=bard_updated,
                 cowatch_updated=cowatch_updated,
+                tables_updated=tables_updated,
             )
 
     async def prune_idle_rooms(self) -> int:
@@ -1069,6 +1327,11 @@ class RoomStateManager:
                     self._record_booth_epoch_floors(ckey, room)
                     room.booths.clear()
                     room.pending_booth_exits.clear()
+                    for table in room.tables.values():
+                        table.close_and_purge()
+                    self._record_table_epoch_floors(ckey, room)
+                    room.tables.clear()
+                    room.pending_table_updates.clear()
                     room.pending_postures.clear()
                     room.toast_user_id = None
                     room.toast_expires_at = None
@@ -2044,6 +2307,332 @@ class RoomStateManager:
             cw.updated_at_ms = now_ms
             return cw.to_dict()
 
+    async def list_tables(self, channel_id: str | UUID) -> list[dict[str, Any]]:
+        """Return summaries of all open ephemeral tabletop sessions in ``channel_id``."""
+        ckey = _norm_id(channel_id)
+        async with self._lock_for(ckey):
+            room = self._rooms.get(ckey)
+            if room is None:
+                return []
+            self._prune_expired_reservations(room, self._clock())
+            return [
+                table.to_summary_dict()
+                for table in sorted(room.tables.values(), key=lambda t: t.table_id)
+                if table.open
+            ]
+
+    async def get_table_summary(
+        self,
+        channel_id: str | UUID,
+        table_id: str,
+    ) -> dict[str, Any] | None:
+        """Return the summary dict for ``table_id``, or ``None`` if no state exists."""
+        ckey = _norm_id(channel_id)
+        tid = table_id
+        async with self._lock_for(ckey):
+            room = self._rooms.get(ckey)
+            if room is None:
+                return None
+            self._prune_expired_reservations(room, self._clock())
+            table = room.tables.get(tid)
+            if table is None:
+                return None
+            return table.to_summary_dict()
+
+    async def open_table(
+        self,
+        channel_id: str | UUID,
+        table_id: str,
+        user_id: str | UUID,
+        *,
+        cartridge_id: str,
+        cartridge_sha384: str,
+        max_seats: int,
+    ) -> dict[str, Any]:
+        """Open a new ephemeral tabletop session at ``table_id`` with a monotonic epoch."""
+        if isinstance(max_seats, bool) or not isinstance(max_seats, int) or not (
+            1 <= max_seats <= MAX_TABLE_SEATS
+        ):
+            raise ValueError(f"max_seats must be in [1, {MAX_TABLE_SEATS}]")
+        ckey = _norm_id(channel_id)
+        ukey = _norm_id(user_id)
+        async with self._lock_for(ckey):
+            room = self._rooms.get(ckey)
+            if room is None:
+                raise NotInRoomError(ukey)
+            self._prune_expired_reservations(room, self._clock())
+            if ukey not in room.occupants and ukey not in room.reservations:
+                raise NotInRoomError(ukey)
+            existing = room.tables.get(table_id)
+            if existing is not None and existing.open:
+                raise TableAlreadyOpenError(table_id)
+            floor_key = (ckey, table_id)
+            base_epoch = max(
+                existing.table_epoch if existing is not None else 0,
+                self._table_epoch_floors.get(floor_key, 0),
+            )
+            next_epoch = base_epoch + 1
+            self._table_epoch_floors[floor_key] = next_epoch
+            table = TableSessionState(
+                table_id=table_id,
+                table_epoch=next_epoch,
+                cartridge_id=cartridge_id,
+                cartridge_sha384=cartridge_sha384.lower(),
+                max_seats=max_seats,
+                host_user_id=ukey,
+                seats={0: ukey},
+                seq=-1,
+                open=True,
+            )
+            room.tables[table_id] = table
+            return table.to_summary_dict()
+
+    async def seat_table(
+        self,
+        channel_id: str | UUID,
+        table_id: str,
+        user_id: str | UUID,
+        action: str,
+        *,
+        seat_index: int | None = None,
+    ) -> dict[str, Any]:
+        """Join or leave a seat at an open tabletop session."""
+        if action not in VALID_TABLE_SEAT_ACTIONS:
+            raise ValueError(f"Invalid table seat action '{action}'")
+        if seat_index is not None and (
+            isinstance(seat_index, bool)
+            or not isinstance(seat_index, int)
+            or not (0 <= seat_index < MAX_TABLE_SEATS)
+        ):
+            raise ValueError(f"seat_index must be in [0, {MAX_TABLE_SEATS - 1}]")
+        ckey = _norm_id(channel_id)
+        ukey = _norm_id(user_id)
+        async with self._lock_for(ckey):
+            room = self._rooms.get(ckey)
+            if room is None:
+                raise NotInRoomError(ukey)
+            self._prune_expired_reservations(room, self._clock())
+            if ukey not in room.occupants and ukey not in room.reservations:
+                raise NotInRoomError(ukey)
+            table = room.tables.get(table_id)
+            if table is None or not table.open:
+                raise TableNotOpenError(table_id)
+
+            if action == "join":
+                current_seat = table.seat_index_of(ukey)
+                if seat_index is not None:
+                    if seat_index >= table.max_seats:
+                        raise ValueError(
+                            f"seat_index must be < max_seats ({table.max_seats})"
+                        )
+                    target_idx = seat_index
+                elif current_seat is not None:
+                    return table.to_summary_dict()
+                else:
+                    free_seats = [
+                        idx for idx in range(table.max_seats) if idx not in table.seats
+                    ]
+                    if not free_seats:
+                        raise TableFullError(table_id, table.max_seats)
+                    target_idx = free_seats[0]
+
+                holder = table.seats.get(target_idx)
+                if holder is not None and holder != ukey:
+                    raise TableSeatConflictError(table_id, target_idx, holder)
+                if current_seat is not None and current_seat != target_idx:
+                    del table.seats[current_seat]
+                table.seats[target_idx] = ukey
+                if table.host_user_id is None:
+                    table.host_user_id = ukey
+                return table.to_summary_dict()
+
+            # action == "leave"
+            removed = False
+            if seat_index is not None:
+                if table.seats.get(seat_index) == ukey:
+                    del table.seats[seat_index]
+                    removed = True
+            else:
+                for idx, holder in list(table.seats.items()):
+                    if holder == ukey:
+                        del table.seats[idx]
+                        removed = True
+            if removed:
+                if not table.seats:
+                    table.close_and_purge()
+                    floor_key = (ckey, table.table_id)
+                    if table.table_epoch > self._table_epoch_floors.get(floor_key, 0):
+                        self._table_epoch_floors[floor_key] = table.table_epoch
+                elif table.host_user_id == ukey:
+                    table.host_user_id = table.seats[min(table.seats.keys())]
+            return table.to_summary_dict()
+
+    async def close_table(
+        self,
+        channel_id: str | UUID,
+        table_id: str,
+        actor_user_id: str | UUID,
+        *,
+        is_staff: bool = False,
+    ) -> dict[str, Any]:
+        """Close an open tabletop session and purge its RAM envelopes and slices."""
+        ckey = _norm_id(channel_id)
+        ukey = _norm_id(actor_user_id)
+        async with self._lock_for(ckey):
+            room = self._rooms.get(ckey)
+            if room is None:
+                raise TableNotOpenError(table_id)
+            self._prune_expired_reservations(room, self._clock())
+            table = room.tables.get(table_id)
+            if table is None or not table.open:
+                raise TableNotOpenError(table_id)
+            if (
+                not is_staff
+                and table.host_user_id != ukey
+                and ukey not in table.seats.values()
+            ):
+                raise PermissionError(
+                    "Only the table host, a seated member, or staff may close this table"
+                )
+            table.close_and_purge()
+            floor_key = (ckey, table.table_id)
+            if table.table_epoch > self._table_epoch_floors.get(floor_key, 0):
+                self._table_epoch_floors[floor_key] = table.table_epoch
+            return table.to_summary_dict()
+
+    async def store_table_envelope(
+        self,
+        channel_id: str | UUID,
+        table_id: str,
+        table_epoch: int,
+        seq: int,
+        envelope_kind: str,
+        sender_user_id: str | UUID,
+        record: TableEnvelopeRecord,
+    ) -> dict[str, Any]:
+        """Validate seating, epoch, and monotonic seq, then store latest table envelope in RAM."""
+        if envelope_kind not in VALID_TABLE_ENVELOPE_KINDS:
+            raise ValueError(f"Invalid envelope_kind '{envelope_kind}'")
+        if len(record.ciphertext) > MAX_TABLE_ENVELOPE_BYTES:
+            raise ValueError(f"ciphertext exceeds {MAX_TABLE_ENVELOPE_BYTES} bytes")
+        ckey = _norm_id(channel_id)
+        ukey = _norm_id(sender_user_id)
+        async with self._lock_for(ckey):
+            room = self._rooms.get(ckey)
+            if room is None:
+                raise TableNotOpenError(table_id)
+            self._prune_expired_reservations(room, self._clock())
+            table = room.tables.get(table_id)
+            if table is None or not table.open:
+                raise TableNotOpenError(table_id)
+            if table.seat_index_of(ukey) is None:
+                raise TableNotSeatedError(ukey, table_id)
+            if table_epoch != table.table_epoch:
+                raise TableEpochMismatchError(table.table_epoch, table_epoch)
+            if seq <= table.seq:
+                raise TableSeqConflictError(table.seq, seq)
+            table.seq = seq
+            table.latest_envelope = record
+            return table.to_summary_dict()
+
+    async def store_table_slices(
+        self,
+        channel_id: str | UUID,
+        table_id: str,
+        table_epoch: int,
+        seat_index: int,
+        sender_user_id: str | UUID,
+        records: list[TableSliceRecord],
+    ) -> list[TableSliceRecord]:
+        """Validate seat holder, epoch, and store private seat slices strictly in RAM."""
+        if not records:
+            raise ValueError("records must be non-empty")
+        ckey = _norm_id(channel_id)
+        ukey = _norm_id(sender_user_id)
+        async with self._lock_for(ckey):
+            room = self._rooms.get(ckey)
+            if room is None:
+                raise TableNotOpenError(table_id)
+            self._prune_expired_reservations(room, self._clock())
+            table = room.tables.get(table_id)
+            if table is None or not table.open:
+                raise TableNotOpenError(table_id)
+            if table.seat_index_of(ukey) is None:
+                raise TableNotSeatedError(ukey, table_id)
+            if table_epoch != table.table_epoch:
+                raise TableEpochMismatchError(table.table_epoch, table_epoch)
+            seat_holder = table.seats.get(seat_index)
+            if seat_holder is None:
+                raise TableRecipientNotSeatedError("", seat_index)
+            for rec in records:
+                if len(rec.wrapped_slice) > MAX_TABLE_WRAPPED_SLICE_BYTES:
+                    raise ValueError(
+                        f"wrapped_slice exceeds {MAX_TABLE_WRAPPED_SLICE_BYTES} bytes"
+                    )
+                if rec.recipient_user_id.lower() != seat_holder:
+                    raise TableRecipientNotSeatedError(rec.recipient_user_id, seat_index)
+                rec_key = (table_epoch, seat_index, rec.recipient_device_id.lower())
+                existing = table.slices.get(rec_key)
+                if existing is not None and (
+                    existing.kem_ciphertext != rec.kem_ciphertext
+                    or existing.wrapped_slice != rec.wrapped_slice
+                    or existing.sender_sig != rec.sender_sig
+                    or existing.sender_device_id != rec.sender_device_id
+                ):
+                    raise TableSliceConflictError(
+                        table_epoch, seat_index, rec.recipient_device_id
+                    )
+
+            new_count = sum(
+                1
+                for rec in records
+                if (table_epoch, seat_index, rec.recipient_device_id.lower())
+                not in table.slices
+            )
+            if len(table.slices) + new_count > MAX_TABLE_SLICES_STORED:
+                raise ValueError("Table slice storage limit exceeded for current epoch")
+
+            stored: list[TableSliceRecord] = []
+            for rec in records:
+                rec_key = (table_epoch, seat_index, rec.recipient_device_id.lower())
+                existing = table.slices.get(rec_key)
+                if existing is not None:
+                    stored.append(existing)
+                else:
+                    table.slices[rec_key] = rec
+                    stored.append(rec)
+            return stored
+
+    async def get_table_slices(
+        self,
+        channel_id: str | UUID,
+        table_id: str,
+        user_id: str | UUID,
+        device_id: str | UUID,
+        *,
+        epoch: int | None = None,
+    ) -> list[TableSliceRecord]:
+        """Return private slices strictly scoped to ``(caller_device_id, caller_seat_index)``."""
+        ckey = _norm_id(channel_id)
+        ukey = _norm_id(user_id)
+        dkey = _norm_id(device_id)
+        async with self._lock_for(ckey):
+            room = self._rooms.get(ckey)
+            if room is None:
+                raise TableNotSeatedError(ukey, table_id)
+            self._prune_expired_reservations(room, self._clock())
+            table = room.tables.get(table_id)
+            if table is None or not table.open:
+                raise TableNotSeatedError(ukey, table_id)
+            caller_seat = table.seat_index_of(ukey)
+            if caller_seat is None:
+                raise TableNotSeatedError(ukey, table_id)
+            target_epoch = table.table_epoch if epoch is None else epoch
+            if target_epoch != table.table_epoch:
+                return []
+            rec = table.slices.get((target_epoch, caller_seat, dkey))
+            return [rec] if rec is not None else []
+
     async def snapshot(
         self,
         channel_id: str | UUID,
@@ -2064,6 +2653,7 @@ class RoomStateManager:
                     "occupants": [],
                     "seats": {},
                     "booths": [],
+                    "tables": [],
                     "streams": [],
                     "surface_bindings": {},
                     "toast_user_id": None,
@@ -2106,6 +2696,11 @@ class RoomStateManager:
                 for b in sorted(room.booths.values(), key=lambda b: b.booth_id)
                 if b.occupants or b.epoch > 0
             ]
+            tables = [
+                t.to_summary_dict()
+                for t in sorted(room.tables.values(), key=lambda t: t.table_id)
+                if t.open
+            ]
             return {
                 "channel_id": ckey,
                 "scene_id": scene_id,
@@ -2114,6 +2709,7 @@ class RoomStateManager:
                 "occupants": [occ.to_dict() for occ in room.occupants.values()],
                 "seats": dict(room.seats),
                 "booths": booths,
+                "tables": tables,
                 "streams": [s.to_dict() for s in sorted_streams],
                 "surface_bindings": dict(room.surface_bindings),
                 "toast_user_id": room.toast_user_id,

@@ -95,6 +95,13 @@
 			"surface_type": "table"
 		}
 	],
+	"tables": [
+		{
+			"id": "Table_hearth_01",
+			"position": [7.75, 0.0, -2.5],
+			"seat_ids": ["Seat_bench_01", "Seat_bench_02"]
+		}
+	],
 	"colliders": [
 		"Firepit-col",
 		"PerimeterTrees-col",

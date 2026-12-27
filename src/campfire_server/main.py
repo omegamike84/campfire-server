@@ -930,6 +930,7 @@ def create_app(
             "bard_mode",
             "cowatch_sync",
             "ephemeral_activity",
+            "tabletop_wasm",
         ):
             if cap not in caps:
                 caps.append(cap)

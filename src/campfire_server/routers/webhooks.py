@@ -233,6 +233,17 @@ async def receive_livekit_webhook(request: Request) -> dict[str, str]:
                 "booth_state_changed",
                 result.exited_booth,
             )
+        for table_summary in result.tables_updated:
+            await ws_hub.broadcast_channel(
+                channel_id,
+                member_ids,
+                "table_session_updated",
+                {
+                    "channel_id": str(channel_id),
+                    "table": table_summary,
+                    "actor_user_id": str(identity).lower(),
+                },
+            )
         if result.bard_updated is not None:
             await ws_hub.broadcast_channel(
                 channel_id,
@@ -344,6 +355,17 @@ async def receive_livekit_webhook(request: Request) -> dict[str, str]:
                 member_ids,
                 "booth_state_changed",
                 exited_booth,
+            )
+        for table_summary in result.tables_updated:
+            await ws_hub.broadcast_channel(
+                channel_id,
+                member_ids,
+                "table_session_updated",
+                {
+                    "channel_id": str(channel_id),
+                    "table": table_summary,
+                    "actor_user_id": None,
+                },
             )
         if result.bard_updated is not None:
             await ws_hub.broadcast_channel(

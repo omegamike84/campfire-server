@@ -20,8 +20,10 @@ import ctypes
 import ctypes.util
 import functools
 import hashlib
+import hmac
 import json
 import os
+import re
 import struct
 import threading
 import weakref
@@ -121,6 +123,13 @@ MEK_INFO_PREFIX: Final[bytes] = b"campfire-livekit-e2ee-v1|"
 BOOTH_KEY_AAD_PREFIX: Final[bytes] = b"campfire-booth-key-v1|"
 BOOTH_KEY_SIG_DOMAIN: Final[bytes] = b"campfire-booth-key-sig-v1|"
 BOOTH_MEK_INFO_PREFIX: Final[bytes] = b"campfire-booth-mek-v1|"
+CARTRIDGE_PACK_SIG_DOMAIN: Final[bytes] = b"campfire-cartridge-pack-sig-v1|"
+TABLE_STATE_AAD_PREFIX: Final[bytes] = b"campfire-table-state-v1|"
+TABLE_STATE_SIG_DOMAIN: Final[bytes] = b"campfire-table-sig-v1|"
+TABLE_SLICE_AAD_PREFIX: Final[bytes] = b"campfire-table-slice-v1|"
+TABLE_SLICE_SIG_DOMAIN: Final[bytes] = b"campfire-table-slice-sig-v1|"
+RNG_COMMIT_PREFIX: Final[bytes] = b"campfire-table-rng-commit-v1|"
+RNG_SEED_PREFIX: Final[bytes] = b"campfire-table-rng-seed-v1|"
 AUTH_SECRET_INFO: Final[bytes] = b"campfire-auth-v1"
 VAULT_KEY_INFO: Final[bytes] = b"campfire-vault-v1"
 RECOVERY_AUTH_INFO: Final[bytes] = b"campfire-recovery-auth-v1"
@@ -1618,6 +1627,157 @@ def derive_booth_mek(
         raise ValueError("booth_id must not contain '|'")
     info = BOOTH_MEK_INFO_PREFIX + f"{cid}|{bid}|{booth_epoch}".encode()
     return hkdf_sha384(ikm=booth_secret, salt=b"", info=info, length=AES256GCM_KEY_LEN)
+
+
+# ---------------------------------------------------------------------------
+# 4b. Tabletop WASM Cartridges, Ephemeral State/Slices & Commit-Reveal RNG
+# ---------------------------------------------------------------------------
+
+_TABLE_CONTROL_CHARS_RE: Final[re.Pattern[str]] = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_HEX_SHA384_DIGEST_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-fA-F]{96}$")
+
+
+def _validate_table_field(value: str, field_name: str, *, lowercase: bool = False) -> str:
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"{field_name} must be a non-empty string")
+    if "|" in value:
+        raise ValueError(f"{field_name} must not contain '|'")
+    if _TABLE_CONTROL_CHARS_RE.search(value):
+        raise ValueError(f"{field_name} must not contain control characters")
+    if not value.strip():
+        raise ValueError(f"{field_name} must not be blank")
+    return value.lower() if lowercase else value
+
+
+def _validate_sha384_hex(value: str, field_name: str) -> str:
+    if not isinstance(value, str) or not _HEX_SHA384_DIGEST_RE.fullmatch(value):
+        raise ValueError(f"{field_name} must be a 96-character hex SHA-384 digest")
+    return value.lower()
+
+
+def build_cartridge_pack_sig_payload(
+    cartridge_id: str,
+    version: str,
+    wasm_sha384: str,
+    manifest_sha384: str,
+) -> bytes:
+    """Build canonical payload signed under ``CARTRIDGE_PACK_SIG_DOMAIN``."""
+    cid = _validate_table_field(cartridge_id, "cartridge_id")
+    ver = _validate_table_field(version, "version")
+    w_hex = _validate_sha384_hex(wasm_sha384, "wasm_sha384")
+    m_hex = _validate_sha384_hex(manifest_sha384, "manifest_sha384")
+    return CARTRIDGE_PACK_SIG_DOMAIN + f"{cid}|{ver}|{w_hex}|{m_hex}".encode()
+
+
+def build_table_state_aad(
+    channel_id: UUID | str,
+    table_id: str,
+    cartridge_id: str,
+    table_epoch: int,
+    seq: int,
+    sender_device_id: UUID | str,
+) -> bytes:
+    """Build canonical AES-256-GCM AAD for a tabletop state/RNG envelope.
+
+    Preserves exact ``table_id`` case and lowercases UUID fields.
+    """
+    if isinstance(table_epoch, bool) or not isinstance(table_epoch, int) or table_epoch < 1:
+        raise ValueError(f"table_epoch must be >= 1, got {table_epoch}")
+    if isinstance(seq, bool) or not isinstance(seq, int) or seq < 0:
+        raise ValueError(f"seq must be >= 0, got {seq}")
+    cid = _validate_table_field(str(channel_id), "channel_id", lowercase=True)
+    tid = _validate_table_field(table_id, "table_id")
+    cart_id = _validate_table_field(cartridge_id, "cartridge_id")
+    sdev = _validate_table_field(str(sender_device_id), "sender_device_id", lowercase=True)
+    return TABLE_STATE_AAD_PREFIX + f"{cid}|{tid}|{cart_id}|{table_epoch}|{seq}|{sdev}".encode()
+
+
+def build_table_slice_aad(
+    channel_id: UUID | str,
+    table_id: str,
+    table_epoch: int,
+    seat_index: int,
+    sender_device_id: UUID | str,
+    recipient_device_id: UUID | str,
+) -> bytes:
+    """Build canonical AES-256-GCM AAD for a PQ-wrapped tabletop private seat slice.
+
+    Preserves exact ``table_id`` case and lowercases UUID fields.
+    """
+    if isinstance(table_epoch, bool) or not isinstance(table_epoch, int) or table_epoch < 1:
+        raise ValueError(f"table_epoch must be >= 1, got {table_epoch}")
+    if (
+        isinstance(seat_index, bool)
+        or not isinstance(seat_index, int)
+        or not (0 <= seat_index <= 7)
+    ):
+        raise ValueError(f"seat_index must be in [0, 7], got {seat_index}")
+    cid = _validate_table_field(str(channel_id), "channel_id", lowercase=True)
+    tid = _validate_table_field(table_id, "table_id")
+    sdev = _validate_table_field(str(sender_device_id), "sender_device_id", lowercase=True)
+    rdev = _validate_table_field(str(recipient_device_id), "recipient_device_id", lowercase=True)
+    return TABLE_SLICE_AAD_PREFIX + f"{cid}|{tid}|{table_epoch}|{seat_index}|{sdev}|{rdev}".encode()
+
+
+def compute_rng_commit(
+    channel_id: UUID | str,
+    table_id: str,
+    round_id: int,
+    seat_index: int,
+    salt: bytes,
+    seed: bytes,
+) -> bytes:
+    """Compute canonical HMAC-SHA384 commitment for tabletop commit-reveal RNG."""
+    if isinstance(round_id, bool) or not isinstance(round_id, int) or round_id < 0:
+        raise ValueError(f"round_id must be >= 0, got {round_id}")
+    if (
+        isinstance(seat_index, bool)
+        or not isinstance(seat_index, int)
+        or not (0 <= seat_index <= 7)
+    ):
+        raise ValueError(f"seat_index must be in [0, 7], got {seat_index}")
+    if not isinstance(salt, (bytes, bytearray)) or len(salt) != 32:
+        raise ValueError(f"salt must be 32 bytes, got {len(salt)}")
+    if not isinstance(seed, (bytes, bytearray)) or len(seed) != 32:
+        raise ValueError(f"seed must be 32 bytes, got {len(seed)}")
+    cid = _validate_table_field(str(channel_id), "channel_id", lowercase=True)
+    tid = _validate_table_field(table_id, "table_id")
+    msg = RNG_COMMIT_PREFIX + f"{cid}|{tid}|{round_id}|{seat_index}|".encode() + bytes(seed)
+    return hmac.new(bytes(salt), msg, hashlib.sha384).digest()
+
+
+def derive_rng_round_seed(
+    channel_id: UUID | str,
+    table_id: str,
+    round_id: int,
+    seat_seeds: dict[int, bytes] | list[tuple[int, bytes]],
+) -> bytes:
+    """Derive canonical SHA-384 round seed from revealed seat seeds sorted by ``seat_index``."""
+    if isinstance(round_id, bool) or not isinstance(round_id, int) or round_id < 0:
+        raise ValueError(f"round_id must be >= 0, got {round_id}")
+    cid = _validate_table_field(str(channel_id), "channel_id", lowercase=True)
+    tid = _validate_table_field(table_id, "table_id")
+    items = list(seat_seeds.items()) if isinstance(seat_seeds, dict) else list(seat_seeds)
+    if not items:
+        raise ValueError("seat_seeds must be non-empty")
+    seen_seats: set[int] = set()
+    validated: list[tuple[int, bytes]] = []
+    for seat_idx, seed in items:
+        if isinstance(seat_idx, bool) or not isinstance(seat_idx, int) or not (0 <= seat_idx <= 7):
+            raise ValueError(f"seat_index must be in [0, 7], got {seat_idx}")
+        if seat_idx in seen_seats:
+            raise ValueError(f"Duplicate seat_index in seat_seeds: {seat_idx}")
+        if not isinstance(seed, (bytes, bytearray)) or len(seed) != 32:
+            raise ValueError(f"seed for seat {seat_idx} must be 32 bytes, got {len(seed)}")
+        seen_seats.add(seat_idx)
+        validated.append((seat_idx, bytes(seed)))
+    validated.sort(key=lambda pair: pair[0])
+    hasher = hashlib.sha384()
+    hasher.update(RNG_SEED_PREFIX)
+    hasher.update(f"{cid}|{tid}|{round_id}|".encode())
+    for _, seed_bytes in validated:
+        hasher.update(seed_bytes)
+    return hasher.digest()
 
 
 # ---------------------------------------------------------------------------

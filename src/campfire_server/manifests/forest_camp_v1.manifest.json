@@ -360,6 +360,20 @@
 			"surface_type": "table"
 		}
 	],
+	"tables": [
+		{
+			"id": "Table_hearth_01",
+			"position": [
+				6.2,
+				0.0,
+				-2.5
+			],
+			"seat_ids": [
+				"Seat_chair_01",
+				"Seat_chair_02"
+			]
+		}
+	],
 	"colliders": [
 		"Firepit-col",
 		"Ground-col",

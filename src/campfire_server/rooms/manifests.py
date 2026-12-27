@@ -47,6 +47,59 @@ class AudioZoneSpec:
     crypto_isolated: bool
 
 
+@dataclass(frozen=True, slots=True)
+class TableSpec:
+    """Parsed tabletop game anchor descriptor from a room manifest."""
+
+    id: str
+    position: tuple[float, float, float]
+    seat_ids: tuple[str, ...]
+
+
+def _parse_tables(
+    entries: Any, *, manifest_name: str
+) -> tuple[tuple[TableSpec, ...], frozenset[str]]:
+    if not isinstance(entries, list):
+        return (), frozenset()
+    tables: list[TableSpec] = []
+    table_ids: set[str] = set()
+    for item in entries:
+        if not isinstance(item, dict):
+            continue
+        raw_id = item.get("id")
+        if not isinstance(raw_id, str) or not raw_id:
+            continue
+        if not _ELEMENT_ID_RE.fullmatch(raw_id):
+            raise ValueError(
+                f"Manifest {manifest_name} has invalid table id {raw_id!r}"
+            )
+        if raw_id in table_ids:
+            raise ValueError(f"Manifest {manifest_name} has duplicate table id {raw_id!r}")
+        position = _parse_vec3(
+            item.get("position"),
+            field_name=f"table {raw_id!r} position",
+            manifest_name=manifest_name,
+        )
+        raw_seat_ids = item.get("seat_ids")
+        parsed_seat_ids: list[str] = []
+        if isinstance(raw_seat_ids, list):
+            for seat_id in raw_seat_ids:
+                if not isinstance(seat_id, str) or not _ELEMENT_ID_RE.fullmatch(seat_id):
+                    raise ValueError(
+                        f"Manifest {manifest_name} table {raw_id!r} has invalid seat_id {seat_id!r}"
+                    )
+                parsed_seat_ids.append(seat_id)
+        tables.append(
+            TableSpec(
+                id=raw_id,
+                position=position,
+                seat_ids=tuple(parsed_seat_ids),
+            )
+        )
+        table_ids.add(raw_id)
+    return tuple(tables), frozenset(table_ids)
+
+
 def _parse_vec3(raw: Any, *, field_name: str, manifest_name: str) -> tuple[float, float, float]:
     if raw is None:
         return (0.0, 0.0, 0.0)
@@ -155,6 +208,8 @@ class RoomManifest:
     trace_ids: frozenset[str] = frozenset()
     audio_zones: tuple[AudioZoneSpec, ...] = ()
     crypto_booth_ids: frozenset[str] = frozenset()
+    tables: tuple[TableSpec, ...] = ()
+    table_ids: frozenset[str] = frozenset()
     renderer: str = "3d"
     display_name: str = ""
     tile_size: int | None = None
@@ -268,6 +323,9 @@ class RoomManifestRegistry:
             audio_zones, crypto_booth_ids = _parse_audio_zones(
                 data.get("audio_zones"), manifest_name=manifest_path.name
             )
+            tables, table_ids = _parse_tables(
+                data.get("tables"), manifest_name=manifest_path.name
+            )
             loaded[scene_id] = RoomManifest(
                 scene_id=scene_id,
                 schema_version=schema_version,
@@ -287,6 +345,8 @@ class RoomManifestRegistry:
                 ),
                 audio_zones=audio_zones,
                 crypto_booth_ids=crypto_booth_ids,
+                tables=tables,
+                table_ids=table_ids,
                 raw=data,
                 renderer=raw_renderer,
                 display_name=display_name,
@@ -365,6 +425,15 @@ class RoomManifestRegistry:
             return frozenset()
         return manifest.crypto_booth_ids
 
+    def valid_table_ids(self, scene_id: str | None) -> frozenset[str]:
+        """Return allowlisted tabletop anchor IDs for ``scene_id``."""
+        if not scene_id:
+            return frozenset()
+        manifest = self._manifests.get(scene_id)
+        if manifest is None:
+            return frozenset()
+        return manifest.table_ids
+
     def get_audio_zone(self, scene_id: str | None, zone_id: str) -> AudioZoneSpec | None:
         """Return the ``AudioZoneSpec`` matching ``zone_id`` in ``scene_id``, or ``None``."""
         if not scene_id:
@@ -409,6 +478,9 @@ def manifest_from_custom_room(row: Any) -> RoomManifest:
     audio_zones, crypto_booth_ids = _parse_audio_zones(
         data.get("audio_zones"), manifest_name=row.scene_id
     )
+    tables, table_ids = _parse_tables(
+        data.get("tables"), manifest_name=row.scene_id
+    )
     return RoomManifest(
         scene_id=row.scene_id,
         schema_version=schema_version,
@@ -424,6 +496,8 @@ def manifest_from_custom_room(row: Any) -> RoomManifest:
         ),
         audio_zones=audio_zones,
         crypto_booth_ids=crypto_booth_ids,
+        tables=tables,
+        table_ids=table_ids,
         raw=data,
         renderer=row.renderer,
         display_name=row.display_name,

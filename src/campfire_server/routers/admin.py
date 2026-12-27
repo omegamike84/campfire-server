@@ -842,6 +842,19 @@ async def ban_user(
                     leave_result.exited_booth,
                     exclude_user_id=target_id,
                 )
+            if leave_result is not None:
+                for table_summary in leave_result.tables_updated:
+                    await ws_hub.broadcast_channel(
+                        ch_id,
+                        rot_members,
+                        "table_session_updated",
+                        {
+                            "channel_id": str(ch_id),
+                            "table": table_summary,
+                            "actor_user_id": str(target_id),
+                        },
+                        exclude_user_id=target_id,
+                    )
             if leave_result is not None and leave_result.bard_updated is not None:
                 await ws_hub.broadcast_channel(
                     ch_id,

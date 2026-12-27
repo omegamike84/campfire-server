@@ -108,6 +108,18 @@
 			"surface_type": "bar"
 		}
 	],
+	"tables": [
+		{
+			"id": "Table_hearth_01",
+			"position": [-7.0, 0.0, -1.1],
+			"seat_ids": ["Seat_chair_01", "Seat_chair_02", "Seat_chair_03", "Seat_chair_04"]
+		},
+		{
+			"id": "Table_bar_01",
+			"position": [7.0, 0.0, -2.5],
+			"seat_ids": ["Seat_stool_01", "Seat_stool_02", "Seat_stool_03", "Seat_stool_04"]
+		}
+	],
 	"colliders": [
 		"Hearth-col",
 		"BarCounter-col",

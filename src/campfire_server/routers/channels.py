@@ -987,6 +987,18 @@ async def update_channel(
                         leave_result.exited_booth,
                         exclude_user_id=occ_uid,
                     )
+                for table_summary in leave_result.tables_updated:
+                    await ws_hub.broadcast_channel(
+                        ch_id,
+                        target_members,
+                        "table_session_updated",
+                        {
+                            "channel_id": str(ch_id),
+                            "table": table_summary,
+                            "actor_user_id": occ_uid,
+                        },
+                        exclude_user_id=occ_uid,
+                    )
                 if leave_result.bard_updated is not None:
                     await ws_hub.broadcast_channel(
                         ch_id,
@@ -1199,6 +1211,17 @@ async def delete_channel(
                     {
                         "channel_id": str(channel_id),
                         "cowatch": finished.cowatch_updated,
+                        "actor_user_id": None,
+                    },
+                )
+            for table_summary in finished.tables_updated:
+                await ws_hub.broadcast_channel(
+                    channel_id,
+                    target_members,
+                    "table_session_updated",
+                    {
+                        "channel_id": str(channel_id),
+                        "table": table_summary,
                         "actor_user_id": None,
                     },
                 )
@@ -1554,6 +1577,19 @@ async def remove_channel_member(
                     leave_result.exited_booth,
                     exclude_user_id=user_id,
                 )
+            if leave_result is not None:
+                for table_summary in leave_result.tables_updated:
+                    await ws_hub.broadcast_channel(
+                        ch_id,
+                        remaining_members,
+                        "table_session_updated",
+                        {
+                            "channel_id": str(ch_id),
+                            "table": table_summary,
+                            "actor_user_id": str(user_id),
+                        },
+                        exclude_user_id=user_id,
+                    )
             if leave_result is not None and leave_result.bard_updated is not None:
                 await ws_hub.broadcast_channel(
                     ch_id,
