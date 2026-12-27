@@ -1,10 +1,10 @@
-# Campfire Protocol Specification — v0.11 (Phase 9 Discovery Graph & Nexus)
+# Campfire Protocol Specification — v0.11 (Phase 9 Discovery Graph & Phase 9.1 Hardening)
 
-> **Status:** Draft v0.11 (Phase 9: "The Campsite" Discovery Graph, PQ Server Cards, 1–2 Hop Gossip & Opt-In Nexus Directory / Zero-PII Telemetry)  
+> **Status:** Draft v0.11 (Phase 9: "The Campsite" Discovery Graph, PQ Server Cards, 1–2 Hop Gossip & Opt-In Nexus Directory / Zero-PII Telemetry; updated with Phase 9.1 Pagination, Guest Scope & Rate-Limit Clarifications)  
 > **Suite Version:** `mlkem768-mldsa65-aes256gcm-v1`  
 > **Transport Baseline:** TLS 1.3 with Post-Quantum Hybrid Key Exchange (`X25519MLKEM768`)
 
-This document defines the public wire contract between `campfire-server` and native clients (`campfire-client` or compatible third-party clients/bots) for Phase 0, Phase 1, Phase 2, Phase 3 Wave 1, Phase 5, Phase 5.1, Phase 5.5, Phase 6 Wave 1, Phase 7 Wave 1, Phase 8, and Phase 9. All byte layouts, domain-separation labels, and HTTP/WebSocket schemas in this spec are normative and verified by cross-language test vectors in `tests/vectors/pqc_v1_vectors.json`.
+This document defines the public wire contract between `campfire-server` and native clients (`campfire-client` or compatible third-party clients/bots) for Phase 0, Phase 1, Phase 2, Phase 3 Wave 1, Phase 5, Phase 5.1, Phase 5.5, Phase 6 Wave 1, Phase 7 Wave 1, Phase 8, Phase 9, and Phase 9.1. All byte layouts, domain-separation labels, and HTTP/WebSocket schemas in this spec are normative and verified by cross-language test vectors in `tests/vectors/pqc_v1_vectors.json`.
 
 ---
 
@@ -1334,3 +1334,31 @@ Discovery, peer gossip, public Nexus listing, and anonymous telemetry are **stri
 | `GET /api/v1/nexus/directory` | Public (Nexus service) | Return `{ generated_at, cards, edges: [{ source, target }], total }` of active verified listings. |
 | `POST /api/v1/nexus/checkin` | Signed Server Card (Nexus service) | Verify ownership via `GET {api_base_url}/api/v1/info` and publish listing; returns `CheckinResponse` including ISO-8601 UTC `expires_at` (or `403 domain_delisted` on tombstone). |
 | `DELETE /api/v1/nexus/listings/{domain}` | Hybrid PQ sig `b"campfire-nexus-unlist-v1\|"` (Nexus service) | Immediately unlist a domain and record a delist tombstone (`403 domain_delisted`). |
+
+---
+
+## 12. Phase 9.1 Pagination, Guest-Scope & Operational Hardening Clarifications
+
+All Phase 9.1 wire additions are backwards-compatible with existing Phase 1–9 clients.
+
+### 12.1 Backwards-Compatible Cursor Pagination & Conditional Caching
+* **`GET /api/v1/channels/{channel_id}/keys`:**
+  * When `paginated=false` (default), returns a plain JSON array of device key objects.
+  * When `paginated=true`, accepts `limit` (`1..200`, default `200`) and `after_device_id` (`UUID`, ordered by `device_id`) and returns `{ "items": [...], "has_more": bool, "next_cursor": "<uuid>" | null }`.
+  * Emits an `ETag` header computed over the page's device rows **plus** `has_more` and `next_cursor`, and honors RFC 9110 `If-None-Match` (exact/weak tags, comma-separated lists, and `*`) with `304 Not Modified`.
+* **`GET /api/v1/users`** (blocked for bots via `ensure_not_bot`) and **`GET /api/v1/channels/{channel_id}/members`:**
+  * Exclude remote shadow users (`is_remote = true`).
+  * Return plain JSON arrays when `paginated=false` (default); accept `paginated=true`, `limit` (`1..200`, default `200`), and `after_id` (`UUID`) to return `{ "items": [...], "has_more": bool, "next_cursor": "<uuid>" | null }`.
+* **`GET /api/v1/envelopes/me`:** Accepts optional `limit` (`1..1000`, default `500`), returning a plain JSON array of `EnvelopePublic` objects.
+* **`POST /api/v1/channels/{channel_id}/envelopes`:** Rate limit raised to `120/minute` so chunked `<= 200`-device `CEK` rotations succeed without mid-epoch `429` stalls.
+
+### 12.2 Federated Guest Scope, Zero-History WS & Expiry Reaper
+* **JWT `gch` (`scoped_channel_id`) Claim:** Guest access tokens issued from a channel-scoped Guest Passport embed `gch: "<channel_uuid>"` so channel scope survives server restarts. Enforced with `403 passport_channel_scope_mismatch` across `GET /channels`, `GET /channels/{id}`, `GET /channels/{id}/keys`, `ensure_channel_access()` on all channel sub-endpoints (`/messages`, `/envelopes/me`, `/reactions`, `/attachments`, `/rooms/*`, `/jukebox/*`, `/read-states`, `/polls/*`, `/avatars/*`, `/bots/*`), and guest list filters.
+* **WS `min_epoch` Deferral & Presence Ignore:** On WebSocket authentication and `reauth`, guest channel subscriptions join `Channel` and include only channels where `Channel.current_key_epoch >= FederatedGuestGrant.min_epoch`. Guest-originated WS `presence` frames are ignored.
+* **60s Expired Grant Reaper:** A background lifespan loop evicts expired `FederatedGuestGrant` holders from LiveKit rooms, purges their `ChannelKeyEnvelope` rows, broadcasts `cek_rotation_required`, and cleans `ws_hub._guest_users` once no active grants remain.
+* **Jukebox Isolation:** Global (`channel_id IS NULL`) jukebox tracks are hidden from federated guests on list and download routes.
+
+### 12.3 Service Protection & Validation Guards
+* **Argon2id Queue Backpressure:** Server-side `Argon2id` hashing runs on an isolated 2-worker executor with bounded in-flight queueing (`8` slots), returning `503 Service Unavailable` with `Retry-After: 2` under burst load without blocking `ML-DSA-65`/`Ed25519` verification.
+* **Bot Access & Custom Room Guards:** `GET /api/v1/federation/directory` rejects bot tokens (`ensure_not_bot`). Custom room manifest uploads verify `manifest["scene_id"] == payload.scene_id` (when present) before PQ signature verification.
+* **Web / Edge CSP:** `Caddyfile` and `Caddyfile.dev` serve `connect-src 'self' https: wss:` and `frame-ancestors 'none'` on `/` so cross-origin Phase 8 Portals and Phase 9 Nexus relays are permitted by browsers.
