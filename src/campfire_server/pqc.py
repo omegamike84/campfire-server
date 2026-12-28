@@ -192,6 +192,14 @@ _STRICT_UTC_ISO_PATTERN: Final[re.Pattern[str]] = re.compile(
     r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|\+00:00)$"
 )
 
+# Phase 16: Merkle-Batch CEK Envelopes & Hybrid PQ-TreeKEM (O(log D))
+PQC_TREEKEM_SUITE_VERSION: Final[str] = "mlkem768-mldsa65-aes256gcm-treekem-v2"
+CEK_MERKLE_LEAF_DOMAIN: Final[bytes] = b"campfire-cek-merkle-leaf-v1|"
+CEK_MERKLE_NODE_DOMAIN: Final[bytes] = b"campfire-cek-merkle-node-v1|"
+CEK_MERKLE_BATCH_SIG_DOMAIN: Final[bytes] = b"campfire-cek-merkle-batch-sig-v1|"
+TREEKEM_COMMIT_SIG_DOMAIN: Final[bytes] = b"campfire-treekem-commit-sig-v2|"
+MERKLE_HASH_LEN: Final[int] = FINGERPRINT_SHA384_LEN  # 48 B (SHA-384)
+
 
 def canonical_json_bytes(obj: Any) -> bytes:
     """Serialize ``obj`` to canonical compact UTF-8 JSON (``ensure_ascii=False``)."""
@@ -1145,6 +1153,19 @@ def build_cek_envelope_aad(
         + b"|"
         + recipient
     )
+
+
+def build_cek_envelope_sig_payload(
+    channel_id: str | bytes,
+    epoch: int,
+    sender_device_id: str | bytes,
+    recipient_device_id: str | bytes,
+    kem_ciphertext: bytes,
+    wrapped_cek: bytes,
+) -> bytes:
+    """Build canonical payload signed for a wrapped CEK envelope (without domain prefix)."""
+    aad = build_cek_envelope_aad(channel_id, epoch, sender_device_id, recipient_device_id)
+    return aad + b"|" + kem_ciphertext + wrapped_cek
 
 
 def build_poll_question_aad(
@@ -2653,4 +2674,333 @@ def verify_replication_entry(
         entry_hash.encode("ascii"),
         signature,
         domain_prefix=REPLICATION_LOG_SIG_DOMAIN,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Phase 16: Merkle-Batch CEK Envelope Signing & Hybrid PQ-TreeKEM (O(log D))
+# ---------------------------------------------------------------------------
+
+
+def compute_merkle_leaf_hash(envelope_sig_payload: bytes) -> bytes:
+    """Compute 48-byte SHA-384 Merkle leaf hash over a CEK envelope signature payload."""
+    return hashlib.sha384(CEK_MERKLE_LEAF_DOMAIN + envelope_sig_payload).digest()
+
+
+def compute_merkle_node_hash(left: bytes, right: bytes) -> bytes:
+    """Compute 48-byte SHA-384 internal Merkle node hash from two 48-byte children."""
+    if len(left) != MERKLE_HASH_LEN or len(right) != MERKLE_HASH_LEN:
+        raise ValueError(f"Merkle node children must each be {MERKLE_HASH_LEN} bytes")
+    return hashlib.sha384(CEK_MERKLE_NODE_DOMAIN + left + right).digest()
+
+
+def compute_merkle_root(leaf_hashes: list[bytes] | tuple[bytes, ...]) -> bytes:
+    """Compute SHA-384 Merkle root promoting any odd trailing node as-is."""
+    if not leaf_hashes:
+        raise ValueError("leaf_hashes must be non-empty")
+    for leaf in leaf_hashes:
+        if len(leaf) != MERKLE_HASH_LEN:
+            raise ValueError(f"Each leaf hash must be {MERKLE_HASH_LEN} bytes, got {len(leaf)}")
+    level = list(leaf_hashes)
+    while len(level) > 1:
+        next_level: list[bytes] = []
+        i = 0
+        n = len(level)
+        while i < n:
+            if i + 1 < n:
+                next_level.append(compute_merkle_node_hash(level[i], level[i + 1]))
+            else:
+                next_level.append(level[i])
+            i += 2
+        level = next_level
+    return level[0]
+
+
+def build_merkle_proofs(
+    leaf_hashes: list[bytes] | tuple[bytes, ...],
+) -> tuple[bytes, list[list[dict[str, str]]]]:
+    """Compute ``(merkle_root, proofs)`` for all leaves in a single bottom-up pass.
+
+    Each proof step uses ``{"hash": "<96-char lowercase hex>", "side": "L"|"R"}``.
+    Odd trailing nodes promoted as-is emit no proof step for that level.
+    """
+    if not leaf_hashes:
+        raise ValueError("leaf_hashes must be non-empty")
+    for leaf in leaf_hashes:
+        if len(leaf) != MERKLE_HASH_LEN:
+            raise ValueError(f"Each leaf hash must be {MERKLE_HASH_LEN} bytes, got {len(leaf)}")
+    levels: list[list[bytes]] = [list(leaf_hashes)]
+    while len(levels[-1]) > 1:
+        cur = levels[-1]
+        nxt: list[bytes] = []
+        i = 0
+        n = len(cur)
+        while i < n:
+            if i + 1 < n:
+                nxt.append(compute_merkle_node_hash(cur[i], cur[i + 1]))
+            else:
+                nxt.append(cur[i])
+            i += 2
+        levels.append(nxt)
+
+    root = levels[-1][0]
+    proofs: list[list[dict[str, str]]] = []
+    for leaf_idx in range(len(leaf_hashes)):
+        idx = leaf_idx
+        steps: list[dict[str, str]] = []
+        for level in levels[:-1]:
+            if idx % 2 == 0:
+                if idx + 1 < len(level):
+                    steps.append({"hash": level[idx + 1].hex(), "side": "R"})
+            else:
+                steps.append({"hash": level[idx - 1].hex(), "side": "L"})
+            idx //= 2
+        proofs.append(steps)
+    return root, proofs
+
+
+def verify_merkle_proof(
+    leaf_hash: bytes,
+    proof: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+    expected_root: bytes,
+) -> bool:
+    """Verify a SHA-384 Merkle inclusion proof against ``expected_root``.
+
+    Strictly accepts steps formatted as ``{"hash": "<96-char lowercase hex>", "side": "L"|"R"}``.
+    """
+    if len(leaf_hash) != MERKLE_HASH_LEN or len(expected_root) != MERKLE_HASH_LEN:
+        return False
+    cur = leaf_hash
+    for step in proof:
+        if not isinstance(step, dict):
+            return False
+        side = step.get("side")
+        hash_hex = step.get("hash")
+        if side not in ("L", "R") or not isinstance(hash_hex, str):
+            return False
+        if not _HEX_SHA384_LOWER_PATTERN.fullmatch(hash_hex):
+            return False
+        sibling = bytes.fromhex(hash_hex)
+        if side == "L":
+            cur = compute_merkle_node_hash(sibling, cur)
+        else:
+            cur = compute_merkle_node_hash(cur, sibling)
+    return hmac.compare_digest(cur, expected_root)
+
+
+def build_merkle_batch_sig_payload(
+    channel_id: UUID | str,
+    epoch: int,
+    sender_device_id: UUID | str,
+    merkle_root: bytes,
+    leaf_count: int,
+) -> bytes:
+    """Build exact 92-byte Merkle-batch root signing payload."""
+    ch_uuid = channel_id if isinstance(channel_id, UUID) else UUID(str(channel_id))
+    sender_uuid = (
+        sender_device_id if isinstance(sender_device_id, UUID) else UUID(str(sender_device_id))
+    )
+    if not _is_strict_int(epoch) or epoch < 1:
+        raise ValueError(f"epoch must be a positive integer, got {epoch}")
+    if len(merkle_root) != MERKLE_HASH_LEN:
+        raise ValueError(f"merkle_root must be {MERKLE_HASH_LEN} bytes, got {len(merkle_root)}")
+    if not _is_strict_int(leaf_count) or leaf_count < 1 or leaf_count > 0xFFFFFFFF:
+        raise ValueError(f"leaf_count must be in [1, 2^32 - 1], got {leaf_count}")
+    return (
+        ch_uuid.bytes
+        + epoch.to_bytes(8, "big")
+        + sender_uuid.bytes
+        + merkle_root
+        + leaf_count.to_bytes(4, "big")
+    )
+
+
+def sign_merkle_batch(
+    sender_ik_sig_priv: bytes,
+    channel_id: UUID | str,
+    epoch: int,
+    sender_device_id: UUID | str,
+    merkle_root: bytes,
+    leaf_count: int,
+) -> bytes:
+    """Sign a 92-byte Merkle-batch CEK envelope root with a single domain prefix."""
+    payload = build_merkle_batch_sig_payload(
+        channel_id, epoch, sender_device_id, merkle_root, leaf_count
+    )
+    return sig_sign(
+        sender_ik_sig_priv,
+        payload,
+        domain_prefix=CEK_MERKLE_BATCH_SIG_DOMAIN,
+    )
+
+
+def verify_merkle_batch_sig(
+    sender_ik_sig_pub: bytes,
+    channel_id: UUID | str,
+    epoch: int,
+    sender_device_id: UUID | str,
+    merkle_root: bytes,
+    leaf_count: int,
+    signature: bytes,
+) -> bool:
+    """Verify a Merkle-batch CEK envelope root signature with a single domain prefix."""
+    try:
+        payload = build_merkle_batch_sig_payload(
+            channel_id, epoch, sender_device_id, merkle_root, leaf_count
+        )
+    except (ValueError, TypeError):
+        return False
+    return sig_verify(
+        sender_ik_sig_pub,
+        payload,
+        signature,
+        domain_prefix=CEK_MERKLE_BATCH_SIG_DOMAIN,
+    )
+
+
+async def verify_merkle_batch_sig_async(
+    sender_ik_sig_pub: bytes,
+    channel_id: UUID | str,
+    epoch: int,
+    sender_device_id: UUID | str,
+    merkle_root: bytes,
+    leaf_count: int,
+    signature: bytes,
+) -> bool:
+    """Verify a Merkle-batch CEK envelope root signature on the bounded PQC executor."""
+    try:
+        payload = build_merkle_batch_sig_payload(
+            channel_id, epoch, sender_device_id, merkle_root, leaf_count
+        )
+    except (ValueError, TypeError):
+        return False
+    return await sig_verify_async(
+        sender_ik_sig_pub,
+        payload,
+        signature,
+        domain_prefix=CEK_MERKLE_BATCH_SIG_DOMAIN,
+    )
+
+
+def build_treekem_commit_sig_payload(
+    *,
+    channel_id: UUID | str,
+    epoch: int,
+    sender_device_id: UUID | str,
+    leaf_count: int,
+    updated_nodes: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+    copath_ciphertexts: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+    removed_leaf_indices: list[int] | tuple[int, ...],
+) -> bytes:
+    """Build canonical UTF-8 JSON bytes for a Hybrid PQ-TreeKEM v2 commit signature."""
+    sorted_updated = sorted(updated_nodes, key=lambda n: int(n["node_idx"]))
+    sorted_copath = sorted(
+        copath_ciphertexts,
+        key=lambda c: (int(c["node_idx"]), int(c["target_node_idx"])),
+    )
+    sorted_removed = sorted(int(i) for i in removed_leaf_indices)
+    return canonical_json_bytes(
+        {
+            "channel_id": str(channel_id).strip().lower(),
+            "copath_ciphertexts": sorted_copath,
+            "epoch": int(epoch),
+            "leaf_count": int(leaf_count),
+            "removed_leaf_indices": sorted_removed,
+            "sender_device_id": str(sender_device_id).strip().lower(),
+            "updated_nodes": sorted_updated,
+        }
+    )
+
+
+def sign_treekem_commit(
+    sender_ik_sig_priv: bytes,
+    *,
+    channel_id: UUID | str,
+    epoch: int,
+    sender_device_id: UUID | str,
+    leaf_count: int,
+    updated_nodes: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+    copath_ciphertexts: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+    removed_leaf_indices: list[int] | tuple[int, ...],
+) -> bytes:
+    """Sign a Hybrid PQ-TreeKEM v2 commit payload with a single domain prefix."""
+    payload = build_treekem_commit_sig_payload(
+        channel_id=channel_id,
+        epoch=epoch,
+        sender_device_id=sender_device_id,
+        leaf_count=leaf_count,
+        updated_nodes=updated_nodes,
+        copath_ciphertexts=copath_ciphertexts,
+        removed_leaf_indices=removed_leaf_indices,
+    )
+    return sig_sign(
+        sender_ik_sig_priv,
+        payload,
+        domain_prefix=TREEKEM_COMMIT_SIG_DOMAIN,
+    )
+
+
+def verify_treekem_commit_sig(
+    sender_ik_sig_pub: bytes,
+    *,
+    channel_id: UUID | str,
+    epoch: int,
+    sender_device_id: UUID | str,
+    leaf_count: int,
+    updated_nodes: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+    copath_ciphertexts: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+    removed_leaf_indices: list[int] | tuple[int, ...],
+    signature: bytes,
+) -> bool:
+    """Verify a Hybrid PQ-TreeKEM v2 commit signature with a single domain prefix."""
+    try:
+        payload = build_treekem_commit_sig_payload(
+            channel_id=channel_id,
+            epoch=epoch,
+            sender_device_id=sender_device_id,
+            leaf_count=leaf_count,
+            updated_nodes=updated_nodes,
+            copath_ciphertexts=copath_ciphertexts,
+            removed_leaf_indices=removed_leaf_indices,
+        )
+    except (ValueError, TypeError, KeyError):
+        return False
+    return sig_verify(
+        sender_ik_sig_pub,
+        payload,
+        signature,
+        domain_prefix=TREEKEM_COMMIT_SIG_DOMAIN,
+    )
+
+
+async def verify_treekem_commit_sig_async(
+    sender_ik_sig_pub: bytes,
+    *,
+    channel_id: UUID | str,
+    epoch: int,
+    sender_device_id: UUID | str,
+    leaf_count: int,
+    updated_nodes: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+    copath_ciphertexts: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+    removed_leaf_indices: list[int] | tuple[int, ...],
+    signature: bytes,
+) -> bool:
+    """Verify a Hybrid PQ-TreeKEM v2 commit signature on the bounded PQC executor."""
+    try:
+        payload = build_treekem_commit_sig_payload(
+            channel_id=channel_id,
+            epoch=epoch,
+            sender_device_id=sender_device_id,
+            leaf_count=leaf_count,
+            updated_nodes=updated_nodes,
+            copath_ciphertexts=copath_ciphertexts,
+            removed_leaf_indices=removed_leaf_indices,
+        )
+    except (ValueError, TypeError, KeyError):
+        return False
+    return await sig_verify_async(
+        sender_ik_sig_pub,
+        payload,
+        signature,
+        domain_prefix=TREEKEM_COMMIT_SIG_DOMAIN,
     )

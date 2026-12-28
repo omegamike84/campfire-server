@@ -466,6 +466,10 @@ class Channel(Base):
             "OR disappearing_ttl_seconds BETWEEN 300 AND 2592000",
             name="disappearing_ttl_seconds_bounds",
         ),
+        CheckConstraint(
+            "key_distribution_mode IN ('pairwise','treekem_v2')",
+            name="key_distribution_mode_valid",
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
@@ -519,6 +523,12 @@ class Channel(Base):
         Integer, nullable=False, default=16, server_default=text("16")
     )
     disappearing_ttl_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    key_distribution_mode: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default="pairwise",
+        server_default=text("'pairwise'"),
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
     )
@@ -578,6 +588,8 @@ class ChannelKeyEnvelope(Base):
     kem_ciphertext: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
     wrapped_cek: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
     sender_sig: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    merkle_root: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    merkle_proof_json: Mapped[list[dict[str, Any]] | None] = mapped_column(_JSONB, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
     )
@@ -1925,6 +1937,104 @@ class ReplicationLogEntry(Base):
     entity_id: Mapped[str] = mapped_column(String(128), nullable=False)
     payload_json: Mapped[dict[str, Any]] = mapped_column(_JSONB, nullable=False)
     server_sig: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+
+
+# ---------------------------------------------------------------------------
+# Phase 16: Merkle-Batch CEK Envelopes, Hybrid PQ-TreeKEM & Horizontal Scale
+# ---------------------------------------------------------------------------
+
+
+class ChannelTreeKemNode(Base):
+    """Public node in a channel's Hybrid PQ-TreeKEM ratchet tree."""
+
+    __tablename__ = "channel_treekem_nodes"
+    __table_args__ = (
+        CheckConstraint("node_index >= 0", name="node_index_non_negative"),
+        CheckConstraint("generation_epoch >= 1", name="generation_epoch_positive"),
+    )
+
+    channel_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("channels.id", ondelete="CASCADE"), primary_key=True
+    )
+    node_index: Mapped[int] = mapped_column(Integer, primary_key=True)
+    device_id: Mapped[UUID | None] = mapped_column(_UUID, nullable=True)
+    kem_pub: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    generation_epoch: Mapped[int] = mapped_column(Integer, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=_utcnow,
+        onupdate=_utcnow,
+        server_default=func.now(),
+    )
+
+
+class ChannelTreeKemCommit(Base):
+    """Signed Hybrid PQ-TreeKEM v2 epoch commit record."""
+
+    __tablename__ = "channel_treekem_commits"
+    __table_args__ = (
+        CheckConstraint("epoch >= 1", name="epoch_positive"),
+        CheckConstraint("leaf_count >= 1", name="leaf_count_positive"),
+    )
+
+    channel_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("channels.id", ondelete="CASCADE"), primary_key=True
+    )
+    epoch: Mapped[int] = mapped_column(Integer, primary_key=True)
+    sender_device_id: Mapped[UUID] = mapped_column(_UUID, nullable=False)
+    leaf_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    commit_json: Mapped[dict[str, Any]] = mapped_column(_JSONB, nullable=False)
+    commit_sig: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+
+
+class DistributedRoomState(Base):
+    """Shared multi-worker room state snapshot with optimistic CAS version."""
+
+    __tablename__ = "distributed_room_state"
+
+    channel_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    state_json: Mapped[dict[str, Any]] = mapped_column(_JSONB, nullable=False)
+    version: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default=text("1")
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=_utcnow,
+        onupdate=_utcnow,
+        server_default=func.now(),
+    )
+
+
+class DistributedRateLimit(Base):
+    """Shared multi-worker fixed/sliding window rate limit bucket."""
+
+    __tablename__ = "distributed_rate_limits"
+    __table_args__ = (Index("ix_distributed_rate_limits_expires_at", "expires_at"),)
+
+    bucket_key: Mapped[str] = mapped_column(String(256), primary_key=True)
+    window_start: Mapped[float] = mapped_column(Float, nullable=False)
+    hit_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    expires_at: Mapped[float] = mapped_column(Float, nullable=False)
+
+
+class WsPubsubOverflow(Base):
+    """Overflow storage for PostgreSQL LISTEN/NOTIFY WS fanout payloads > 7500 bytes."""
+
+    __tablename__ = "ws_pubsub_overflow"
+    __table_args__ = (Index("ix_ws_pubsub_overflow_created_at", "created_at"),)
+
+    id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
+    channel: Mapped[str] = mapped_column(String(64), nullable=False)
+    payload_json: Mapped[dict[str, Any]] = mapped_column(_JSONB, nullable=False)
+    origin_worker_id: Mapped[str] = mapped_column(String(64), nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
     )

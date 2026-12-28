@@ -235,6 +235,30 @@ services:
     networks:
       - edge_net
 
+  redis:
+    # Opt-in Phase 16 horizontal scale pub/sub & room-state cache (--profile scale)
+    profiles: ["scale"]
+    # Multi-arch manifest verified: linux/amd64 + linux/arm64
+    image: redis:7-alpine
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    cpus: 0.5
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks:
+      - internal_db_net
+
 networks:
   edge_net:
     driver: bridge

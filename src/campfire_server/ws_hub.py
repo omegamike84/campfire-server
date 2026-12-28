@@ -10,10 +10,13 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 from fastapi import WebSocket
+
+if TYPE_CHECKING:
+    from campfire_server.scale.ws_fanout import WsFanoutBackend
 
 logger = logging.getLogger("campfire_server.ws_hub")
 
@@ -74,6 +77,8 @@ class AppWsHub:
         max_connections_per_user: int = MAX_CONNECTIONS_PER_USER,
         send_timeout_seconds: float = WS_SEND_TIMEOUT_SECONDS,
         queue_maxsize: int = WS_QUEUE_MAXSIZE,
+        fanout_backend: WsFanoutBackend | None = None,
+        fanout_channel: str = "campfire_ws_fanout",
     ) -> None:
         self._connections: dict[str, set[WsConnection]] = {}
         self._presence: dict[str, str] = {}
@@ -92,6 +97,79 @@ class AppWsHub:
         self._max_connections_per_user = max_connections_per_user
         self._send_timeout_seconds = send_timeout_seconds
         self._queue_maxsize = queue_maxsize
+        self._fanout_backend = fanout_backend
+        self._fanout_channel = fanout_channel
+
+    async def start_fanout(self) -> None:
+        """Subscribe to the configured cross-worker fanout backend (no-op in memory mode)."""
+        if self._fanout_backend is None:
+            return
+        await self._fanout_backend.subscribe(self._fanout_channel, self._handle_remote_event)
+
+    async def stop_fanout(self) -> None:
+        """Unsubscribe and close the configured cross-worker fanout backend."""
+        if self._fanout_backend is None:
+            return
+        await self._fanout_backend.unsubscribe(self._fanout_channel)
+        await self._fanout_backend.aclose()
+
+    async def _publish_fanout(self, op: str, **kwargs: Any) -> None:
+        if self._fanout_backend is None:
+            return
+        await self._fanout_backend.publish(self._fanout_channel, {"op": op, **kwargs})
+
+    async def _handle_remote_event(self, event: dict[str, Any]) -> None:
+        op = event.get("op")
+        if op == "send_to_user":
+            await self.send_to_user(
+                event["user_id"],
+                event["event_type"],
+                event["payload"],
+                device_id=event.get("device_id"),
+                _from_fanout=True,
+            )
+        elif op == "send_to_users":
+            await self.send_to_users(
+                event["user_ids"],
+                event["event_type"],
+                event["payload"],
+                _from_fanout=True,
+            )
+        elif op == "broadcast_all":
+            excl_ids = event.get("exclude_user_ids")
+            await self.broadcast_all(
+                event["event_type"],
+                event["payload"],
+                exclude_user_id=event.get("exclude_user_id"),
+                exclude_user_ids=set(excl_ids) if excl_ids is not None else None,
+                include_bots=bool(event.get("include_bots", False)),
+                _from_fanout=True,
+            )
+        elif op == "broadcast_channel":
+            mem_ids = event.get("member_user_ids")
+            await self.broadcast_channel(
+                event["channel_id"],
+                set(mem_ids) if mem_ids is not None else None,
+                event["event_type"],
+                event["payload"],
+                exclude_user_id=event.get("exclude_user_id"),
+                _from_fanout=True,
+            )
+        elif op == "disconnect_user":
+            await self.disconnect_user(
+                event["user_id"],
+                code=int(event.get("code", 4403)),
+                reason=str(event.get("reason", "kicked")),
+                _from_fanout=True,
+            )
+        elif op == "disconnect_device":
+            await self.disconnect_device(
+                event["user_id"],
+                event["device_id"],
+                code=int(event.get("code", 4401)),
+                reason=str(event.get("reason", "device_revoked")),
+                _from_fanout=True,
+            )
 
     def set_activity_cleared_callback(
         self,
@@ -575,15 +653,25 @@ class AppWsHub:
         payload: dict[str, Any],
         *,
         device_id: str | UUID | None = None,
+        _from_fanout: bool = False,
     ) -> int:
         """Enqueue an event envelope non-blockingly to ``user_id``'s active connections."""
         ukey = _norm_id(user_id)
+        dkey = _norm_id(device_id) if device_id is not None else None
+        if not _from_fanout and self._fanout_backend is not None:
+            await self._publish_fanout(
+                "send_to_user",
+                user_id=ukey,
+                event_type=event_type,
+                payload=payload,
+                device_id=dkey,
+            )
         bucket = self._connections.get(ukey)
         if not bucket:
             return 0
         targets = (
-            [conn for conn in list(bucket) if conn.device_id == _norm_id(device_id)]
-            if device_id is not None
+            [conn for conn in list(bucket) if conn.device_id == dkey]
+            if dkey is not None
             else list(bucket)
         )
         if not targets:
@@ -596,6 +684,8 @@ class AppWsHub:
         user_ids: list[str | UUID] | set[str] | set[UUID],
         event_type: str,
         payload: dict[str, Any],
+        *,
+        _from_fanout: bool = False,
     ) -> int:
         """Pre-serialize an event envelope ONCE and enqueue to all active target connections."""
         if not user_ids:
@@ -608,10 +698,17 @@ class AppWsHub:
                 continue
             seen_users.add(ukey)
             dedup_ids.append(uid)
+        if not _from_fanout and self._fanout_backend is not None:
+            await self._publish_fanout(
+                "send_to_users",
+                user_ids=sorted(seen_users),
+                event_type=event_type,
+                payload=payload,
+            )
         if type(self).send_to_user is not AppWsHub.send_to_user:
             sent = 0
             for uid in dedup_ids:
-                sent += await self.send_to_user(uid, event_type, payload)
+                sent += await self.send_to_user(uid, event_type, payload, _from_fanout=True)
             return sent
         targets: list[WsConnection] = []
         for ukey in seen_users:
@@ -631,6 +728,7 @@ class AppWsHub:
         exclude_user_id: str | UUID | None = None,
         exclude_user_ids: set[str] | set[UUID] | None = None,
         include_bots: bool = False,
+        _from_fanout: bool = False,
     ) -> int:
         """Broadcast a pre-serialized event envelope non-blockingly to connected users.
 
@@ -641,6 +739,15 @@ class AppWsHub:
             excluded.add(_norm_id(exclude_user_id))
         if exclude_user_ids is not None:
             excluded.update(_norm_id(uid) for uid in exclude_user_ids)
+        if not _from_fanout and self._fanout_backend is not None:
+            await self._publish_fanout(
+                "broadcast_all",
+                event_type=event_type,
+                payload=payload,
+                exclude_user_id=_norm_id(exclude_user_id) if exclude_user_id is not None else None,
+                exclude_user_ids=sorted(excluded) if excluded else None,
+                include_bots=include_bots,
+            )
         targets: list[WsConnection] = []
         for ukey, bucket in list(self._connections.items()):
             if excluded and ukey in excluded:
@@ -663,10 +770,24 @@ class AppWsHub:
         payload: dict[str, Any],
         *,
         exclude_user_id: str | UUID | None = None,
+        _from_fanout: bool = False,
     ) -> int:
         """Broadcast an event to a channel (strictly isolating bots to granted channels)."""
         ckey = _norm_id(channel_id)
         excluded = _norm_id(exclude_user_id) if exclude_user_id is not None else None
+        if not _from_fanout and self._fanout_backend is not None:
+            await self._publish_fanout(
+                "broadcast_channel",
+                channel_id=ckey,
+                member_user_ids=(
+                    sorted(_norm_id(uid) for uid in member_user_ids)
+                    if member_user_ids is not None
+                    else None
+                ),
+                event_type=event_type,
+                payload=payload,
+                exclude_user_id=excluded,
+            )
         targets: list[WsConnection] = []
         if member_user_ids is None:
             for ukey, bucket in list(self._connections.items()):
@@ -713,9 +834,17 @@ class AppWsHub:
         *,
         code: int = 4403,
         reason: str = "kicked",
+        _from_fanout: bool = False,
     ) -> int:
         """Close all WebSocket connections owned by ``user_id`` and clear activity audience."""
         ukey = _norm_id(user_id)
+        if not _from_fanout and self._fanout_backend is not None:
+            await self._publish_fanout(
+                "disconnect_user",
+                user_id=ukey,
+                code=code,
+                reason=reason,
+            )
         bucket = self._connections.pop(ukey, None)
         self._presence.pop(ukey, None)
         self._activities.pop(ukey, None)
@@ -778,10 +907,19 @@ class AppWsHub:
         *,
         code: int = 4401,
         reason: str = "device_revoked",
+        _from_fanout: bool = False,
     ) -> int:
         """Close all WebSocket connections bound to ``(user_id, device_id)``."""
         ukey = _norm_id(user_id)
         dkey = _norm_id(device_id)
+        if not _from_fanout and self._fanout_backend is not None:
+            await self._publish_fanout(
+                "disconnect_device",
+                user_id=ukey,
+                device_id=dkey,
+                code=code,
+                reason=reason,
+            )
         bucket = self._connections.get(ukey)
         if not bucket:
             return 0

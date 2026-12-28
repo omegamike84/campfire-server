@@ -725,7 +725,7 @@ def test_item3_executor_isolation_saturation_503_and_alembic_0018(tmp_path: Path
     alembic_cfg.set_main_option("sqlalchemy.url", f"sqlite:///{db_file}")
 
     script = ScriptDirectory.from_config(alembic_cfg)
-    assert script.get_heads() == ["0027_phase15_immortal_hearth_keeper"]
+    assert script.get_heads() == ["0028_phase16_merkle_treekem_scale"]
 
     command.upgrade(alembic_cfg, "0017_phase9_discovery")
     command.upgrade(alembic_cfg, "head")
