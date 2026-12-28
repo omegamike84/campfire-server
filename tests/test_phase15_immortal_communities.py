@@ -29,7 +29,9 @@ from campfire_server.db.models import (
     ChannelFederationPeer,
     ChannelKeyEnvelope,
     ChannelKeyEpoch,
+    ChannelMember,
     FederatedPeer,
+    Friendship,
     HearthTrace,
     Invite,
     Message,
@@ -1048,13 +1050,16 @@ def test_keeper_zero_knowledge_and_full_repitch_resurrection(tmp_path: Path) -> 
             )
             s.commit()
 
-        # Snapshot is appended & idempotent on re-run.
+        # Snapshot is appended & idempotent on re-run; strict 2/60s rate limit enforced.
         snap1 = src_client.post("/api/v1/keeper/snapshot", headers=keeper["headers"])
         assert snap1.status_code == 200, snap1.text
         assert snap1.json()["appended"] >= 8
         snap2 = src_client.post("/api/v1/keeper/snapshot", headers=keeper["headers"])
         assert snap2.status_code == 200
         assert snap2.json()["appended"] == 0
+        snap_rl = src_client.post("/api/v1/keeper/snapshot", headers=keeper["headers"])
+        assert snap_rl.status_code == 429
+        src_app.state.rate_limiter.reset()
 
         # Capture a live message first, then soft-delete and re-snapshot for tombstone override.
         later_deleted_id = uuid4()
@@ -1106,9 +1111,23 @@ def test_keeper_zero_knowledge_and_full_repitch_resurrection(tmp_path: Path) -> 
             == 403
         )
 
-        # Verify encrypted blob download headers & SHA-384.
-        blob_resp = src_client.get(
+        # Non-member keeper CANNOT download encrypted blob from private channel (403).
+        denied_blob = src_client.get(
             f"/api/v1/keeper/blobs/{blob_id}", headers=keeper["headers"]
+        )
+        assert denied_blob.status_code == 403
+
+        # Admin/owner registered as keeper CAN mirror encrypted blob with strict headers.
+        assert (
+            src_client.post(
+                "/api/v1/keeper/register",
+                headers=owner["headers"],
+                json={"quota_bytes": 2 * 1024 * 1024 * 1024},
+            ).status_code
+            == 200
+        )
+        blob_resp = src_client.get(
+            f"/api/v1/keeper/blobs/{blob_id}", headers=owner["headers"]
         )
         assert blob_resp.status_code == 200
         assert blob_resp.content == raw_blob_bytes
@@ -1213,3 +1232,518 @@ def test_keeper_zero_knowledge_and_full_repitch_resurrection(tmp_path: Path) -> 
 
     src_db.dispose()
     dst_db.dispose()
+
+
+def test_wave153_cert_strictness_regressions() -> None:
+    s1, s2, s3 = _make_steward("S1"), _make_steward("S2"), _make_steward("S3")
+    entries = [s["entry"] for s in (s1, s2, s3)]
+    cid = compute_community_id(2, [e["steward_sig_fp"] for e in entries])
+    srv = sig_keygen()
+    srv_fp = sig_fingerprint_sha384(srv.public_key).hex().lower()
+    base_now = int(datetime(2026, 12, 28, 1, 0, 0, tzinfo=UTC).timestamp())
+
+    cert = _sign_migration_cert(
+        community_id=cid,
+        old_domain="old.example",
+        new_domain="new.example",
+        new_api_base_url="https://new.example",
+        new_server_sig_pub_b64=_b64(srv.public_key),
+        new_server_sig_fp=srv_fp,
+        monotonic_seq=1,
+        threshold=2,
+        signers=[s1, s2],
+        issued_at="2026-12-28T01:00:00Z",
+    )
+    assert verify_migration_cert(
+        cert, entries, required_threshold=2, expected_community_id=cid, now=base_now
+    ) == (True, "ok")
+
+    # Extra key rejected.
+    extra_cert = {**cert, "evil_extra": "ignored"}
+    assert verify_migration_cert(
+        extra_cert, entries, required_threshold=2, now=base_now
+    ) == (False, "unexpected_cert_fields")
+
+    # >16 quorum_sigs rejected.
+    many_sigs = {**cert, "quorum_sigs": [cert["quorum_sigs"][0]] * 17}
+    assert verify_migration_cert(
+        many_sigs, entries, required_threshold=2, now=base_now
+    ) == (False, "too_many_quorum_sigs")
+
+    # reason > 256 chars rejected.
+    try:
+        build_migration_cert_payload(
+            community_id=cid,
+            issued_at="2026-12-28T01:00:00Z",
+            monotonic_seq=1,
+            new_api_base_url="https://new.example",
+            new_domain="new.example",
+            new_server_sig_fp=srv_fp,
+            new_server_sig_pub=_b64(srv.public_key),
+            old_domain="old.example",
+            reason="x" * 257,
+            threshold=2,
+        )
+        raise AssertionError("Expected ValueError for reason > 256")
+    except ValueError:
+        pass
+    long_reason_cert = {**cert, "reason": "x" * 257}
+    assert verify_migration_cert(
+        long_reason_cert, entries, required_threshold=2, now=base_now
+    ) == (False, "reason_too_long")
+
+    # Non-UTC and future-skewed issued_at rejected.
+    bad_tz_cert = {**cert, "issued_at": "2026-12-28T01:00:00+02:00"}
+    assert verify_migration_cert(
+        bad_tz_cert, entries, required_threshold=2, now=base_now
+    ) == (False, "invalid_issued_at")
+    garbage_ts_cert = {**cert, "issued_at": "not-a-timestamp"}
+    assert verify_migration_cert(
+        garbage_ts_cert, entries, required_threshold=2, now=base_now
+    ) == (False, "invalid_issued_at")
+    future_cert = {**cert, "issued_at": "2026-12-28T01:10:00Z"}
+    assert verify_migration_cert(
+        future_cert, entries, required_threshold=2, now=base_now
+    ) == (False, "invalid_issued_at")
+
+
+def test_wave153_private_redaction_empty_snapshot_and_blob_acl(tmp_path: Path) -> None:
+    db = _SqliteTestDb(tmp_path / "zk.db")
+    cfg = _make_settings(tmp_path / "zk", domain="hearth.example")
+    app = create_app(cfg, session_factory=db.session_factory, livekit_service=_FakeLiveKitService())
+
+    with TestClient(app) as client:
+        owner = _register(client, db, "owner", role="owner")
+        member_keeper = _register(client, db, "memkeeper", role="member")
+        nonmember_keeper = _register(client, db, "nonmemkeeper", role="member")
+
+        for k in (member_keeper, nonmember_keeper):
+            assert (
+                client.post(
+                    "/api/v1/keeper/register",
+                    headers=k["headers"],
+                    json={"quota_bytes": 2 * 1024 * 1024 * 1024},
+                ).status_code
+                == 200
+            )
+
+        # Truly empty DB snapshot (0 channels, 0 identity keys, 0 entities) via handler.
+        from types import SimpleNamespace
+
+        from starlette.requests import Request as StarletteRequest
+
+        from campfire_server.routers.immortal import create_keeper_snapshot
+        from campfire_server.security.deps import AuthContext
+
+        empty_db = _SqliteTestDb(tmp_path / "empty_snap.db")
+        empty_app = create_app(
+            _make_settings(tmp_path / "empty_snap", domain="empty.example"),
+            session_factory=empty_db.session_factory,
+            livekit_service=_FakeLiveKitService(),
+        )
+        with TestClient(empty_app):
+            with SyncSession(bind=empty_db.engine) as s:
+                for ch in s.execute(select(Channel)).scalars().all():
+                    s.delete(ch)
+                s.commit()
+
+            async def _run_empty_snap() -> Any:
+                req = StarletteRequest(
+                    {
+                        "type": "http",
+                        "method": "POST",
+                        "path": "/api/v1/keeper/snapshot",
+                        "headers": [],
+                        "app": empty_app,
+                        "client": ("127.0.0.1", 12345),
+                    }
+                )
+                fake_user = SimpleNamespace(id=uuid4(), is_bot=False, role="owner")
+                fake_auth = AuthContext(
+                    user=fake_user,  # type: ignore[arg-type]
+                    device_id=uuid4(),
+                    session_id=uuid4(),
+                    role="owner",
+                    jti="empty-test",
+                )
+                async with empty_db.session_factory() as session:
+                    return await create_keeper_snapshot(req, fake_auth, session)
+
+            empty_res = asyncio.run(_run_empty_snap())
+            assert empty_res.appended == 0
+            assert empty_res.head_seq == 0
+            assert empty_res.head_entry_hash == REPLICATION_GENESIS_PREV_HASH
+        empty_db.dispose()
+
+        # Private channel with name_ciphertext=None AND DM channel MUST both be redacted.
+        priv_no_ct_id = uuid4()
+        dm_id = uuid4()
+        blob_id = uuid4()
+        blob_bytes = b"encrypted-private-blob-bytes" * 4
+        cfg.uploads_dir.mkdir(parents=True, exist_ok=True)
+        (cfg.uploads_dir / f"{blob_id}.enc").write_bytes(blob_bytes)
+        with SyncSession(bind=db.engine) as s:
+            s.add(
+                Channel(
+                    id=priv_no_ct_id,
+                    name="SUPER_SECRET_NO_CIPHERTEXT",
+                    name_ciphertext=None,
+                    type="text",
+                    is_private=True,
+                    current_key_epoch=1,
+                )
+            )
+            s.add(
+                Channel(
+                    id=dm_id,
+                    name="DM_ALICE_BOB_SECRET",
+                    name_ciphertext=None,
+                    type="dm",
+                    is_private=True,
+                    current_key_epoch=1,
+                )
+            )
+            s.flush()
+            s.add(ChannelMember(channel_id=priv_no_ct_id, user_id=UUID(member_keeper["user_id"])))
+            s.add(
+                Attachment(
+                    id=blob_id,
+                    channel_id=priv_no_ct_id,
+                    uploader_id=UUID(owner["user_id"]),
+                    storage_uuid_path=f"{blob_id}.enc",
+                    ciphertext_byte_size=len(blob_bytes),
+                )
+            )
+            s.commit()
+
+        snap = client.post("/api/v1/keeper/snapshot", headers=owner["headers"])
+        assert snap.status_code == 200, snap.text
+        entries = client.get(
+            "/api/v1/keeper/log", headers=member_keeper["headers"]
+        ).json()["entries"]
+        ch_entries = {
+            e["entity_id"]: e["payload_json"]
+            for e in entries
+            if e["entry_type"] == "channel_state"
+        }
+        assert ch_entries[str(priv_no_ct_id)]["name"] == f"private-{str(priv_no_ct_id)[:8]}"
+        assert ch_entries[str(dm_id)]["name"] == f"private-{str(dm_id)[:8]}"
+        raw = json.dumps(entries)
+        assert "SUPER_SECRET_NO_CIPHERTEXT" not in raw
+        assert "DM_ALICE_BOB_SECRET" not in raw
+
+        # Non-member keeper gets 403; member keeper gets 200.
+        assert (
+            client.get(
+                f"/api/v1/keeper/blobs/{blob_id}", headers=nonmember_keeper["headers"]
+            ).status_code
+            == 403
+        )
+        assert (
+            client.get(
+                f"/api/v1/keeper/blobs/{blob_id}", headers=member_keeper["headers"]
+            ).status_code
+            == 200
+        )
+
+    db.dispose()
+
+
+def test_wave153_migration_notify_hardening(tmp_path: Path) -> None:
+    db = _SqliteTestDb(tmp_path / "mig_hard.db")
+    cfg = _make_settings(tmp_path / "mig_hard", domain="hearth.example")
+    app = create_app(cfg, session_factory=db.session_factory, livekit_service=_FakeLiveKitService())
+    s1, s2, s3 = _make_steward("A"), _make_steward("B"), _make_steward("C")
+    cid = compute_community_id(2, [s["entry"]["steward_sig_fp"] for s in (s1, s2, s3)])
+    old_kp = sig_keygen()
+    new_kp = sig_keygen()
+    new_fp = sig_fingerprint_sha384(new_kp.public_key).hex().lower()
+
+    with TestClient(app) as client:
+        owner = _register(client, db, "owner", role="owner")
+        with SyncSession(bind=db.engine) as s:
+            s.add(
+                FederatedPeer(
+                    domain="ember.example",
+                    base_url="https://ember.example",
+                    community_name="Ember",
+                    server_sig_public_key=old_kp.public_key,
+                    fingerprint_sha384=sig_fingerprint_sha384(old_kp.public_key).hex().lower(),
+                    community_id=cid,
+                    migration_seq=0,
+                    status="peered",
+                )
+            )
+            s.add(
+                Friendship(
+                    id=uuid4(),
+                    user_id=UUID(owner["user_id"]),
+                    peer_handle="fern@ember.example",
+                    peer_domain="ember.example",
+                    status="accepted",
+                )
+            )
+            s.commit()
+
+        # Malformed steward entry returns 400 (not 500).
+        cert = _sign_migration_cert(
+            community_id=cid,
+            old_domain="ember.example",
+            new_domain="phoenix.example",
+            new_api_base_url="https://phoenix.example",
+            new_server_sig_pub_b64=_b64(new_kp.public_key),
+            new_server_sig_fp=new_fp,
+            monotonic_seq=1,
+            threshold=2,
+            signers=[s1, s2],
+        )
+        bad_steward_resp = client.post(
+            "/api/v1/federation/migration-notify",
+            json={
+                "cert": cert,
+                "stewards": [{"bad": "shape"}],
+                "threshold": 2,
+            },
+        )
+        assert bad_steward_resp.status_code == 400
+
+        # Mismatched old_domain returns 403.
+        wrong_old_cert = _sign_migration_cert(
+            community_id=cid,
+            old_domain="other.example",
+            new_domain="phoenix.example",
+            new_api_base_url="https://phoenix.example",
+            new_server_sig_pub_b64=_b64(new_kp.public_key),
+            new_server_sig_fp=new_fp,
+            monotonic_seq=1,
+            threshold=2,
+            signers=[s1, s2],
+        )
+        wrong_old_resp = client.post(
+            "/api/v1/federation/migration-notify",
+            json={
+                "cert": wrong_old_cert,
+                "stewards": [s1["entry"], s2["entry"], s3["entry"]],
+                "threshold": 2,
+            },
+        )
+        assert wrong_old_resp.status_code == 403
+
+        # Remote shadow collision on uq_users_remote_identity returns 409 (not 500).
+        with SyncSession(bind=db.engine) as s:
+            s.add(
+                User(
+                    id=uuid4(),
+                    username="shadow_old",
+                    remote_username="clash",
+                    home_domain="ember.example",
+                    auth_salt=b"\x00" * 16,
+                    display_name="Clash Old",
+                    role="member",
+                    status="active",
+                    is_remote=True,
+                )
+            )
+            s.add(
+                User(
+                    id=uuid4(),
+                    username="shadow_new",
+                    remote_username="clash",
+                    home_domain="phoenix.example",
+                    auth_salt=b"\x00" * 16,
+                    display_name="Clash New",
+                    role="member",
+                    status="active",
+                    is_remote=True,
+                )
+            )
+            s.commit()
+
+        collision_resp = client.post(
+            "/api/v1/federation/migration-notify",
+            json={
+                "cert": cert,
+                "stewards": [s1["entry"], s2["entry"], s3["entry"]],
+                "threshold": 2,
+            },
+        )
+        assert collision_resp.status_code == 409
+
+        # Remove collision and verify migration succeeds + updates Friendship.peer_domain.
+        with SyncSession(bind=db.engine) as s:
+            clash_new = s.execute(
+                select(User).where(User.username == "shadow_new")
+            ).scalar_one()
+            s.delete(clash_new)
+            s.commit()
+
+        ok_resp = client.post(
+            "/api/v1/federation/migration-notify",
+            json={
+                "cert": cert,
+                "stewards": [s1["entry"], s2["entry"], s3["entry"]],
+                "threshold": 2,
+            },
+        )
+        assert ok_resp.status_code == 200, ok_resp.text
+        with SyncSession(bind=db.engine) as s:
+            fr = s.execute(select(Friendship)).scalar_one()
+            assert fr.peer_handle == "fern@phoenix.example"
+            assert fr.peer_domain == "phoenix.example"
+
+    db.dispose()
+
+
+def test_wave153_repitch_null_sha384_and_no_overwrite(tmp_path: Path) -> None:
+    db = _SqliteTestDb(tmp_path / "repitch_hard.db")
+    cfg = _make_settings(tmp_path / "repitch_hard", domain="phoenix.example")
+    app = create_app(cfg, session_factory=db.session_factory, livekit_service=_FakeLiveKitService())
+    src_kp = sig_keygen()
+    src_pub_b64 = _b64(src_kp.public_key)
+
+    ch_id = uuid4()
+    uploader_id = uuid4()
+    blob_id = uuid4()
+    blob_bytes = b"fresh-repitch-blob-data"
+    good_sha = hashlib.sha384(blob_bytes).hexdigest()
+
+    def _signed_entry(
+        prev_hash: str, seq: int, etype: str, eid: str, payload: dict[str, Any]
+    ) -> dict[str, Any]:
+        eh = compute_replication_entry_hash(prev_hash, seq, etype, eid, payload)
+        sig = sign_replication_entry(src_kp.private_key, eh)
+        return {
+            "seq": seq,
+            "prev_entry_hash": prev_hash,
+            "entry_hash": eh,
+            "entry_type": etype,
+            "entity_id": eid,
+            "payload_json": payload,
+            "server_sig": _b64(sig),
+        }
+
+    with TestClient(app) as client:
+        owner = _register(client, db, "owner", role="owner")
+
+        # 1. blob_manifest with sha384=None MUST be rejected (400) with zero files created.
+        e1 = _signed_entry(
+            REPLICATION_GENESIS_PREV_HASH,
+            1,
+            "channel_state",
+            str(ch_id),
+            {
+                "id": str(ch_id),
+                "name": "general",
+                "type": "text",
+                "is_private": False,
+                "current_key_epoch": 1,
+            },
+        )
+        e2_null_sha = _signed_entry(
+            e1["entry_hash"],
+            2,
+            "blob_manifest",
+            str(blob_id),
+            {
+                "blob_id": str(blob_id),
+                "message_id": None,
+                "channel_id": str(ch_id),
+                "uploader_id": str(uploader_id),
+                "ciphertext_byte_size": len(blob_bytes),
+                "sha384": None,
+            },
+        )
+        r_null = client.post(
+            "/api/v1/admin/community/repitch",
+            headers=owner["headers"],
+            json={
+                "source_server_sig_pub": src_pub_b64,
+                "entries": [e1, e2_null_sha],
+                "blobs": {str(blob_id): _b64(blob_bytes)},
+            },
+        )
+        assert r_null.status_code == 400
+        assert not (cfg.uploads_dir / f"{blob_id}.enc").exists()
+        if cfg.uploads_dir.exists():
+            assert list(cfg.uploads_dir.glob(".repitch-*.tmp")) == []
+
+        # 2. Existing Attachment row + existing <bid>.enc MUST NOT be overwritten.
+        cfg.uploads_dir.mkdir(parents=True, exist_ok=True)
+        existing_content = b"ORIGINAL_DO_NOT_OVERWRITE"
+        blob_path = cfg.uploads_dir / f"{blob_id}.enc"
+        blob_path.write_bytes(existing_content)
+        with SyncSession(bind=db.engine) as s:
+            s.add(Channel(id=ch_id, name="general", type="text", is_private=False))
+            s.flush()
+            s.add(
+                Attachment(
+                    id=blob_id,
+                    channel_id=ch_id,
+                    uploader_id=UUID(owner["user_id"]),
+                    storage_uuid_path=f"{blob_id}.enc",
+                    ciphertext_byte_size=len(existing_content),
+                )
+            )
+            s.commit()
+
+        e2_valid = _signed_entry(
+            e1["entry_hash"],
+            2,
+            "blob_manifest",
+            str(blob_id),
+            {
+                "blob_id": str(blob_id),
+                "message_id": None,
+                "channel_id": str(ch_id),
+                "uploader_id": owner["user_id"],
+                "ciphertext_byte_size": len(blob_bytes),
+                "sha384": good_sha,
+            },
+        )
+        r_keep = client.post(
+            "/api/v1/admin/community/repitch",
+            headers=owner["headers"],
+            json={
+                "source_server_sig_pub": src_pub_b64,
+                "entries": [e1, e2_valid],
+                "blobs": {str(blob_id): _b64(blob_bytes)},
+            },
+        )
+        assert r_keep.status_code == 200, r_keep.text
+        assert r_keep.json()["blobs_restored"] == 0
+        assert blob_path.read_bytes() == existing_content
+        assert list(cfg.uploads_dir.glob(".repitch-*.tmp")) == []
+
+        # 3. Untracked file on disk (no Attachment row) triggers 409 and leaves no temp file.
+        orphan_id = uuid4()
+        orphan_bytes = b"ORPHAN_ON_DISK"
+        orphan_path = cfg.uploads_dir / f"{orphan_id}.enc"
+        orphan_path.write_bytes(orphan_bytes)
+        e3_orphan = _signed_entry(
+            e2_valid["entry_hash"],
+            3,
+            "blob_manifest",
+            str(orphan_id),
+            {
+                "blob_id": str(orphan_id),
+                "message_id": None,
+                "channel_id": str(ch_id),
+                "uploader_id": owner["user_id"],
+                "ciphertext_byte_size": len(blob_bytes),
+                "sha384": good_sha,
+            },
+        )
+        r_orphan = client.post(
+            "/api/v1/admin/community/repitch",
+            headers=owner["headers"],
+            json={
+                "source_server_sig_pub": src_pub_b64,
+                "entries": [e1, e2_valid, e3_orphan],
+                "blobs": {str(orphan_id): _b64(blob_bytes)},
+            },
+        )
+        assert r_orphan.status_code == 409
+        assert orphan_path.read_bytes() == orphan_bytes
+        assert list(cfg.uploads_dir.glob(".repitch-*.tmp")) == []
+
+    db.dispose()

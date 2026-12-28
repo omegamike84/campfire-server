@@ -1,10 +1,10 @@
-# Campfire Protocol Specification — v0.18 (Phases 14 & 14.5 — Diegetic Federation, Party Travel & PQ Ratchets)
+# Campfire Protocol Specification — v0.19 (Phase 15 — Immortal Communities, Root Quorum & Hearth Keeper)
 
-> **Status:** Draft v0.18 (Phase 14: Diegetic Portals, Party Travel, Open Reachability & `CEK_visit`; Phase 14.5: PQ-Megolm Forward Secrecy, `PQXDH` Prekeys, `SPQR` Double Ratchet & Disappearing Mode)  
+> **Status:** Draft v0.19 (Phase 15: Immutable M-of-N Root Quorum, Domain Migration Certificates, Zero-Plaintext Hearth Keeper Replication & Re-Pitch Resurrection)  
 > **Suite Version:** `mlkem768-mldsa65-aes256gcm-v1`  
 > **Transport Baseline:** TLS 1.3 with Post-Quantum Hybrid Key Exchange (`X25519MLKEM768`)
 
-This document defines the public wire contract between `campfire-server` and native clients (`campfire-client` or compatible third-party clients/bots) for Phase 0, Phase 1, Phase 2, Phase 3 Wave 1, Phase 5, Phase 5.1, Phase 5.5, Phase 6 Wave 1, Phase 7 Wave 1, Phase 8, Phase 9, Phase 9.1, Phase 9.8, Phase 10, Phase 11, Phase 12, Phase 13, Phase 14, and Phase 14.5. All byte layouts, domain-separation labels, and HTTP/WebSocket schemas in this spec are normative and verified by cross-language test vectors in `tests/vectors/pqc_v1_vectors.json`, `vectors/pqc_tabletop_v1_vectors.json`, and `vectors/pqc_ratchet_v1_vectors.json`.
+This document defines the public wire contract between `campfire-server` and native clients (`campfire-client` or compatible third-party clients/bots) for Phase 0, Phase 1, Phase 2, Phase 3 Wave 1, Phase 5, Phase 5.1, Phase 5.5, Phase 6 Wave 1, Phase 7 Wave 1, Phase 8, Phase 9, Phase 9.1, Phase 9.8, Phase 10, Phase 11, Phase 12, Phase 13, Phase 14, Phase 14.5, and Phase 15. All byte layouts, domain-separation labels, and HTTP/WebSocket schemas in this spec are normative and verified by cross-language test vectors in `tests/vectors/pqc_v1_vectors.json`, `vectors/pqc_tabletop_v1_vectors.json`, `vectors/pqc_ratchet_v1_vectors.json`, and `vectors/pqc_immortal_v1_vectors.json`.
 
 ---
 
@@ -1736,3 +1736,47 @@ All request bodies use `extra="forbid"`. Bots are rejected (`403`).
 * `PUT /api/v1/channels/{id}/retention` & `PUT /api/v1/dms/{id}/retention` (`{"disappearing_ttl_seconds": int | null}` — `null` or `300..2592000`; broadcasts WS `retention_updated` with `{channel_id, disappearing_ttl_seconds, actor_user_id}`).
 * Channel & DM GET/LIST responses include `disappearing_ttl_seconds`. Inbound federated `dm_deliver` validates/persists `chain_index`, `ratchet_header_json`, and local `expires_at`. `edit_message()` rejects expired-but-unreaped rows (`404`).
 * Periodic `reap_expired_messages()` hard-deletes expired message/dependent rows, unlinks `.enc` blobs via `safe_unlink_upload() -> bool`, and broadcasts WS `messages_expired`. Clients shred expired decrypted rows from `CampfireLocalIndex` (`PRAGMA secure_delete = ON` + FTS5 `'optimize'`) and Web `EncryptedCache` + `VirtualMessageList.nodeCache`.
+
+---
+
+## 20. Phase 15 — Immortal Communities, Root Quorum & Hearth Keeper
+
+### 20.1 Capabilities, Migration `0027` & Canonical JSON
+
+* `GET /api/v1/info` advertises `"immortal_quorum_v1"` and `"hearth_keeper_v1"`, plus `community_id`, `quorum_threshold`, and `quorum_seq` once initialized. Signed Server Cards include `community_id`.
+* **Alembic Head:** `0027_phase15_immortal_hearth_keeper` (extends `server_settings` with `community_id`, `quorum_threshold`, `quorum_seq`, `quorum_stewards_json`, `latest_migration_cert_json`; extends `federated_peers` with `community_id`, `migration_seq`; adds `community_migration_certs`, `hearth_keepers` (`1 GiB..50 GiB` quota), and `replication_log_entries`).
+* **Canonical JSON:** All Phase 15 digests and signature preimages use compact UTF-8 JSON with sorted keys and no whitespace (`json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")`).
+
+### 20.2 Single-Prefix Post-Quantum Domains (`vectors/pqc_immortal_v1_vectors.json`)
+
+All signatures use Hybrid `Ed25519 + ML-DSA-65` (1984 B pubkey, 3373 B signature) with a **single** domain prefix passed to `sig_sign` / `sig_verify` (never double-prefixed):
+
+* `COMMUNITY_ROOT_DOMAIN = b"campfire-community-root-v1|"`
+  * `community_id = hex_lower(SHA-384(COMMUNITY_ROOT_DOMAIN || canonical_json({"steward_fingerprints": sorted(unique_fps), "threshold": M})))` where `1 <= M <= N <= 16` and each fingerprint is 96 lowercase hex chars (`SHA-384(steward_sig_pub)`).
+* `COMMUNITY_MIGRATION_SIG_DOMAIN = b"campfire-community-migration-v1|"`
+  * Signs `canonical_json(payload)` with exact keys `{community_id, issued_at, monotonic_seq, new_api_base_url, new_domain, new_server_sig_fp, new_server_sig_pub, old_domain, reason, threshold}`. Extra keys in the outer cert (beyond `payload ∪ {quorum_sigs}`), `len(quorum_sigs) > 16`, `len(reason) > 256`, duplicate/unknown signers, stale `monotonic_seq`, and non-UTC / future-skewed `issued_at` (`> 300s` ahead of UTC wall clock) are rejected.
+* `COMMUNITY_QUORUM_UPDATE_SIG_DOMAIN = b"campfire-community-quorum-update-v1|"`
+  * Signs `canonical_json({community_id, issued_at, new_stewards, new_threshold, quorum_seq})` where `new_stewards` is sorted by `steward_sig_fp`. Requires `>= old_threshold` distinct signatures from active stewards and strictly increasing `quorum_seq`. `community_id` remains immutable.
+* `REPLICATION_LOG_SIG_DOMAIN = b"campfire-replication-log-v1|"`
+  * `REPLICATION_GENESIS_PREV_HASH = "0" * 96`.
+  * `entry_hash = hex_lower(SHA-384(f"{prev_entry_hash}|{seq}|{entry_type}|{entity_id}|{canonical_json(payload_json)}"))` where `entry_type ∈ {"channel_state", "identity_key", "cek_envelope", "message_ciphertext", "message_tombstone", "blob_manifest", "poll_ciphertext", "trace_ciphertext"}`.
+  * Server signs ASCII `entry_hash` with `REPLICATION_LOG_SIG_DOMAIN`.
+
+### 20.3 Zero-Knowledge Guarantees
+
+* `replication_log_entries` stores strictly opaque ciphertexts, public keys, signed CEK epochs/envelopes, blob manifests (`blob_id`, `message_id`, `channel_id`, `uploader_id`, `ciphertext_byte_size`, `sha384`, `created_at` — **zero** filenames, MIME types, or disk paths), and deletion/expiration tombstones.
+* Private channels (`is_private = true`) and DMs (`type = "dm"`) **always** redact `name` to `private-<first8(channel_id)>` in `channel_state` snapshots, even when `name_ciphertext` is `NULL`.
+* Deleted or expired messages emit `message_tombstone` entries without ciphertext; expired Hearth Traces are omitted.
+* Non-admin Hearth Keepers receive `403 Forbidden` when requesting encrypted blobs from private channels or DMs where they are not a member; `owner`/`admin` keepers retain full encrypted mirroring for disaster recovery.
+
+### 20.4 REST Endpoints & Security Controls
+
+* `GET /api/v1/community/root` (public): Returns `community_id`, `quorum_threshold`, `quorum_seq`, `stewards`, and `latest_migration_cert`.
+* `PUT /api/v1/admin/community/quorum` (`owner`/`admin`, staff MFA): Initializes immutable `community_id` (`quorum_seq = 1`) or applies a quorum-signed steward/threshold update.
+* `POST /api/v1/admin/community/migration-cert` (`owner`/`admin`, staff MFA): Verifies M-of-N `DomainMigrationCertificate`, SSRF-validates `new_api_base_url` (no query string, host matches `new_domain`), records certificate, invalidates Server Card cache, and broadcasts WS `community_migration_announced`.
+* `POST /api/v1/federation/migration-notify` (public S2S, bounded `128 KiB`, `30/60s` rate limit): Verifies steward commitment to pinned `FederatedPeer.community_id`, validates strict steward schema (`400`), M-of-N cert, `cert.old_domain == peer.domain`, SSRF guard, and atomically migrates peer, `channel_federation_peers`, `portal_bindings`, `federated_guest_grants`, `federation_dm_outbox`, remote shadow `users.home_domain` (returning `409` on `uq_users_remote_identity` collision), and `friendships.{peer_handle, peer_domain}`.
+* `POST /api/v1/keeper/register` (`10/60s`), `GET /api/v1/keeper/status` (`60/60s`), `DELETE /api/v1/keeper/register` (`10/60s`): Manage non-guest/non-bot Hearth Keeper registration (`quota_bytes ∈ [1 GiB, 50 GiB]`).
+* `POST /api/v1/keeper/snapshot` (`2/60s`): Appends idempotent hash-chained entries for changed entities (querying only latest row per `(entry_type, entity_id)` and locking via `WeakKeyDictionary` per event loop + PostgreSQL `FOR UPDATE` on `server_settings`).
+* `GET /api/v1/keeper/log?since_seq=0&limit=500` (`60/60s`): Streams paginated replication entries to registered keepers and updates `last_synced_seq`.
+* `GET /api/v1/keeper/blobs/{blob_id}` (`120/60s`): Enforces private/DM membership for non-admin keepers and streams raw `.enc` bytes with `Content-Disposition: attachment; filename="<uuid>.enc"`, `X-Campfire-Blob-Sha384`, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'`, and `Cache-Control: private, no-store`.
+* `POST /api/v1/admin/community/repitch` (`owner`, staff MFA): Enforces entry cap (`100_000`) and aggregate decoded blob cap (`512 MiB`), verifies optional migration cert + full hash chain + source server PQ signatures, requires valid 96-hex `sha384` on every `blob_manifest` and every uploaded blob, checks `UserIdentityKey.{id, device_id}` collisions, refuses overwriting existing `<uuid>.enc` files, flushes DB + PostgreSQL `setval` first, stages blobs via `O_CREAT | O_EXCL | O_NOFOLLOW` (`0o600`), and atomically commits with `os.replace()` (unlinking temps/placed files on failure).

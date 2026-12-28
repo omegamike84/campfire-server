@@ -30,6 +30,7 @@ import threading
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from typing import Any, Final
 from uuid import UUID
 
@@ -184,7 +185,12 @@ REPLICATION_ENTRY_TYPES: Final[frozenset[str]] = frozenset(
 )
 MIN_COMMUNITY_STEWARDS: Final[int] = 1
 MAX_COMMUNITY_STEWARDS: Final[int] = 16
+MAX_MIGRATION_REASON_LEN: Final[int] = 256
+MAX_ISSUED_AT_FUTURE_SKEW_SECONDS: Final[int] = 300
 _HEX_SHA384_LOWER_PATTERN: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{96}$")
+_STRICT_UTC_ISO_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|\+00:00)$"
+)
 
 
 def canonical_json_bytes(obj: Any) -> bytes:
@@ -2205,6 +2211,31 @@ def _is_strict_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def _validate_issued_at(
+    value: Any,
+    *,
+    now: int | None = None,
+    max_future_skew_seconds: int = MAX_ISSUED_AT_FUTURE_SKEW_SECONDS,
+) -> bool:
+    ref_now = int(datetime.now(UTC).timestamp()) if now is None else int(now)
+    max_ts = ref_now + max_future_skew_seconds
+    if _is_strict_int(value):
+        return 0 < value <= max_ts
+    if isinstance(value, str):
+        if not _STRICT_UTC_ISO_PATTERN.fullmatch(value):
+            return False
+        iso_norm = value[:-1] + "+00:00" if value.endswith("Z") else value
+        try:
+            parsed = datetime.fromisoformat(iso_norm)
+        except ValueError:
+            return False
+        if parsed.tzinfo is None or parsed.utcoffset() != timedelta(0):
+            return False
+        ts = parsed.timestamp()
+        return 0 < ts <= max_ts
+    return False
+
+
 def _decode_strict_b64(raw: Any, expected_len: int) -> bytes | None:
     if not isinstance(raw, str) or not raw:
         return None
@@ -2314,6 +2345,8 @@ def build_migration_cert_payload(
         MIN_COMMUNITY_STEWARDS <= threshold <= MAX_COMMUNITY_STEWARDS
     ):
         raise ValueError("threshold must be between 1 and 16")
+    if not isinstance(reason, str) or len(reason) > MAX_MIGRATION_REASON_LEN:
+        raise ValueError(f"reason must be a string of at most {MAX_MIGRATION_REASON_LEN} chars")
     return {
         "community_id": cid,
         "issued_at": issued_at,
@@ -2340,6 +2373,8 @@ def _verify_quorum_signatures(
         return False, "invalid_required_threshold"
     if not isinstance(quorum_sigs, list):
         return False, "quorum_sigs_must_be_list"
+    if len(quorum_sigs) > MAX_COMMUNITY_STEWARDS:
+        return False, "too_many_quorum_sigs"
 
     steward_pubs: dict[str, bytes] = {}
     for st in active_stewards:
@@ -2401,6 +2436,9 @@ _MIGRATION_PAYLOAD_KEYS: Final[frozenset[str]] = frozenset(
 )
 
 
+_MIGRATION_CERT_KEYS: Final[frozenset[str]] = _MIGRATION_PAYLOAD_KEYS | {"quorum_sigs"}
+
+
 def verify_migration_cert(
     cert: dict[str, Any],
     active_stewards: list[dict[str, Any]] | tuple[dict[str, Any], ...],
@@ -2408,14 +2446,19 @@ def verify_migration_cert(
     required_threshold: int,
     expected_community_id: str | None = None,
     last_seq: int | None = None,
+    now: int | None = None,
+    max_future_skew_seconds: int = MAX_ISSUED_AT_FUTURE_SKEW_SECONDS,
 ) -> tuple[bool, str]:
     """Verify an M-of-N PQ-signed ``DomainMigrationCertificate``."""
     if not isinstance(cert, dict):
         return False, "cert_must_be_object"
-    if not _MIGRATION_PAYLOAD_KEYS.issubset(cert.keys()):
+    cert_keys = set(cert.keys())
+    if not _MIGRATION_PAYLOAD_KEYS.issubset(cert_keys):
         return False, "missing_cert_fields"
-    if "quorum_sigs" not in cert:
+    if "quorum_sigs" not in cert_keys:
         return False, "missing_quorum_sigs"
+    if cert_keys != _MIGRATION_CERT_KEYS:
+        return False, "unexpected_cert_fields"
 
     payload = {key: cert[key] for key in _MIGRATION_PAYLOAD_KEYS}
     cid = payload["community_id"]
@@ -2436,15 +2479,17 @@ def verify_migration_cert(
     if not _is_strict_int(threshold) or threshold != required_threshold:
         return False, "threshold_mismatch"
 
-    issued_at_val = payload["issued_at"]
-    if not (
-        (_is_strict_int(issued_at_val) and issued_at_val > 0)
-        or (isinstance(issued_at_val, str) and bool(issued_at_val.strip()))
+    if not _validate_issued_at(
+        payload["issued_at"],
+        now=now,
+        max_future_skew_seconds=max_future_skew_seconds,
     ):
         return False, "invalid_issued_at"
     for str_field in ("new_api_base_url", "new_domain", "old_domain", "reason"):
         if not isinstance(payload[str_field], str):
             return False, f"invalid_{str_field}"
+    if len(payload["reason"]) > MAX_MIGRATION_REASON_LEN:
+        return False, "reason_too_long"
     if not payload["new_domain"].strip() or not payload["old_domain"].strip():
         return False, "empty_domain"
     if not payload["new_api_base_url"].strip():
@@ -2510,6 +2555,8 @@ def verify_quorum_update(
     required_threshold: int,
     expected_community_id: str | None = None,
     last_quorum_seq: int | None = None,
+    now: int | None = None,
+    max_future_skew_seconds: int = MAX_ISSUED_AT_FUTURE_SKEW_SECONDS,
 ) -> tuple[bool, str]:
     """Verify an M-of-N PQ-signed Quorum Update against the current active stewards."""
     if not isinstance(payload, dict):
@@ -2525,10 +2572,10 @@ def verify_quorum_update(
     ):
         return False, "community_id_mismatch"
 
-    issued_at_val = payload["issued_at"]
-    if not (
-        (_is_strict_int(issued_at_val) and issued_at_val > 0)
-        or (isinstance(issued_at_val, str) and bool(issued_at_val.strip()))
+    if not _validate_issued_at(
+        payload["issued_at"],
+        now=now,
+        max_future_skew_seconds=max_future_skew_seconds,
     ):
         return False, "invalid_issued_at"
 

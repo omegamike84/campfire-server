@@ -19,16 +19,17 @@ import hmac
 import logging
 import os
 import re
+import weakref
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
-from sqlalchemy import delete, func, select, update
+from pydantic import BaseModel, Field, ValidationError
+from sqlalchemy import delete, func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from campfire_server.config import Settings
@@ -38,6 +39,7 @@ from campfire_server.db.models import (
     ChannelFederationPeer,
     ChannelKeyEnvelope,
     ChannelKeyEpoch,
+    ChannelMember,
     CommunityMigrationCert,
     FederatedGuestGrant,
     FederatedPeer,
@@ -101,26 +103,41 @@ MIN_KEEPER_QUOTA_BYTES = 1_073_741_824  # 1 GiB
 MAX_KEEPER_QUOTA_BYTES = 53_687_091_200  # 50 GiB
 MIGRATION_NOTIFY_MAX_BYTES = 128 * 1024  # 128 KiB pre-auth cap
 BLOB_STREAM_CHUNK_BYTES = 64 * 1024  # 64 KiB
+REPITCH_MAX_ENTRIES = 100_000
+REPITCH_MAX_TOTAL_BLOB_BYTES = 512 * 1024 * 1024  # 512 MiB aggregate decoded blob cap
 
 _HEX_SHA384_LOWER_RE = re.compile(r"^[0-9a-f]{96}$")
 _DOMAIN_RE = re.compile(
     r"^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*"
     r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"
 )
-_REP_LOG_LOCKS: dict[int, asyncio.Lock] = {}
+_REP_LOG_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
+    weakref.WeakKeyDictionary()
+)
 
 
 def _get_rep_log_lock(app_state: Any) -> asyncio.Lock:
     loop = asyncio.get_running_loop()
-    locks: dict[int, asyncio.Lock] | None = getattr(app_state, "_rep_log_locks", None)
+    locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] | None = getattr(
+        app_state, "_rep_log_locks", None
+    )
     if locks is None:
-        locks = _REP_LOG_LOCKS
+        locks = weakref.WeakKeyDictionary()
         app_state._rep_log_locks = locks
-    lock = locks.get(id(loop))
+    lock = locks.get(loop)
     if lock is None:
         lock = asyncio.Lock()
-        locks[id(loop)] = lock
+        locks[loop] = lock
     return lock
+
+
+def _get_dialect_name(db: AsyncSession) -> str:
+    if hasattr(db, "get_bind"):
+        bind = db.get_bind()
+    else:
+        raw_session = getattr(db, "_s", None)
+        bind = raw_session.get_bind() if raw_session is not None else None
+    return bind.dialect.name if bind is not None else "postgresql"
 
 
 def _normalize_host(raw: str) -> str:
@@ -538,13 +555,38 @@ async def _apply_peer_migration(
             )
         ).scalars().all()
         for shadow in shadow_users:
+            if shadow.remote_username is not None:
+                collision = (
+                    await db.execute(
+                        select(User.id).where(
+                            User.is_remote.is_(True),
+                            User.remote_username == shadow.remote_username,
+                            func.lower(User.home_domain) == new_domain,
+                            User.id != shadow.id,
+                        )
+                        .limit(1)
+                    )
+                ).first()
+                if collision is not None:
+                    raise HTTPException(
+                        status_code=status.HTTP_409_CONFLICT,
+                        detail=(
+                            f"Remote shadow identity collision for "
+                            f"'{shadow.remote_username}@{new_domain}'"
+                        ),
+                    )
             shadow.home_domain = new_domain
 
-        # Update friendship peer_handle entries referencing old_domain when collision-free.
+        # Update friendship peer_handle and peer_domain entries referencing old_domain.
         old_suffix = f"@{old_domain}"
         friend_rows = (
             await db.execute(
-                select(Friendship).where(func.lower(Friendship.peer_handle).like(f"%@{old_domain}"))
+                select(Friendship).where(
+                    or_(
+                        func.lower(Friendship.peer_handle).like(f"%@{old_domain}"),
+                        func.lower(Friendship.peer_domain) == old_domain,
+                    )
+                )
             )
         ).scalars().all()
         for fr in friend_rows:
@@ -553,14 +595,20 @@ async def _apply_peer_migration(
                 candidate_handle = f"{prefix}@{new_domain}"
                 conflict = (
                     await db.execute(
-                        select(Friendship.id).where(
+                        select(Friendship.id)
+                        .where(
                             Friendship.user_id == fr.user_id,
-                            Friendship.peer_handle == candidate_handle,
+                            func.lower(Friendship.peer_handle) == candidate_handle.lower(),
+                            Friendship.id != fr.id,
                         )
+                        .limit(1)
                     )
-                ).scalar_one_or_none()
+                ).first()
                 if conflict is None:
                     fr.peer_handle = candidate_handle
+                    fr.peer_domain = new_domain
+            elif fr.peer_domain.lower() == old_domain:
+                fr.peer_domain = new_domain
 
         await db.delete(peer)
 
@@ -883,16 +931,32 @@ async def federation_migration_notify(
             detail="Invalid cert.community_id",
         )
 
-    peer = (
+    cert_old_raw = cert.get("old_domain")
+    cert_old_norm = cert_old_raw.strip().lower() if isinstance(cert_old_raw, str) else ""
+    peer_rows = (
         await db.execute(
-            select(FederatedPeer).where(FederatedPeer.community_id == cid_raw)
+            select(FederatedPeer)
+            .where(FederatedPeer.community_id == cid_raw)
+            .order_by(FederatedPeer.migration_seq.desc(), FederatedPeer.domain.asc())
+            .limit(2)
         )
-    ).scalar_one_or_none()
-    if peer is None:
+    ).scalars().all()
+    if not peer_rows:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="No pinned federated peer matches community_id",
         )
+    if len(peer_rows) > 1:
+        matched = [p for p in peer_rows if p.domain.strip().lower() == cert_old_norm]
+        if len(matched) == 1:
+            peer = matched[0]
+        else:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Multiple federated peers match community_id",
+            )
+    else:
+        peer = peer_rows[0]
 
     if not isinstance(stewards_raw, list) or not isinstance(threshold_raw, int) or isinstance(
         threshold_raw, bool
@@ -901,7 +965,13 @@ async def federation_migration_notify(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="stewards list and integer threshold are required",
         )
-    steward_models = [StewardInput.model_validate(item) for item in stewards_raw]
+    try:
+        steward_models = [StewardInput.model_validate(item) for item in stewards_raw]
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Malformed steward entry in stewards list",
+        ) from exc
     sorted_stewards = _validate_steward_list(steward_models)
     try:
         derived_cid = compute_community_id(
@@ -930,6 +1000,11 @@ async def federation_migration_notify(
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=f"Migration certificate rejected: {reason}",
+        )
+    if str(cert["old_domain"]).strip().lower() != peer.domain.strip().lower():
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Migration certificate old_domain does not match pinned peer domain",
         )
 
     cfg: Settings = request.app.state.settings
@@ -973,12 +1048,20 @@ async def federation_migration_notify(
 @router.post("/keeper/register", response_model=KeeperStatusResponse)
 async def register_hearth_keeper(
     body: KeeperRegisterRequest,
+    request: Request,
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> KeeperStatusResponse:
     """Register or update the authenticated member as a Hearth Keeper."""
     ensure_not_guest(auth)
     ensure_not_bot(auth)
+    check_rate_limit(
+        request,
+        "keeper_register",
+        limit=10,
+        window_seconds=60,
+        extra_key=str(auth.user.id),
+    )
     existing = (
         await db.execute(select(HearthKeeper).where(HearthKeeper.user_id == auth.user.id))
     ).scalar_one_or_none()
@@ -1014,12 +1097,20 @@ async def register_hearth_keeper(
 
 @router.get("/keeper/status", response_model=KeeperStatusResponse)
 async def get_hearth_keeper_status(
+    request: Request,
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> KeeperStatusResponse:
     """Return the caller's Hearth Keeper registration status and replication head seq."""
     ensure_not_guest(auth)
     ensure_not_bot(auth)
+    check_rate_limit(
+        request,
+        "keeper_status",
+        limit=60,
+        window_seconds=60,
+        extra_key=str(auth.user.id),
+    )
     keeper = (
         await db.execute(select(HearthKeeper).where(HearthKeeper.user_id == auth.user.id))
     ).scalar_one_or_none()
@@ -1041,12 +1132,20 @@ async def get_hearth_keeper_status(
 
 @router.delete("/keeper/register", status_code=status.HTTP_204_NO_CONTENT)
 async def unregister_hearth_keeper(
+    request: Request,
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> Response:
     """Unregister the authenticated user as a Hearth Keeper."""
     ensure_not_guest(auth)
     ensure_not_bot(auth)
+    check_rate_limit(
+        request,
+        "keeper_unregister",
+        limit=10,
+        window_seconds=60,
+        extra_key=str(auth.user.id),
+    )
     await db.execute(delete(HearthKeeper).where(HearthKeeper.user_id == auth.user.id))
     await db.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)
@@ -1063,6 +1162,13 @@ async def create_keeper_snapshot(
     ensure_not_bot(auth)
     if auth.role not in ("owner", "admin"):
         await _require_registered_keeper(db, auth)
+    check_rate_limit(
+        request,
+        "keeper_snapshot",
+        limit=2,
+        window_seconds=60,
+        extra_key=str(auth.user.id),
+    )
 
     cfg: Settings = request.app.state.settings
     server_priv: bytes = request.app.state.server_identity.private_key
@@ -1074,14 +1180,19 @@ async def create_keeper_snapshot(
 
         head_seq, prev_hash = await _get_log_head(db)
 
-        # Build latest payload digest per (entry_type, entity_id) for idempotent snapshots.
+        # Fetch only the latest entry per (entry_type, entity_id) for idempotent snapshots.
+        latest_seq_subq = (
+            select(func.max(ReplicationLogEntry.seq).label("max_seq"))
+            .group_by(ReplicationLogEntry.entry_type, ReplicationLogEntry.entity_id)
+            .subquery()
+        )
         existing_rows = (
             await db.execute(
                 select(
                     ReplicationLogEntry.entry_type,
                     ReplicationLogEntry.entity_id,
                     ReplicationLogEntry.payload_json,
-                ).order_by(ReplicationLogEntry.seq.asc())
+                ).join(latest_seq_subq, ReplicationLogEntry.seq == latest_seq_subq.c.max_seq)
             )
         ).all()
         latest_digests: dict[tuple[str, str], str] = {}
@@ -1091,14 +1202,14 @@ async def create_keeper_snapshot(
 
         candidates: list[tuple[str, str, dict[str, Any]]] = []
 
-        # 1. Channels (private channel plaintext names are redacted to opaque labels).
+        # 1. Channels (ALWAYS redact private/DM plaintext names to opaque labels).
         channels = (
             await db.execute(select(Channel).order_by(Channel.created_at.asc(), Channel.id.asc()))
         ).scalars().all()
         for ch in channels:
             safe_name = (
                 f"private-{str(ch.id)[:8]}"
-                if ch.is_private and ch.name_ciphertext is not None
+                if ch.is_private or ch.type == "dm"
                 else ch.name
             )
             candidates.append(
@@ -1377,6 +1488,7 @@ async def create_keeper_snapshot(
 
 @router.get("/keeper/log", response_model=ReplicationLogPageResponse)
 async def get_keeper_replication_log(
+    request: Request,
     since_seq: Annotated[int, Query(ge=0)] = 0,
     limit: Annotated[int, Query(ge=1, le=500)] = 500,
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
@@ -1384,6 +1496,13 @@ async def get_keeper_replication_log(
 ) -> ReplicationLogPageResponse:
     """Return hash-chained zero-plaintext replication log entries for a registered keeper."""
     keeper = await _require_registered_keeper(db, auth)
+    check_rate_limit(
+        request,
+        "keeper_log",
+        limit=60,
+        window_seconds=60,
+        extra_key=str(auth.user.id),
+    )
     rows = (
         await db.execute(
             select(ReplicationLogEntry)
@@ -1430,12 +1549,33 @@ async def download_keeper_blob(
 ) -> StreamingResponse:
     """Stream raw encrypted ``.enc`` blob strictly for registered Hearth Keepers."""
     await _require_registered_keeper(db, auth)
+    check_rate_limit(
+        request,
+        "keeper_blobs",
+        limit=120,
+        window_seconds=60,
+        extra_key=str(auth.user.id),
+    )
     att = await db.get(Attachment, blob_id)
     if att is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Encrypted blob not found",
         )
+    if auth.user.role not in ("owner", "admin"):
+        channel = await db.get(Channel, att.channel_id)
+        if channel is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Encrypted blob channel not found",
+            )
+        if channel.is_private or channel.type == "dm":
+            membership = await db.get(ChannelMember, (channel.id, auth.user.id))
+            if membership is None:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Not authorized to mirror encrypted blobs from this private channel",
+                )
     cfg: Settings = request.app.state.settings
     safe_path = resolve_safe_upload_path(cfg.uploads_dir, att.storage_uuid_path)
     if safe_path is None or not safe_path.is_file():
@@ -1537,6 +1677,11 @@ async def repitch_community(
         verified_cert_cid = derived_cid
 
     # 2. Verify entire replication log hash chain & source server PQ signatures.
+    if len(body.entries) > REPITCH_MAX_ENTRIES:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail=f"Replication log exceeds maximum entry count ({REPITCH_MAX_ENTRIES})",
+        )
     expected_prev = REPLICATION_GENESIS_PREV_HASH
     expected_seq = 1
     manifest_sha384_by_blob: dict[str, str] = {}
@@ -1600,14 +1745,24 @@ async def repitch_community(
         elif entry.entry_type == "blob_manifest":
             sha = entry.payload_json.get("sha384")
             bid = str(entry.payload_json.get("blob_id") or "")
-            if bid and isinstance(sha, str) and _HEX_SHA384_LOWER_RE.fullmatch(sha):
-                manifest_sha384_by_blob[bid] = sha
+            if not bid:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"blob_manifest missing blob_id at seq {entry.seq}",
+                )
+            if not isinstance(sha, str) or not _HEX_SHA384_LOWER_RE.fullmatch(sha):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"blob_manifest missing or invalid sha384 at seq {entry.seq}",
+                )
+            manifest_sha384_by_blob[bid] = sha
 
         expected_prev = entry.entry_hash
         expected_seq += 1
 
     # 3. Validate supplied encrypted blobs BEFORE mutating DB or disk.
     decoded_blobs: dict[UUID, bytes] = {}
+    total_blob_bytes = 0
     server_cfg = await db.get(ServerSettings, 1)
     if server_cfg is None:
         raise HTTPException(
@@ -1636,14 +1791,27 @@ async def repitch_community(
                     status_code=status.HTTP_413_CONTENT_TOO_LARGE,
                     detail=f"Blob {bid} exceeds max_upload_bytes",
                 )
+            total_blob_bytes += len(blob_bytes)
+            if total_blob_bytes > REPITCH_MAX_TOTAL_BLOB_BYTES:
+                raise HTTPException(
+                    status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                    detail=(
+                        f"Aggregate decoded blobs exceed limit "
+                        f"({REPITCH_MAX_TOTAL_BLOB_BYTES} bytes)"
+                    ),
+                )
             expected_sha = manifest_sha384_by_blob.get(str(bid))
-            if expected_sha is not None:
-                actual_sha = hashlib.sha384(blob_bytes).hexdigest()
-                if not hmac.compare_digest(actual_sha, expected_sha):
-                    raise HTTPException(
-                        status_code=status.HTTP_400_BAD_REQUEST,
-                        detail=f"Blob {bid} SHA-384 integrity check failed",
-                    )
+            if expected_sha is None:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Blob {bid} has no verified blob_manifest sha384 entry",
+                )
+            actual_sha = hashlib.sha384(blob_bytes).hexdigest()
+            if not hmac.compare_digest(actual_sha, expected_sha):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Blob {bid} SHA-384 integrity check failed",
+                )
             decoded_blobs[bid] = blob_bytes
 
     # 4. Apply verified state inside a lock.
@@ -1727,19 +1895,27 @@ async def repitch_community(
         # Active identity keys.
         home_domain = cfg.home_domain.strip().lower()
         for pjson in latest_by_type.get("identity_key", {}).values():
+            ik_pk = UUID(str(pjson["id"]))
             dev_id = UUID(str(pjson["device_id"]))
             existing_dev = (
                 await db.execute(
-                    select(UserIdentityKey).where(UserIdentityKey.device_id == dev_id)
+                    select(UserIdentityKey.id)
+                    .where(
+                        or_(
+                            UserIdentityKey.device_id == dev_id,
+                            UserIdentityKey.id == ik_pk,
+                        )
+                    )
+                    .limit(1)
                 )
-            ).scalar_one_or_none()
+            ).first()
             if existing_dev is not None:
                 continue
             uid = UUID(str(pjson["user_id"]))
             await _ensure_restored_stub_user(db, uid, home_domain)
             db.add(
                 UserIdentityKey(
-                    id=UUID(str(pjson["id"])),
+                    id=ik_pk,
                     user_id=uid,
                     device_id=dev_id,
                     device_label_ciphertext=base64.b64decode(
@@ -1905,7 +2081,10 @@ async def repitch_community(
             )
             traces_restored += 1
 
-        # Write verified encrypted blobs safely inside uploads_dir & restore manifests.
+        # Collect verified encrypted blobs to stage AFTER DB validation flushes cleanly.
+        staged_plan: list[tuple[Path, Path, bytes]] = []
+        created_temps: list[Path] = []
+        placed_targets: list[Path] = []
         cfg.uploads_dir.mkdir(parents=True, exist_ok=True)
         for pjson in latest_by_type.get("blob_manifest", {}).values():
             bid = UUID(str(pjson["blob_id"]))
@@ -1925,6 +2104,7 @@ async def repitch_community(
                     safe_mid = cand_mid
             filename = f"{bid}.enc"
             blob_bytes = decoded_blobs.get(bid)
+            existing_att = await db.get(Attachment, bid)
             if blob_bytes is not None:
                 target_path = resolve_safe_upload_path(cfg.uploads_dir, filename)
                 if target_path is None:
@@ -1932,11 +2112,19 @@ async def repitch_community(
                         status_code=status.HTTP_400_BAD_REQUEST,
                         detail="Refusing unsafe blob target path",
                     )
-                fd = os.open(target_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-                with os.fdopen(fd, "wb") as handle:
-                    handle.write(blob_bytes)
-                blobs_restored += 1
-            if await db.get(Attachment, bid) is None:
+                if existing_att is not None:
+                    if not os.path.lexists(target_path):
+                        staged_path = cfg.uploads_dir / f".repitch-{bid}-{uuid4().hex}.tmp"
+                        staged_plan.append((staged_path, target_path, blob_bytes))
+                else:
+                    if os.path.lexists(target_path):
+                        raise HTTPException(
+                            status_code=status.HTTP_409_CONFLICT,
+                            detail=f"Refusing to overwrite existing blob file for {bid}",
+                        )
+                    staged_path = cfg.uploads_dir / f".repitch-{bid}-{uuid4().hex}.tmp"
+                    staged_plan.append((staged_path, target_path, blob_bytes))
+            if existing_att is None:
                 db.add(
                     Attachment(
                         id=bid,
@@ -1980,11 +2168,57 @@ async def repitch_community(
                 notes_encrypted=encrypt_mod_log_note(
                     cfg.secret_key_bytes,
                     f"entries={entries_restored} "
-                    f"messages={messages_restored} blobs={blobs_restored}",
+                    f"messages={messages_restored} blobs={len(staged_plan)}",
                 ),
             )
         )
-        await db.commit()
+
+        # Flush DB transaction first so constraint errors fail before touching disk.
+        try:
+            await db.flush()
+            if entries_restored > 0 and _get_dialect_name(db) == "postgresql":
+                await db.execute(
+                    text(
+                        "SELECT setval("
+                        "pg_get_serial_sequence('replication_log_entries', 'seq'), "
+                        "(SELECT COALESCE(MAX(seq), 1) FROM replication_log_entries), "
+                        "true)"
+                    )
+                )
+            for staged_path, _target_path, blob_bytes in staged_plan:
+                fd = os.open(
+                    staged_path,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                    0o600,
+                )
+                created_temps.append(staged_path)
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(blob_bytes)
+                    handle.flush()
+            for staged_path, target_path, _blob_bytes in staged_plan:
+                os.replace(staged_path, target_path)
+                created_temps.remove(staged_path)
+                placed_targets.append(target_path)
+                blobs_restored += 1
+            await db.commit()
+        except BaseException:
+            for tmp_path in created_temps:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    logger.warning(
+                        "failed to remove staged repitch temp file",
+                        extra={"path": str(tmp_path)},
+                    )
+            for dst_path in placed_targets:
+                try:
+                    dst_path.unlink(missing_ok=True)
+                except OSError:
+                    logger.warning(
+                        "failed to rollback placed repitch blob file",
+                        extra={"path": str(dst_path)},
+                    )
+            raise
         head_seq, _ = await _get_log_head(db)
 
     invalidate_local_server_card_cache(request.app.state)
