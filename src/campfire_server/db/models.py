@@ -27,6 +27,7 @@ from sqlalchemy import (
     Integer,
     LargeBinary,
     String,
+    Text,
     UniqueConstraint,
     func,
     text,
@@ -448,6 +449,11 @@ class Channel(Base):
             name="is_listed_requires_public_federated",
         ),
         CheckConstraint("last_message_seq >= 0", name="last_message_seq_non_negative"),
+        CheckConstraint(
+            "disappearing_ttl_seconds IS NULL "
+            "OR disappearing_ttl_seconds BETWEEN 300 AND 2592000",
+            name="disappearing_ttl_seconds_bounds",
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
@@ -500,6 +506,7 @@ class Channel(Base):
     max_occupants: Mapped[int] = mapped_column(
         Integer, nullable=False, default=16, server_default=text("16")
     )
+    disappearing_ttl_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
     )
@@ -580,6 +587,7 @@ class Message(Base):
             postgresql_where=text("deleted_at IS NULL"),
             sqlite_where=text("deleted_at IS NULL"),
         ),
+        Index("ix_messages_expires_at", "expires_at"),
     )
 
     id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
@@ -598,6 +606,9 @@ class Message(Base):
     nonce: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
     ciphertext: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
     sender_sig: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    chain_index: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    ratchet_header_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     edited_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
@@ -921,6 +932,11 @@ class DmThread(Base):
             "OR (is_group = true AND pair_key IS NULL))",
             name="group_pair_key_valid",
         ),
+        CheckConstraint(
+            "disappearing_ttl_seconds IS NULL "
+            "OR disappearing_ttl_seconds BETWEEN 300 AND 2592000",
+            name="disappearing_ttl_seconds_bounds",
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(
@@ -935,6 +951,7 @@ class DmThread(Base):
     )
     name_ciphertext: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
     name_nonce: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    disappearing_ttl_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
     )
@@ -1738,6 +1755,63 @@ class UserContactCard(Base):
         Integer, nullable=False, default=0, server_default=text("0")
     )
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+
+
+# ---------------------------------------------------------------------------
+# Phase 14.5: PQ-Megolm Ratchet, PQXDH/SPQR Prekey Bundles & Disappearing TTL
+# ---------------------------------------------------------------------------
+
+
+class UserPrekeyBundle(Base):
+    """Per-device Hybrid X25519+ML-KEM-768 Signed Prekey (SPK) bundle."""
+
+    __tablename__ = "user_prekey_bundles"
+
+    device_id: Mapped[UUID] = mapped_column(
+        _UUID,
+        ForeignKey("user_identity_keys.device_id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    user_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    signed_prekey_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    spk_x25519_pub: Mapped[bytes] = mapped_column(LargeBinary(32), nullable=False)
+    spk_mlkem_pub: Mapped[bytes] = mapped_column(LargeBinary(1184), nullable=False)
+    spk_sig: Mapped[bytes] = mapped_column(LargeBinary(3373), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=_utcnow,
+        onupdate=_utcnow,
+        server_default=func.now(),
+    )
+
+
+class UserOneTimePrekey(Base):
+    """Single-use Hybrid X25519+ML-KEM-768 One-Time Prekey (OPK) consumed on claim."""
+
+    __tablename__ = "user_one_time_prekeys"
+    __table_args__ = (
+        UniqueConstraint("device_id", "opk_id", name="uq_user_one_time_prekeys_device_opk"),
+        Index("ix_user_one_time_prekeys_device_id", "device_id"),
+    )
+
+    id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
+    device_id: Mapped[UUID] = mapped_column(
+        _UUID,
+        ForeignKey("user_identity_keys.device_id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    user_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    opk_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    opk_x25519_pub: Mapped[bytes] = mapped_column(LargeBinary(32), nullable=False)
+    opk_mlkem_pub: Mapped[bytes] = mapped_column(LargeBinary(1184), nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
     )

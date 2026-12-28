@@ -153,6 +153,14 @@ PARTY_WHISPER_AAD_PREFIX: Final[bytes] = b"campfire-party-whisper-v1|"
 PARTY_WHISPER_SIG_DOMAIN: Final[bytes] = b"campfire-party-whisper-sig-v1|"
 VISIT_KEY_AAD_PREFIX: Final[bytes] = b"campfire-visit-key-v1|"
 VISIT_KEY_SIG_DOMAIN: Final[bytes] = b"campfire-visit-key-sig-v1|"
+SENDER_CHAIN_INIT_PREFIX: Final[bytes] = b"campfire-sender-chain-v1|"
+MSG_RATCHET_STEP_INFO: Final[bytes] = b"campfire-msg-ratchet-v1"
+MSG_RATCHET_AAD_PREFIX: Final[bytes] = b"campfire-msg-ratchet-aad-v1|"
+PREKEY_SIG_DOMAIN: Final[bytes] = b"campfire-prekey-sig-v1|"
+PQXDH_SALT: Final[bytes] = b"campfire-pqxdh-v1"
+SPQR_DH_RATCHET_INFO: Final[bytes] = b"campfire-dm-dh-ratchet-v1"
+SPQR_PQ_RATCHET_INFO: Final[bytes] = b"campfire-dm-pq-ratchet-v1"
+SPQR_CHAIN_STEP_INFO: Final[bytes] = b"campfire-dm-chain-v1"
 FEDERATED_DM_NAMESPACE_UUID: Final[UUID] = UUID("6f4e6a9c-3b2a-4c11-9d8e-7a5b2c1d0e8f")
 
 
@@ -1645,6 +1653,34 @@ def build_visit_key_aad(
     sdev = _validate_aad_uuid_field(sender_device_id, "sender_device_id")
     rdev = _validate_aad_uuid_field(recipient_device_id, "recipient_device_id")
     return VISIT_KEY_AAD_PREFIX + f"{cid}|{visit_epoch}|{sdev}|{rdev}".encode()
+
+
+def build_prekey_sig_payload(
+    device_id: UUID | str,
+    signed_prekey_id: int,
+    spk_x25519_pub: bytes,
+    spk_mlkem_pub: bytes,
+) -> bytes:
+    """Build canonical payload signed under ``PREKEY_SIG_DOMAIN`` for a device's SPK."""
+    if (
+        isinstance(signed_prekey_id, bool)
+        or not isinstance(signed_prekey_id, int)
+        or signed_prekey_id < 1
+    ):
+        raise ValueError(f"signed_prekey_id must be >= 1, got {signed_prekey_id}")
+    if len(spk_x25519_pub) != X25519_PUB_LEN:
+        raise ValueError(
+            f"spk_x25519_pub must be {X25519_PUB_LEN} bytes, got {len(spk_x25519_pub)}"
+        )
+    if len(spk_mlkem_pub) != MLKEM768_PUB_LEN:
+        raise ValueError(
+            f"spk_mlkem_pub must be {MLKEM768_PUB_LEN} bytes, got {len(spk_mlkem_pub)}"
+        )
+    return (
+        f"{str(device_id).lower()}|{signed_prekey_id}|".encode()
+        + spk_x25519_pub
+        + spk_mlkem_pub
+    )
 
 
 def derive_booth_mek(

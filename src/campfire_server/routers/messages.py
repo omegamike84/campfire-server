@@ -7,14 +7,15 @@ so plaintext fields like ``body``, ``content``, or ``text`` can never be accepte
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from datetime import UTC, datetime, timedelta
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -47,6 +48,7 @@ from campfire_server.pqc import (
     MSG_SIG_DOMAIN,
     build_message_aad,
     build_message_edit_aad,
+    canonical_json_compact,
     sig_verify_async,
 )
 from campfire_server.routers.attachments import (
@@ -83,6 +85,7 @@ logger = logging.getLogger("campfire_server.routers.messages")
 router = APIRouter(prefix="/api/v1/channels/{channel_id}/messages", tags=["messages"])
 
 _MAX_CIPHERTEXT_BYTES = 64 * 1024  # 64 KiB encrypted message envelope cap
+_MAX_RATCHET_HEADER_BYTES = 4096
 _IMPORT_SIG_VERIFY_CONCURRENCY = 4
 _MIN_IMPORT_CREATED_AT = datetime(1990, 1, 1, tzinfo=UTC)
 _MAX_IMPORT_FUTURE_SKEW = timedelta(minutes=5)
@@ -142,6 +145,8 @@ class CreateMessageRequest(BaseModel):
         default_factory=list,
         max_length=MAX_ATTACHMENTS_PER_MESSAGE,
     )
+    chain_index: int | None = Field(default=None, ge=0)
+    ratchet_header: dict[str, Any] | None = None
 
 
 class EditMessageRequest(BaseModel):
@@ -172,6 +177,9 @@ class MessagePublic(BaseModel):
     edited_at: datetime | None = None
     deleted_at: datetime | None = None
     created_at: datetime
+    chain_index: int | None = None
+    ratchet_header: dict[str, Any] | None = None
+    expires_at: datetime | None = None
     reactions: list[ReactionSummary] = Field(default_factory=list)
     poll: PollSummary | None = None
     attachments: list[AttachmentSummary] = Field(default_factory=list)
@@ -193,6 +201,14 @@ def _message_to_public(
     poll: PollSummary | None = None,
     attachments: list[AttachmentSummary] | None = None,
 ) -> MessagePublic:
+    parsed_ratchet_header: dict[str, Any] | None = None
+    if row.ratchet_header_json is not None:
+        try:
+            loaded = json.loads(row.ratchet_header_json)
+            if isinstance(loaded, dict):
+                parsed_ratchet_header = loaded
+        except ValueError:
+            parsed_ratchet_header = None
     return MessagePublic(
         id=row.id,
         channel_id=row.channel_id,
@@ -207,6 +223,9 @@ def _message_to_public(
         edited_at=row.edited_at,
         deleted_at=row.deleted_at,
         created_at=row.created_at,
+        chain_index=row.chain_index,
+        ratchet_header=parsed_ratchet_header,
+        expires_at=row.expires_at,
         reactions=reactions if reactions is not None else [],
         poll=poll,
         attachments=attachments if attachments is not None else [],
@@ -390,6 +409,15 @@ async def post_message(
         payload.sender_sig, field_name="sender_sig", exact_len=HYBRID_SIG_LEN
     )
 
+    ratchet_header_json: str | None = None
+    if payload.ratchet_header is not None:
+        ratchet_header_json = canonical_json_compact(payload.ratchet_header)
+        if len(ratchet_header_json.encode("utf-8")) > _MAX_RATCHET_HEADER_BYTES:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="ratchet_header exceeds maximum serialized size (4096 bytes)",
+            )
+
     aad = build_message_aad(
         str(channel.id),
         str(payload.id),
@@ -458,6 +486,14 @@ async def post_message(
             )
 
     now = datetime.now(UTC)
+    ttl_seconds = channel.disappearing_ttl_seconds
+    if ttl_seconds is None and channel.type == "dm":
+        dm_row = await db.get(DmThread, channel.id)
+        if dm_row is not None:
+            ttl_seconds = dm_row.disappearing_ttl_seconds
+    expires_at = (
+        now + timedelta(seconds=int(ttl_seconds)) if ttl_seconds is not None else None
+    )
     member_ids = await get_channel_member_ids(db, channel)
     excluded_ids = (
         room_state.excluded_user_ids(channel.id)
@@ -475,6 +511,10 @@ async def post_message(
         nonce=nonce,
         ciphertext=ciphertext,
         sender_sig=sender_sig,
+        chain_index=payload.chain_index,
+        ratchet_header_json=ratchet_header_json,
+        expires_at=expires_at,
+        created_at=now,
     )
     db.add(msg)
     if payload.attachment_ids:
@@ -548,46 +588,51 @@ async def post_message(
                     )
                 )
             ).scalars().all()
+            fed_payload: dict[str, Any] = {
+                "kind": "message",
+                "dm_id": str(channel.id),
+                "id": str(msg.id),
+                "from_user_id": str(auth.user.id),
+                "from_username": auth.user.username.lower(),
+                "from_domain": auth.user.home_domain.lower(),
+                "from_display_name": auth.user.display_name,
+                "avatar_sha256": auth.user.avatar_sha256,
+                "to_username": effective_username(remote_peer).lower(),
+                "sender_device_id": str(msg.sender_device_id),
+                "epoch": int(msg.epoch),
+                "reply_to_id": str(msg.reply_to_id) if msg.reply_to_id else None,
+                "message_type": msg.message_type,
+                "nonce": b64_encode(nonce),
+                "ciphertext": b64_encode(ciphertext),
+                "sender_sig": b64_encode(sender_sig),
+                "attachments": [
+                    {
+                        "attachment_id": str(a.attachment_id),
+                        "ciphertext_byte_size": a.ciphertext_byte_size,
+                        "has_preview": a.has_preview,
+                    }
+                    for a in attached_summaries
+                ],
+                "devices": [
+                    {
+                        "device_id": str(k.device_id),
+                        "ik_sig_pub": b64_encode(k.ik_sig_pub),
+                        "dk_kem_pub": b64_encode(k.dk_kem_pub),
+                        "device_self_sig": b64_encode(k.device_self_sig),
+                        "fingerprint_sha384": k.fingerprint_sha384,
+                    }
+                    for k in caller_keys
+                ],
+            }
+            if msg.chain_index is not None:
+                fed_payload["chain_index"] = msg.chain_index
+            if payload.ratchet_header is not None:
+                fed_payload["ratchet_header"] = payload.ratchet_header
             outbox_row = await enqueue_federation_outbox(
                 db,
                 target_domain=remote_peer.home_domain.lower(),
                 endpoint_path="/api/v1/federation/dm/deliver",
-                payload={
-                    "kind": "message",
-                    "dm_id": str(channel.id),
-                    "id": str(msg.id),
-                    "from_user_id": str(auth.user.id),
-                    "from_username": auth.user.username.lower(),
-                    "from_domain": auth.user.home_domain.lower(),
-                    "from_display_name": auth.user.display_name,
-                    "avatar_sha256": auth.user.avatar_sha256,
-                    "to_username": effective_username(remote_peer).lower(),
-                    "sender_device_id": str(msg.sender_device_id),
-                    "epoch": int(msg.epoch),
-                    "reply_to_id": str(msg.reply_to_id) if msg.reply_to_id else None,
-                    "message_type": msg.message_type,
-                    "nonce": b64_encode(nonce),
-                    "ciphertext": b64_encode(ciphertext),
-                    "sender_sig": b64_encode(sender_sig),
-                    "attachments": [
-                        {
-                            "attachment_id": str(a.attachment_id),
-                            "ciphertext_byte_size": a.ciphertext_byte_size,
-                            "has_preview": a.has_preview,
-                        }
-                        for a in attached_summaries
-                    ],
-                    "devices": [
-                        {
-                            "device_id": str(k.device_id),
-                            "ik_sig_pub": b64_encode(k.ik_sig_pub),
-                            "dk_kem_pub": b64_encode(k.dk_kem_pub),
-                            "device_self_sig": b64_encode(k.device_self_sig),
-                            "fingerprint_sha384": k.fingerprint_sha384,
-                        }
-                        for k in caller_keys
-                    ],
-                },
+                payload=fed_payload,
             )
             fed_outbox_id = outbox_row.id
     ember_res: tuple[float, str, bool] | None = None
@@ -623,34 +668,41 @@ async def post_message(
 
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
     if ws_hub is not None:
+        ws_payload: dict[str, Any] = {
+            "id": str(public_msg.id),
+            "channel_id": str(public_msg.channel_id),
+            "author_id": str(public_msg.author_id),
+            "sender_device_id": str(public_msg.sender_device_id),
+            "epoch": public_msg.epoch,
+            "reply_to_id": (
+                str(public_msg.reply_to_id) if public_msg.reply_to_id is not None else None
+            ),
+            "message_type": public_msg.message_type,
+            "nonce": public_msg.nonce,
+            "ciphertext": public_msg.ciphertext,
+            "sender_sig": public_msg.sender_sig,
+            "created_at": public_msg.created_at.isoformat(),
+            "attachments": [
+                {
+                    "attachment_id": str(att.attachment_id),
+                    "ciphertext_byte_size": att.ciphertext_byte_size,
+                    "has_preview": att.has_preview,
+                    "origin_domain": att.origin_domain,
+                }
+                for att in public_msg.attachments
+            ],
+        }
+        if public_msg.chain_index is not None:
+            ws_payload["chain_index"] = public_msg.chain_index
+        if public_msg.ratchet_header is not None:
+            ws_payload["ratchet_header"] = public_msg.ratchet_header
+        if public_msg.expires_at is not None:
+            ws_payload["expires_at"] = public_msg.expires_at.isoformat()
         await ws_hub.broadcast_channel(
             public_msg.channel_id,
             member_ids,
             "message_created",
-            {
-                "id": str(public_msg.id),
-                "channel_id": str(public_msg.channel_id),
-                "author_id": str(public_msg.author_id),
-                "sender_device_id": str(public_msg.sender_device_id),
-                "epoch": public_msg.epoch,
-                "reply_to_id": (
-                    str(public_msg.reply_to_id) if public_msg.reply_to_id is not None else None
-                ),
-                "message_type": public_msg.message_type,
-                "nonce": public_msg.nonce,
-                "ciphertext": public_msg.ciphertext,
-                "sender_sig": public_msg.sender_sig,
-                "created_at": public_msg.created_at.isoformat(),
-                "attachments": [
-                    {
-                        "attachment_id": str(att.attachment_id),
-                        "ciphertext_byte_size": att.ciphertext_byte_size,
-                        "has_preview": att.has_preview,
-                        "origin_domain": att.origin_domain,
-                    }
-                    for att in public_msg.attachments
-                ],
-            },
+            ws_payload,
         )
         if ember_res is not None and ember_res[2]:
             from campfire_server.routers.traces import emit_ember_warmth_updated
@@ -1262,9 +1314,11 @@ async def list_messages(
         guest_min_epoch = int(grant.min_epoch)
     cursor_id = before or before_id
 
+    now = datetime.now(UTC)
     stmt = select(Message).where(
         Message.channel_id == channel.id,
         Message.deleted_at.is_(None),
+        or_(Message.expires_at.is_(None), Message.expires_at > now),
     )
     if guest_min_epoch is not None:
         stmt = stmt.where(Message.epoch >= guest_min_epoch)

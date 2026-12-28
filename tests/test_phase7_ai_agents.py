@@ -334,7 +334,7 @@ def test_alembic_0015_single_head_roundtrip_and_pg_ddl(tmp_path: Path) -> None:
 
     script = ScriptDirectory.from_config(cfg)
     assert len(script.get_heads()) == 1
-    assert script.get_heads() == ["0025_phase14_portals_reachability"]
+    assert script.get_heads() == ["0026_phase145_ratchet_prekeys_ttl"]
 
     db_path = tmp_path / "mig0015.db"
     db_url = f"sqlite:///{db_path}"

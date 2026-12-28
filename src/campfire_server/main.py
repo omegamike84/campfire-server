@@ -112,6 +112,7 @@ from campfire_server.routers import (
     messages,
     polls,
     portals_party,
+    ratchet_prekeys,
     reactions,
     read_states,
     rooms,
@@ -131,6 +132,7 @@ _SERVER_IDENTITY_PURPOSE = "server_sig_private_key"
 _LIVEKIT_TOKEN_TTL_SECONDS = 600
 _MAINTENANCE_INTERVAL_SECONDS = 900.0
 _GUEST_REAPER_INTERVAL_SECONDS = 60.0
+_MESSAGE_REAPER_INTERVAL_SECONDS = 60.0
 _OUTBOX_TICK_INTERVAL_SECONDS = 15.0
 _DISCOVERY_SYNC_INTERVAL_SECONDS = 1800.0
 _DM_CALL_REAPER_INTERVAL_SECONDS = 5.0
@@ -552,6 +554,9 @@ async def reap_expired_guest_grants(
     }
 
 
+reap_expired_messages = ratchet_prekeys.reap_expired_messages
+
+
 def create_app(
     settings: Settings | None = None,
     *,
@@ -627,6 +632,7 @@ def create_app(
 
         maintenance_task: asyncio.Task[None] | None = None
         guest_reaper_task: asyncio.Task[None] | None = None
+        message_reaper_task: asyncio.Task[None] | None = None
         outbox_task: asyncio.Task[None] | None = None
         discovery_task: asyncio.Task[None] | None = None
         dm_call_reaper_task: asyncio.Task[None] | None = None
@@ -669,6 +675,24 @@ def create_app(
                 except Exception as exc:
                     logger.warning(
                         "guest expiry reaper failed",
+                        extra={"error": type(exc).__name__},
+                    )
+
+        async def _message_reaper_loop() -> None:
+            while True:
+                await asyncio.sleep(_MESSAGE_REAPER_INTERVAL_SECONDS)
+                try:
+                    reap_summary = await reap_expired_messages(
+                        app.state,
+                        app.state.db_session_factory,
+                    )
+                    if reap_summary["messages_expired"] > 0:
+                        logger.info("expired disappearing messages reaped", extra=reap_summary)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning(
+                        "message expiry reaper failed",
                         extra={"error": type(exc).__name__},
                     )
 
@@ -793,6 +817,10 @@ def create_app(
                     _guest_reaper_loop(),
                     name="campfire-guest-expiry-reaper",
                 )
+                message_reaper_task = asyncio.create_task(
+                    _message_reaper_loop(),
+                    name="campfire-message-expiry-reaper",
+                )
                 outbox_task = asyncio.create_task(
                     _outbox_tick_loop(),
                     name="campfire-federation-outbox",
@@ -818,6 +846,7 @@ def create_app(
                 for bg_task in (
                     maintenance_task,
                     guest_reaper_task,
+                    message_reaper_task,
                     outbox_task,
                     discovery_task,
                     dm_call_reaper_task,
@@ -936,6 +965,9 @@ def create_app(
             "party_travel",
             "open_reachability",
             "cek_visit",
+            "pq_megolm_ratchet",
+            "pqxdh_spqr_dm",
+            "disappearing_messages",
         ):
             if cap not in caps:
                 caps.append(cap)
@@ -1129,6 +1161,7 @@ def create_app(
     app.include_router(friends.router)
     app.include_router(dms.router)
     app.include_router(dm_calls.router)
+    app.include_router(ratchet_prekeys.router)
     app.include_router(keys.router)
     app.include_router(channels.router)
     app.include_router(messages.router)
