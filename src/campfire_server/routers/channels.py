@@ -107,6 +107,7 @@ class ChannelPublic(BaseModel):
     federation_access: FederationAccessType
     current_key_epoch: int
     cek_rotation_pending: bool = False
+    disappearing_ttl_seconds: int | None = None
     theme_tag: str | None = None
     scene_id: str | None = None
     scene_source: str = "builtin"
@@ -397,6 +398,7 @@ def _channel_to_public(
         federation_access=row.federation_access,  # type: ignore[arg-type]
         current_key_epoch=row.current_key_epoch,
         cek_rotation_pending=row.cek_rotation_pending,
+        disappearing_ttl_seconds=row.disappearing_ttl_seconds,
         theme_tag=row.theme_tag,
         scene_id=row.scene_id,
         scene_source=row.scene_source or "builtin",

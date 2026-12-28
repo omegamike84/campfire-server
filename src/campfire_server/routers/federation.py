@@ -88,6 +88,7 @@ from campfire_server.pqc import (
     build_cek_envelope_aad,
     build_message_aad,
     build_p2p_signal_aad,
+    canonical_json_compact,
     sig_verify_async,
 )
 from campfire_server.rooms.dm_calls import (
@@ -130,6 +131,7 @@ DmPolicyType = Literal["local_only", "peered_only", "open"]
 PeerStatusType = Literal["peered", "suspended"]
 DomainRuleType = Literal["allow", "block"]
 _MAX_CIPHERTEXT_BYTES = 64 * 1024
+_MAX_RATCHET_HEADER_BYTES = 4096
 _MIN_WRAPPED_CEK_BYTES = AES256GCM_NONCE_LEN + AES256GCM_TAG_LEN
 _MAX_WRAPPED_CEK_BYTES = 256
 _MAX_FEDERATED_EPOCH_JUMP = 16
@@ -1082,6 +1084,38 @@ async def s2s_deliver_dm(
         _parse_required_str(body, "sender_sig"), field_name="sender_sig", exact_len=HYBRID_SIG_LEN
     )
 
+    chain_index: int | None = None
+    if body.get("chain_index") is not None:
+        raw_chain_index = body.get("chain_index")
+        if isinstance(raw_chain_index, bool) or not isinstance(raw_chain_index, int):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid integer for field 'chain_index'",
+            )
+        if raw_chain_index < 0:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="chain_index must be >= 0",
+            )
+        chain_index = raw_chain_index
+
+    ratchet_header: dict[str, Any] | None = None
+    ratchet_header_json: str | None = None
+    if body.get("ratchet_header") is not None:
+        raw_ratchet_header = body.get("ratchet_header")
+        if not isinstance(raw_ratchet_header, dict):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="ratchet_header must be a JSON object",
+            )
+        ratchet_header_json = canonical_json_compact(raw_ratchet_header)
+        if len(ratchet_header_json.encode("utf-8")) > _MAX_RATCHET_HEADER_BYTES:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="ratchet_header exceeds maximum serialized size (4096 bytes)",
+            )
+        ratchet_header = raw_ratchet_header
+
     sender_key = (
         await db.execute(
             select(UserIdentityKey).where(
@@ -1188,6 +1222,16 @@ async def s2s_deliver_dm(
         )
         await db.flush()
 
+    now = datetime.now(UTC)
+    ttl_seconds = channel.disappearing_ttl_seconds
+    if ttl_seconds is None:
+        dm_row = await db.get(DmThread, channel.id)
+        if dm_row is not None:
+            ttl_seconds = dm_row.disappearing_ttl_seconds
+    expires_at = (
+        now + timedelta(seconds=int(ttl_seconds)) if ttl_seconds is not None else None
+    )
+
     msg = Message(
         id=msg_id,
         channel_id=expected_dm_id,
@@ -1199,6 +1243,10 @@ async def s2s_deliver_dm(
         nonce=nonce,
         ciphertext=ciphertext,
         sender_sig=sender_sig,
+        chain_index=chain_index,
+        ratchet_header_json=ratchet_header_json,
+        expires_at=expires_at,
+        created_at=now,
     )
     db.add(msg)
     try:
@@ -1252,7 +1300,7 @@ async def s2s_deliver_dm(
         return {"ok": True, "duplicate": True, "id": str(msg_id)}
     await db.refresh(msg)
 
-    ws_payload = {
+    ws_payload: dict[str, Any] = {
         "id": str(msg.id),
         "channel_id": str(msg.channel_id),
         "author_id": str(msg.author_id),
@@ -1266,6 +1314,12 @@ async def s2s_deliver_dm(
         "created_at": msg.created_at.isoformat(),
         "attachments": ws_attachments,
     }
+    if msg.chain_index is not None:
+        ws_payload["chain_index"] = msg.chain_index
+    if ratchet_header is not None:
+        ws_payload["ratchet_header"] = ratchet_header
+    if msg.expires_at is not None:
+        ws_payload["expires_at"] = msg.expires_at.isoformat()
     recipient_id = recipient.id
     dm_summary_payload = None
     if newly_created_dm:

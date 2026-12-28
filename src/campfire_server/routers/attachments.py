@@ -125,21 +125,29 @@ def resolve_safe_upload_path(uploads_dir: Path, stored_path: str) -> Path | None
     return candidate
 
 
-def safe_unlink_upload(uploads_dir: Path, stored_path: str | None) -> None:
-    """Safely remove an encrypted upload file strictly inside ``uploads_dir``."""
+def safe_unlink_upload(uploads_dir: Path, stored_path: str | None) -> bool:
+    """Safely remove an encrypted upload file strictly inside ``uploads_dir``.
+
+    Returns ``True`` if a file existed and was unlinked, otherwise ``False``.
+    """
     if not stored_path:
-        return
+        return False
     candidate = resolve_safe_upload_path(uploads_dir, stored_path)
     if candidate is None:
-        return
+        return False
     try:
         if candidate.is_file():
-            candidate.unlink(missing_ok=True)
+            candidate.unlink()
+            return True
+        return False
+    except FileNotFoundError:
+        return False
     except OSError as exc:
         logger.warning(
             "failed to unlink encrypted attachment blob",
             extra={"error": type(exc).__name__},
         )
+        return False
 
 
 def _iter_file_chunks(path: Path) -> Iterator[bytes]:

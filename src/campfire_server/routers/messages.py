@@ -77,7 +77,7 @@ from campfire_server.security.deps import (
 )
 from campfire_server.security.rate_limit import check_rate_limit
 from campfire_server.security.server_secrets import encrypt_mod_log_note
-from campfire_server.security.tokens import b64_encode, decode_b64_bytes
+from campfire_server.security.tokens import b64_encode, decode_b64_bytes, ensure_utc
 from campfire_server.ws_hub import AppWsHub
 
 logger = logging.getLogger("campfire_server.routers.messages")
@@ -1080,6 +1080,11 @@ async def edit_message(
 
     msg = await db.get(Message, message_id)
     if msg is None or msg.channel_id != channel.id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Message not found in this channel",
+        )
+    if msg.expires_at is not None and ensure_utc(msg.expires_at) <= datetime.now(UTC):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Message not found in this channel",

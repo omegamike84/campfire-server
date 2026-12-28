@@ -32,10 +32,11 @@ from campfire_server.db.models import (
     ServerSettings,
     User,
 )
-from campfire_server.federation.crypto import sign_s2s_request
+from campfire_server.federation.crypto import make_federated_dm_id, sign_s2s_request
 from campfire_server.main import create_app, reap_expired_messages
 from campfire_server.pqc import (
     MLKEM768_PUB_LEN,
+    MSG_EDIT_SIG_DOMAIN,
     MSG_RATCHET_AAD_PREFIX,
     MSG_RATCHET_STEP_INFO,
     MSG_SIG_DOMAIN,
@@ -47,6 +48,7 @@ from campfire_server.pqc import (
     SPQR_PQ_RATCHET_INFO,
     X25519_PUB_LEN,
     build_message_aad,
+    build_message_edit_aad,
     build_prekey_sig_payload,
     derive_password_keys,
     derive_recovery_keys,
@@ -82,6 +84,7 @@ class _RecordingWsHub:
 
     def __init__(self) -> None:
         self.events: list[tuple[UUID, list[UUID] | None, str, dict[str, Any]]] = []
+        self.user_events: list[tuple[UUID, str, dict[str, Any]]] = []
 
     async def broadcast_channel(
         self,
@@ -115,11 +118,11 @@ class _RecordingWsHub:
 
     async def send_to_user(
         self,
-        _user_id: UUID,
-        _event_type: str,
-        _payload: dict[str, Any],
+        user_id: UUID,
+        event_type: str,
+        payload: dict[str, Any],
     ) -> None:
-        return None
+        self.user_events.append((user_id, event_type, dict(payload)))
 
 
 class _SqliteTestDb:
@@ -430,6 +433,63 @@ def test_capabilities_prekeys_atomic_opk_blocks_and_s2s(tmp_path: Path) -> None:
             )
             assert r_bad.status_code == 400
 
+            # Signed prekey id / opk id > INT32 max rejected 422.
+            overflow_spk = _make_spk_payload(
+                alice["device_id"],
+                alice["ik"].private_key,
+                signed_prekey_id=2_147_483_648,
+            )
+            assert (
+                client.post(
+                    "/api/v1/keys/prekeys",
+                    json=overflow_spk,
+                    headers=alice["headers"],
+                ).status_code
+                == 422
+            )
+            overflow_opk = _make_spk_payload(
+                alice["device_id"],
+                alice["ik"].private_key,
+                signed_prekey_id=1,
+                opk_ids=[1],
+            )
+            overflow_opk["one_time_prekeys"][0]["opk_id"] = 2_147_483_648
+            assert (
+                client.post(
+                    "/api/v1/keys/prekeys",
+                    json=overflow_opk,
+                    headers=alice["headers"],
+                ).status_code
+                == 422
+            )
+
+            # All-zero X25519 public key rejected 422 (SPK and OPK).
+            zero_spk = _make_spk_payload(alice["device_id"], alice["ik"].private_key)
+            zero_spk["spk_x25519_pub_b64"] = _b64(b"\x00" * X25519_PUB_LEN)
+            assert (
+                client.post(
+                    "/api/v1/keys/prekeys",
+                    json=zero_spk,
+                    headers=alice["headers"],
+                ).status_code
+                == 422
+            )
+            zero_opk = _make_spk_payload(
+                alice["device_id"],
+                alice["ik"].private_key,
+                signed_prekey_id=1,
+                opk_ids=[1],
+            )
+            zero_opk["one_time_prekeys"][0]["opk_x25519_pub_b64"] = _b64(b"\x00" * X25519_PUB_LEN)
+            assert (
+                client.post(
+                    "/api/v1/keys/prekeys",
+                    json=zero_opk,
+                    headers=alice["headers"],
+                ).status_code
+                == 422
+            )
+
             # Valid upload with 2 OPKs.
             good_spk = _make_spk_payload(
                 alice["device_id"],
@@ -514,7 +574,30 @@ def test_capabilities_prekeys_atomic_opk_blocks_and_s2s(tmp_path: Path) -> None:
             )
             assert r_blk.status_code == 403
 
-            # S2S prekey lookup consumes OPK #30.
+            # Guest and bot callers are rejected (403) on claim_user_prekeys.
+            guest_user = _register(client, db, "guest1", role="guest")
+            bot_user = _register(client, db, "bot1", role="member")
+            with SyncSession(bind=db.engine) as s:
+                bu = s.get(User, UUID(bot_user["user_id"]))
+                assert bu is not None
+                bu.is_bot = True
+                s.commit()
+            assert (
+                client.get(
+                    f"/api/v1/keys/prekeys/{alice['user_id']}",
+                    headers=guest_user["headers"],
+                ).status_code
+                == 403
+            )
+            assert (
+                client.get(
+                    f"/api/v1/keys/prekeys/{alice['user_id']}",
+                    headers=bot_user["headers"],
+                ).status_code
+                == 403
+            )
+
+            # S2S prekey lookup requires requester query param.
             peer_kp = sig_keygen()
             peer_fp = sig_fingerprint_sha384(peer_kp.public_key).hex().lower()
             with SyncSession(bind=db.engine) as s:
@@ -534,7 +617,23 @@ def test_capabilities_prekeys_atomic_opk_blocks_and_s2s(tmp_path: Path) -> None:
                     )
                 )
                 s.commit()
-            s2s_path = "/api/v1/federation/users/alice@hearth.example/prekeys"
+            s2s_base_path = "/api/v1/federation/users/alice@hearth.example/prekeys"
+            s2s_missing_req_headers = asyncio.run(
+                sign_s2s_request(
+                    origin_domain="ember.example",
+                    target_domain="hearth.example",
+                    server_sig_fp_hex=peer_fp,
+                    server_sig_priv=peer_kp.private_key,
+                    method="GET",
+                    path_with_query=s2s_base_path,
+                    raw_body=b"",
+                )
+            )
+            r_s2s_missing = client.get(s2s_base_path, headers=s2s_missing_req_headers)
+            assert r_s2s_missing.status_code in (400, 403), r_s2s_missing.text
+
+            # S2S prekey lookup with requester consumes OPK #30.
+            s2s_path = f"{s2s_base_path}?requester=remote@ember.example"
             s2s_headers = asyncio.run(
                 sign_s2s_request(
                     origin_domain="ember.example",
@@ -648,6 +747,15 @@ def test_retention_ratchet_headers_and_reaper(tmp_path: Path) -> None:
                 for _cid, _mids, evt, payload in ws_hub.events
             )
 
+            # Channel GET & LIST return disappearing_ttl_seconds.
+            ch_get = client.get(f"/api/v1/channels/{ch_id}", headers=alice["headers"])
+            assert ch_get.status_code == 200
+            assert ch_get.json()["disappearing_ttl_seconds"] == 300
+            ch_list = client.get("/api/v1/channels", headers=alice["headers"])
+            assert ch_list.status_code == 200
+            ch_entry = next(c for c in ch_list.json() if c["id"] == str(ch_id))
+            assert ch_entry["disappearing_ttl_seconds"] == 300
+
             # DM retention update by participant works; staff channel endpoint rejects DM.
             assert (
                 client.put(
@@ -664,6 +772,12 @@ def test_retention_ratchet_headers_and_reaper(tmp_path: Path) -> None:
             )
             assert r_dm_ttl.status_code == 200, r_dm_ttl.text
             assert r_dm_ttl.json()["disappearing_ttl_seconds"] == 600
+
+            # DM LIST returns disappearing_ttl_seconds.
+            dm_list = client.get("/api/v1/dms", headers=alice["headers"])
+            assert dm_list.status_code == 200
+            dm_entry = next(d for d in dm_list.json() if d["dm_id"] == dm_id)
+            assert dm_entry["disappearing_ttl_seconds"] == 600
 
             # Upload an encrypted attachment blob for the disappearing message.
             att_id = str(uuid4())
@@ -756,18 +870,74 @@ def test_retention_ratchet_headers_and_reaper(tmp_path: Path) -> None:
             assert r_keep.status_code == 201
             assert r_keep.json()["expires_at"] is None
 
-            # Backdate exp_msg_id so reaper treats it as expired.
+            # Backdate exp_msg_id so it is expired-but-unreaped.
             with SyncSession(bind=db.engine) as s:
                 m_row = s.get(Message, UUID(exp_msg_id))
                 assert m_row is not None
                 m_row.expires_at = datetime.now(UTC) - timedelta(seconds=5)
                 s.commit()
 
+            # Editing an expired-but-unreaped message is rejected (404).
+            edit_nonce = os.urandom(12)
+            edit_ct = os.urandom(32)
+            edit_aad = build_message_edit_aad(str(ch_id), exp_msg_id, alice["user_id"], 1)
+            edit_sig = sig_sign(
+                alice["ik"].private_key,
+                edit_aad + b"|" + edit_nonce + edit_ct,
+                domain_prefix=MSG_EDIT_SIG_DOMAIN,
+            )
+            r_edit_exp = client.patch(
+                f"/api/v1/channels/{ch_id}/messages/{exp_msg_id}",
+                json={
+                    "sender_device_id": alice["device_id"],
+                    "epoch": 1,
+                    "nonce": _b64(edit_nonce),
+                    "ciphertext": _b64(edit_ct),
+                    "sender_sig": _b64(edit_sig),
+                },
+                headers=alice["headers"],
+            )
+            assert r_edit_exp.status_code == 404, r_edit_exp.text
+
             ws_hub.events.clear()
             reap_res = asyncio.run(reap_expired_messages(app.state, db.session_factory))
             assert reap_res["messages_expired"] == 1
             assert reap_res["channels_affected"] == 1
             assert reap_res["blobs_unlinked"] == 1
+
+            # Expired message with missing blob on disk does not inflate blobs_unlinked.
+            ghost_msg_id = uuid4()
+            ghost_att_id = uuid4()
+            with SyncSession(bind=db.engine) as s:
+                s.add(
+                    Message(
+                        id=ghost_msg_id,
+                        channel_id=ch_id,
+                        author_id=UUID(alice["user_id"]),
+                        sender_device_id=UUID(alice["device_id"]),
+                        epoch=1,
+                        message_type="default",
+                        nonce=os.urandom(12),
+                        ciphertext=os.urandom(32),
+                        sender_sig=os.urandom(64),
+                        expires_at=datetime.now(UTC) - timedelta(seconds=5),
+                    )
+                )
+                s.flush()
+                s.add(
+                    Attachment(
+                        id=ghost_att_id,
+                        message_id=ghost_msg_id,
+                        channel_id=ch_id,
+                        uploader_id=UUID(alice["user_id"]),
+                        storage_uuid_path=f"{ghost_att_id}.enc",
+                        ciphertext_byte_size=123,
+                    )
+                )
+                s.commit()
+            reap_res_2 = asyncio.run(reap_expired_messages(app.state, db.session_factory))
+            assert reap_res_2["messages_expired"] == 1
+            assert reap_res_2["blobs_unlinked"] == 0
 
             # Expired message and attachment are hard-deleted; blob unlinked; keep message intact.
             assert not blob_path.exists()
@@ -781,6 +951,191 @@ def test_retention_ratchet_headers_and_reaper(tmp_path: Path) -> None:
                 and payload["channel_id"] == str(ch_id)
                 and payload["message_ids"] == [exp_msg_id]
                 for _cid, _mids, evt, payload in ws_hub.events
+            )
+    finally:
+        db.dispose()
+
+
+def test_federated_dm_deliver_persists_ratchet_and_ttl(tmp_path: Path) -> None:
+    import json as _json
+
+    db = _SqliteTestDb(tmp_path / "fed_dm.sqlite")
+    ws_hub = _RecordingWsHub()
+    app = create_app(
+        _make_settings(tmp_path),
+        session_factory=db.session_factory,
+        livekit_service=_FakeLiveKitService(),
+        ws_hub=ws_hub,  # type: ignore[arg-type]
+    )
+    try:
+        with TestClient(app) as client:
+            alice = _register(client, db, "alice", role="owner")
+
+            # Seed peered origin server + accepted friendship with remote@ember.example.
+            peer_kp = sig_keygen()
+            peer_fp = sig_fingerprint_sha384(peer_kp.public_key).hex().lower()
+            remote_uid = uuid4()
+            remote_dev_id = uuid4()
+            remote_ik = sig_keygen()
+            remote_dk = kem_keygen()
+            remote_self_sig = sig_sign(
+                remote_ik.private_key,
+                build_device_self_sig_message(
+                    str(remote_dev_id), remote_ik.public_key, remote_dk.public_key
+                ),
+                domain_prefix=DEVICE_SELF_SIG_DOMAIN,
+            )
+            remote_fp = sig_fingerprint_sha384(remote_ik.public_key).hex().lower()
+            dm_id = make_federated_dm_id("remote@ember.example", "alice@hearth.example")
+
+            with SyncSession(bind=db.engine) as s:
+                s.add(
+                    FederatedPeer(
+                        domain="ember.example",
+                        base_url="http://ember.example",
+                        community_name="Ember",
+                        server_sig_public_key=peer_kp.public_key,
+                        fingerprint_sha384=peer_fp,
+                        status="peered",
+                        allow_campfires=True,
+                        allow_text_channels=True,
+                        allow_stream_broadcast=False,
+                        max_concurrent_guests=4,
+                        verified_at=datetime.now(UTC),
+                    )
+                )
+                s.add(
+                    Friendship(
+                        id=uuid4(),
+                        user_id=UUID(alice["user_id"]),
+                        peer_user_id=None,
+                        peer_handle="remote@ember.example",
+                        peer_domain="ember.example",
+                        status="accepted",
+                    )
+                )
+                s.commit()
+
+            def _send_fed(body: dict[str, Any]) -> Any:
+                raw = _json.dumps(body).encode("utf-8")
+                path = "/api/v1/federation/dm/deliver"
+                hdrs = asyncio.run(
+                    sign_s2s_request(
+                        origin_domain="ember.example",
+                        target_domain="hearth.example",
+                        server_sig_fp_hex=peer_fp,
+                        server_sig_priv=peer_kp.private_key,
+                        method="POST",
+                        path_with_query=path,
+                        raw_body=raw,
+                    )
+                )
+                hdrs["Content-Type"] = "application/json"
+                return client.post(path, content=raw, headers=hdrs)
+
+            def _base_payload(msg_id: str) -> tuple[dict[str, Any], bytes, bytes]:
+                nonce = os.urandom(12)
+                ct = os.urandom(32)
+                aad = build_message_aad(str(dm_id), msg_id, str(remote_uid), 1, None)
+                sig = sig_sign(
+                    remote_ik.private_key,
+                    aad + b"|" + nonce + ct,
+                    domain_prefix=MSG_SIG_DOMAIN,
+                )
+                return (
+                    {
+                        "kind": "message",
+                        "dm_id": str(dm_id),
+                        "id": msg_id,
+                        "from_user_id": str(remote_uid),
+                        "from_username": "remote",
+                        "from_domain": "ember.example",
+                        "from_display_name": "Remote",
+                        "to_username": "alice",
+                        "sender_device_id": str(remote_dev_id),
+                        "epoch": 1,
+                        "message_type": "default",
+                        "nonce": _b64(nonce),
+                        "ciphertext": _b64(ct),
+                        "sender_sig": _b64(sig),
+                        "devices": [
+                            {
+                                "device_id": str(remote_dev_id),
+                                "ik_sig_pub": _b64(remote_ik.public_key),
+                                "dk_kem_pub": _b64(remote_dk.public_key),
+                                "device_self_sig": _b64(remote_self_sig),
+                                "fingerprint_sha384": remote_fp,
+                            }
+                        ],
+                    },
+                    nonce,
+                    ct,
+                )
+
+            # Invalid chain_index & ratchet_header rejected.
+            bad_ci, _, _ = _base_payload(str(uuid4()))
+            bad_ci["chain_index"] = -1
+            assert _send_fed(bad_ci).status_code == 400
+
+            bad_ci_bool, _, _ = _base_payload(str(uuid4()))
+            bad_ci_bool["chain_index"] = True
+            assert _send_fed(bad_ci_bool).status_code == 400
+
+            bad_rh_type, _, _ = _base_payload(str(uuid4()))
+            bad_rh_type["ratchet_header"] = "not-a-dict"
+            assert _send_fed(bad_rh_type).status_code == 400
+
+            bad_rh_size, _, _ = _base_payload(str(uuid4()))
+            bad_rh_size["ratchet_header"] = {"pad": "x" * 4100}
+            assert _send_fed(bad_rh_size).status_code == 422
+
+            # First valid message creates the federated DM thread.
+            first_id = str(uuid4())
+            first_body, _, _ = _base_payload(first_id)
+            r_first = _send_fed(first_body)
+            assert r_first.status_code == 200, r_first.text
+
+            # Enable disappearing TTL = 600s on the local DM thread.
+            r_ttl = client.put(
+                f"/api/v1/dms/{dm_id}/retention",
+                json={"disappearing_ttl_seconds": 600},
+                headers=alice["headers"],
+            )
+            assert r_ttl.status_code == 200, r_ttl.text
+
+            # Incoming federated DM carries chain_index & ratchet_header; TTL applied locally.
+            msg_id = str(uuid4())
+            ratchet_hdr = {"sender_chain_id": "fed-sc-1", "iter": 5}
+            fed_body, _, _ = _base_payload(msg_id)
+            fed_body["chain_index"] = 5
+            fed_body["ratchet_header"] = ratchet_hdr
+            ws_hub.user_events.clear()
+            r_ok = _send_fed(fed_body)
+            assert r_ok.status_code == 200, r_ok.text
+
+            with SyncSession(bind=db.engine) as s:
+                stored = s.get(Message, UUID(msg_id))
+                assert stored is not None
+                assert stored.chain_index == 5
+                assert stored.ratchet_header_json is not None
+                assert _json.loads(stored.ratchet_header_json) == ratchet_hdr
+                assert stored.expires_at is not None
+                created = stored.created_at
+                expires = stored.expires_at
+                if created.tzinfo is None:
+                    created = created.replace(tzinfo=UTC)
+                if expires.tzinfo is None:
+                    expires = expires.replace(tzinfo=UTC)
+                assert round((expires - created).total_seconds()) == 600
+
+            assert any(
+                uid == UUID(alice["user_id"])
+                and evt == "message_created"
+                and payload.get("id") == msg_id
+                and payload.get("chain_index") == 5
+                and payload.get("ratchet_header") == ratchet_hdr
+                and payload.get("expires_at") is not None
+                for uid, evt, payload in ws_hub.user_events
             )
     finally:
         db.dispose()

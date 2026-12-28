@@ -1,10 +1,10 @@
-# Campfire Protocol Specification — v0.16 (Phase 13 — Capability-Safe Tabletop OS & WASM Cartridges)
+# Campfire Protocol Specification — v0.18 (Phases 14 & 14.5 — Diegetic Federation, Party Travel & PQ Ratchets)
 
-> **Status:** Draft v0.16 (Phase 13: Capability-Safe "Tabletop OS" `.cfcart` WASM Cartridges, 5 First-Party Tavern Table Games, and Wave 5 Audit Remediation)  
+> **Status:** Draft v0.18 (Phase 14: Diegetic Portals, Party Travel, Open Reachability & `CEK_visit`; Phase 14.5: PQ-Megolm Forward Secrecy, `PQXDH` Prekeys, `SPQR` Double Ratchet & Disappearing Mode)  
 > **Suite Version:** `mlkem768-mldsa65-aes256gcm-v1`  
 > **Transport Baseline:** TLS 1.3 with Post-Quantum Hybrid Key Exchange (`X25519MLKEM768`)
 
-This document defines the public wire contract between `campfire-server` and native clients (`campfire-client` or compatible third-party clients/bots) for Phase 0, Phase 1, Phase 2, Phase 3 Wave 1, Phase 5, Phase 5.1, Phase 5.5, Phase 6 Wave 1, Phase 7 Wave 1, Phase 8, Phase 9, Phase 9.1, Phase 9.8, Phase 10, Phase 11, Phase 12, and Phase 13. All byte layouts, domain-separation labels, and HTTP/WebSocket schemas in this spec are normative and verified by cross-language test vectors in `tests/vectors/pqc_v1_vectors.json`.
+This document defines the public wire contract between `campfire-server` and native clients (`campfire-client` or compatible third-party clients/bots) for Phase 0, Phase 1, Phase 2, Phase 3 Wave 1, Phase 5, Phase 5.1, Phase 5.5, Phase 6 Wave 1, Phase 7 Wave 1, Phase 8, Phase 9, Phase 9.1, Phase 9.8, Phase 10, Phase 11, Phase 12, Phase 13, Phase 14, and Phase 14.5. All byte layouts, domain-separation labels, and HTTP/WebSocket schemas in this spec are normative and verified by cross-language test vectors in `tests/vectors/pqc_v1_vectors.json`, `vectors/pqc_tabletop_v1_vectors.json`, and `vectors/pqc_ratchet_v1_vectors.json`.
 
 ---
 
@@ -1679,3 +1679,60 @@ All request bodies use `extra="forbid"`. Bots are rejected (`403`).
 * `POST /tables/{table_id}/slices`: Body `{ "table_epoch", "seat_index" (0..7), "sender_device_id", "envelopes": [{ "recipient_user_id", "recipient_device_id", "kem_ciphertext_b64" (1120B), "wrapped_slice_b64" (<=8 KiB), "sender_sig_b64" (3373B) }] }`. Verifies seated sender/recipient, active unrevoked recipient device, and `TABLE_SLICE_SIG_DOMAIN`. Delivers **strictly** to target `recipient_device_id` via WS `table_private_slice` (never broadcast).
 * `GET /tables/{table_id}/slices?epoch=<n>&device_id=<uuid>`: Returns strictly slices addressed to caller's own active unrevoked `device_id` and currently held seat.
 * Room leave, kick, ban, flip-to-private eviction, `room_finished`, and expired-reservation pruning unseat departed users (bumping `table_epoch` & purging slices if remaining seated, or closing & purging if empty) and broadcast `table_session_updated`.
+
+---
+
+## 18. Phase 14 — Diegetic Federation, Open Reachability & Party Travel
+
+### 18.1 Capabilities, Migration `0025` & PQ Domains
+
+* `GET /api/v1/info` advertises `"diegetic_portals"`, `"party_travel"`, `"open_reachability"`, and `"cek_visit"`.
+* **Alembic Head (Phase 14):** `0025_phase14_portals_reachability` (`portal_bindings`, `user_contact_cards` storing SHA-384 `intro_token_hash` only, `users.inbound_reachability` default `"peered_servers"`, `channels.federation_access` expanded to `local_only | federated_public | federated_allowlist | peered_only | open_guests`).
+* **Domains:**
+  * `PARTY_WHISPER_AAD_PREFIX = b"campfire-party-whisper-v1|"` (`prefix + lower(channel_id) + "|" + lower(party_id) + "|" + str(party_epoch) + "|" + lower(sender_device_id) + "|" + lower(recipient_device_id)`)
+  * `PARTY_WHISPER_SIG_DOMAIN = b"campfire-party-whisper-sig-v1|"`
+  * `VISIT_KEY_AAD_PREFIX = b"campfire-visit-key-v1|"` (`prefix + lower(channel_id) + "|" + str(visit_epoch) + "|" + lower(sender_device_id) + "|" + lower(recipient_device_id)`)
+  * `VISIT_KEY_SIG_DOMAIN = b"campfire-visit-key-sig-v1|"`
+  * `WELL_KNOWN_SIG_DOMAIN = b"campfire-well-known-sig-v1|"` (REQUIRED when apex `/.well-known/campfire-server` delegates `api_base_url` to a subdomain).
+* **Contact Card URI:** `campfire://contact/<user@domain>?fp=<96-hex-sha384>&intro=<urlsafe-token>` (strict parameter validation; no duplicates, extras, or `..`).
+
+### 18.2 Portals, Party Travel, Reachability & `CEK_visit`
+
+* **Portals (`portal_updated`):** `GET /api/v1/channels/{id}/portals`, `PUT`/`DELETE /api/v1/admin/channels/{id}/portals/{portal_id}` (exact `portal_id` case preserved; hydrated in `room_snapshot` as `"portals"` with live `warmth_status: "warm"|"full"|"offline"`, `occupant_count`, `max_occupants`, `open_seats`; unlisted remote rooms report `"offline"`).
+* **Party Travel (`party_updated`, `party_whisper_envelope`):** `POST /api/v1/channels/{id}/party/{gather,join,leave,depart,return-home}`, signed S2S `POST /api/v1/federation/party/reserve` (atomic all-or-nothing reservation reusing `can_guest_access_channel` + pending RAM reservation counting + `DEFAULT_OPEN_GUESTS_MAX_CONCURRENT = 6`), `POST`/`GET /api/v1/channels/{id}/party/whisper-envelopes` (`send_to_user(..., device_id=...)`). `return-home` requires staff or party membership (leader/staff for full revoke, self-only for non-leader) and advances `visit_epoch` only when grants are revoked.
+* **WebFinger & Delegation:** `GET /.well-known/webfinger?resource=acct:<user>@<domain>` (RFC 7033 JRD, bots excluded). Delegated subdomain `api_base_url` (`api_host.endswith("." + domain)`) accepted across Server, Nexus, SDKs, Godot, and Web.
+* **Reachability & Contact Cards:** `PUT /api/v1/users/me/reachability`, `GET`/`POST`/`DELETE /api/v1/users/me/contact-cards`. S2S friend `action="accept"` requires an existing `pending_out` edge; DM reachability fails closed.
+* **`open_guests` & `CEK_visit` (`visit_key_available`):** `PUT /api/v1/admin/channels/{id}/federation-access` (narrowing revokes unpeered guests), `POST`/`GET /api/v1/channels/{id}/visit-keys` (non-guest sender, channel-member/guest/occupant recipients only, epoch `floor` or `floor+1`).
+* **Hardening & Scale:** 15s local Server Card cache (invalidated on peer/channel changes; bypassed by `checkin_to_nexus`), `asyncio.Semaphore(16)` concurrent gossip, DNS-pinned SMTP SSRF guard (`resolve_dns=True` + `_PinnedSMTP`/`_PinnedSMTPSSL`), `Caddyfile` `trusted_proxies` notes, Nexus IPv6 `/64` daily quotas (`max_keys=65536`), and `limit <= 500` directory pagination.
+
+---
+
+## 19. Phase 14.5 — Post-Quantum Per-Message Forward Secrecy & Self-Healing DM Ratchets
+
+### 19.1 Capabilities & Migration `0026`
+
+* `GET /api/v1/info` advertises `"pq_megolm_ratchet"`, `"pqxdh_spqr_dm"`, and `"disappearing_messages"`.
+* **Alembic Head:** `0026_phase145_ratchet_prekeys_ttl` (`user_prekey_bundles`, `user_one_time_prekeys` unique `(device_id, opk_id)`, `messages.{chain_index, ratchet_header_json, expires_at}`, `{channels, dm_threads}.disappearing_ttl_seconds` `NULL` or `300..2592000`).
+
+### 19.2 Normative Ratchet Domains (`vectors/pqc_ratchet_v1_vectors.json`)
+
+* **PQ-Megolm Per-Sender Symmetric Hash Ratchet:**
+  * `SENDER_CHAIN_INIT_PREFIX = b"campfire-sender-chain-v1|"` -> `ChainKey_0 = HKDF-SHA384(ikm=cek, salt=b"", info=prefix + lower(channel_id) + "|" + str(epoch) + "|" + lower(sender_device_id), len=32)`.
+  * `MSG_RATCHET_STEP_INFO = b"campfire-msg-ratchet-v1"` -> `HKDF-SHA384(chain_key_n, "", info, 64)` = `(next_chain_key, message_key_n)`.
+  * `MSG_RATCHET_AAD_PREFIX = b"campfire-msg-ratchet-aad-v1|"` -> `prefix + lower(channel_id) + "|" + lower(obj_uuid) + "|" + lower(author_id) + "|" + str(epoch) + "|" + lower(sender_device_id) + "|" + str(chain_index) + "|" + lower(reply_to_id)`.
+  * `MAX_SKIPPED_CHAIN_KEYS = 256`; atomic post-AEAD commit; immediate `OPENSSL_cleanse` / `.fill(0)` wiping.
+* **`PQXDH` Prekeys & Sparse `ML-KEM-768` Double Ratchet (`SPQR`):**
+  * `PREKEY_SIG_DOMAIN = b"campfire-prekey-sig-v1|"` -> signs `lower(device_id) + "|" + str(signed_prekey_id) + "|" + spk_x25519_pub + spk_mlkem_pub`.
+  * `PQXDH_SALT = b"campfire-pqxdh-v1"` -> `SK = HKDF-SHA384(dh_ek_spk || dh_ik_spk || kem_ss_spk [|| dh_ek_opk || kem_ss_opk], salt, info=lower(dm_id) + "|" + lower(init_device_id) + "|" + lower(resp_device_id), 32)`.
+  * `SPQR_DH_RATCHET_INFO = b"campfire-dm-dh-ratchet-v1"`, `SPQR_PQ_RATCHET_INFO = b"campfire-dm-pq-ratchet-v1"` (every `SPQR_KEM_INTERVAL = 16` turns or manual Re-Key; retains 1 previous `local_pq_priv` for in-flight `pq_ct`), `SPQR_CHAIN_STEP_INFO = b"campfire-dm-chain-v1"`.
+  * Constant-time all-zero X25519 shared-secret rejection across C++, Python, TS, GDScript, and Web JS.
+
+### 19.3 Prekey, Retention & Disappearing Reaper Endpoints
+
+* `POST /api/v1/keys/prekeys` (upload SPK `1..2147483647` + up to 100 OPKs; rejects all-zero X25519 pubkeys; verifies `PREKEY_SIG_DOMAIN`).
+* `GET /api/v1/keys/prekeys/me/count`
+* `GET /api/v1/keys/prekeys/{user_id}` (non-guest, non-bot; atomically consumes at most 1 OPK per active device via `FOR UPDATE SKIP LOCKED` on PostgreSQL; excludes blocked users).
+* `GET /api/v1/federation/users/{handle}/prekeys?requester=<user@origin>` (signed S2S; mandatory `requester`, per-origin/per-target rate limits, block check).
+* `PUT /api/v1/channels/{id}/retention` & `PUT /api/v1/dms/{id}/retention` (`{"disappearing_ttl_seconds": int | null}` — `null` or `300..2592000`; broadcasts WS `retention_updated` with `{channel_id, disappearing_ttl_seconds, actor_user_id}`).
+* Channel & DM GET/LIST responses include `disappearing_ttl_seconds`. Inbound federated `dm_deliver` validates/persists `chain_index`, `ratchet_header_json`, and local `expires_at`. `edit_message()` rejects expired-but-unreaped rows (`404`).
+* Periodic `reap_expired_messages()` hard-deletes expired message/dependent rows, unlinks `.enc` blobs via `safe_unlink_upload() -> bool`, and broadcasts WS `messages_expired`. Clients shred expired decrypted rows from `CampfireLocalIndex` (`PRAGMA secure_delete = ON` + FTS5 `'optimize'`) and Web `EncryptedCache` + `VirtualMessageList.nodeCache`.

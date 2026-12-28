@@ -74,6 +74,8 @@ MIN_DISAPPEARING_TTL_SECONDS: Final[int] = 300
 MAX_DISAPPEARING_TTL_SECONDS: Final[int] = 2_592_000
 MAX_OPKS_PER_UPLOAD: Final[int] = 100
 MAX_OPKS_PER_DEVICE: Final[int] = 500
+_MAX_INT32_KEY_ID: Final[int] = 2_147_483_647
+_ZERO_X25519_PUB: Final[bytes] = b"\x00" * X25519_PUB_LEN
 _REAPER_BATCH_SIZE: Final[int] = 500
 _BLOCKED_DETAIL: Final[str] = "Action is not allowed for this user"
 
@@ -83,7 +85,7 @@ class OneTimePrekeyInput(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    opk_id: Annotated[int, Field(ge=1)]
+    opk_id: Annotated[int, Field(ge=1, le=_MAX_INT32_KEY_ID)]
     opk_x25519_pub_b64: str
     opk_mlkem_pub_b64: str
 
@@ -94,7 +96,7 @@ class UploadPrekeysRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     device_id: UUID
-    signed_prekey_id: Annotated[int, Field(ge=1)]
+    signed_prekey_id: Annotated[int, Field(ge=1, le=_MAX_INT32_KEY_ID)]
     spk_x25519_pub_b64: str
     spk_mlkem_pub_b64: str
     spk_sig_b64: str
@@ -311,6 +313,11 @@ async def upload_prekeys(
         field_name="spk_x25519_pub_b64",
         exact_len=X25519_PUB_LEN,
     )
+    if spk_x25519_pub == _ZERO_X25519_PUB:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="spk_x25519_pub_b64 must not be all-zero",
+        )
     spk_mlkem_pub = decode_b64_bytes(
         payload.spk_mlkem_pub_b64,
         field_name="spk_mlkem_pub_b64",
@@ -330,6 +337,11 @@ async def upload_prekeys(
             field_name="opk_x25519_pub_b64",
             exact_len=X25519_PUB_LEN,
         )
+        if opk_x25519 == _ZERO_X25519_PUB:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="opk_x25519_pub_b64 must not be all-zero",
+            )
         opk_mlkem = decode_b64_bytes(
             item.opk_mlkem_pub_b64,
             field_name="opk_mlkem_pub_b64",
@@ -491,6 +503,8 @@ async def claim_user_prekeys(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> PrekeyBundlesResponse:
     """Claim prekey bundles for ``user_id``'s active devices, consuming 1 OPK per device."""
+    ensure_not_guest(auth)
+    ensure_not_bot(auth)
     check_rate_limit(
         request,
         "prekeys_claim",
@@ -527,11 +541,36 @@ async def s2s_claim_user_prekeys(
 ) -> PrekeyBundlesResponse:
     """Signed S2S endpoint returning prekey bundles for a local active non-bot user."""
     verified = await verify_s2s_request(request, db, require_peered=False)
+    check_rate_limit(
+        request,
+        "s2s_prekeys_claim_origin",
+        limit=60,
+        window_seconds=60,
+        extra_key=verified.origin_domain,
+    )
     allowed, deny_reason = await check_dm_domain_allowed(db, verified.origin_domain)
     if not allowed:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=deny_reason or "federation_denied",
+        )
+
+    if requester is None or not requester.strip():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="requester query parameter is required",
+        )
+    req_handle = requester.strip().lower()
+    req_username, req_sep, req_domain = req_handle.partition("@")
+    if (
+        not req_sep
+        or not req_username
+        or "@" in req_domain
+        or req_domain != verified.origin_domain
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Requester handle does not match origin domain",
         )
 
     local_domain = request.app.state.settings.home_domain.strip().lower()
@@ -562,44 +601,44 @@ async def s2s_claim_user_prekeys(
             detail="User not found",
         )
 
-    if requester is not None:
-        req_handle = requester.strip().lower()
-        if not req_handle.endswith(f"@{verified.origin_domain}"):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Requester handle does not match origin domain",
+    check_rate_limit(
+        request,
+        "s2s_prekeys_claim_target",
+        limit=30,
+        window_seconds=60,
+        extra_key=str(target.id),
+    )
+
+    direct_block = (
+        await db.execute(
+            select(Friendship.id)
+            .where(
+                Friendship.user_id == target.id,
+                Friendship.peer_handle == req_handle,
+                Friendship.status == "blocked",
             )
-        req_username = req_handle.split("@", 1)[0]
-        direct_block = (
-            await db.execute(
-                select(Friendship.id)
-                .where(
-                    Friendship.user_id == target.id,
-                    Friendship.peer_handle == req_handle,
-                    Friendship.status == "blocked",
-                )
-                .limit(1)
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if direct_block is not None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=_BLOCKED_DETAIL,
+        )
+    shadow = (
+        await db.execute(
+            select(User).where(
+                User.is_remote.is_(True),
+                User.remote_username == req_username,
+                User.home_domain == verified.origin_domain,
             )
-        ).scalar_one_or_none()
-        if direct_block is not None:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail=_BLOCKED_DETAIL,
-            )
-        shadow = (
-            await db.execute(
-                select(User).where(
-                    User.is_remote.is_(True),
-                    User.remote_username == req_username,
-                    User.home_domain == verified.origin_domain,
-                )
-            )
-        ).scalar_one_or_none()
-        if shadow is not None and await is_pair_blocked(db, target.id, shadow.id):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail=_BLOCKED_DETAIL,
-            )
+        )
+    ).scalar_one_or_none()
+    if shadow is not None and await is_pair_blocked(db, target.id, shadow.id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=_BLOCKED_DETAIL,
+        )
 
     bundles = await _claim_user_prekey_bundles(db, target.id)
     await db.commit()
@@ -790,8 +829,8 @@ async def reap_expired_messages(
 
         if uploads_dir is not None:
             for stored_path in paths_to_unlink:
-                await asyncio.to_thread(safe_unlink_upload, uploads_dir, stored_path)
-                total_blobs_unlinked += 1
+                if await asyncio.to_thread(safe_unlink_upload, uploads_dir, stored_path):
+                    total_blobs_unlinked += 1
 
         if ws_hub is not None:
             for ch_id, mids in per_channel_msgs.items():

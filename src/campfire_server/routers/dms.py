@@ -131,6 +131,7 @@ class DmThreadPublic(BaseModel):
     peer: DmPeerSummary | None = None
     participants: list[DmPeerSummary] = Field(default_factory=list)
     current_key_epoch: int
+    disappearing_ttl_seconds: int | None = None
     unread_count: int = 0
     muted: bool = False
     last_message_at: datetime | None = None
@@ -291,6 +292,11 @@ async def _load_dm_summaries_for_users(
 
     channel_seq = int(channel.last_message_seq)
     current_epoch = int(channel.current_key_epoch)
+    disappearing_ttl_seconds = (
+        channel.disappearing_ttl_seconds
+        if channel.disappearing_ttl_seconds is not None
+        else dm_thread.disappearing_ttl_seconds
+    )
     is_group = bool(dm_thread.is_group)
     owner_id = dm_thread.owner_id
     name_ct_b64 = (
@@ -325,6 +331,7 @@ async def _load_dm_summaries_for_users(
             peer=peer_summary,
             participants=participants,
             current_key_epoch=current_epoch,
+            disappearing_ttl_seconds=disappearing_ttl_seconds,
             unread_count=compute_unread_count(channel_seq, rs),
             muted=rs.muted if rs is not None else False,
             last_message_at=last_msg_at,
@@ -362,6 +369,8 @@ async def list_dms(
                 Channel.current_key_epoch,
                 Channel.last_message_seq,
                 Channel.created_at,
+                Channel.disappearing_ttl_seconds,
+                DmThread.disappearing_ttl_seconds,
             )
             .join(DmParticipant, DmParticipant.dm_thread_id == DmThread.id)
             .join(Channel, Channel.id == DmThread.id)
@@ -419,7 +428,18 @@ async def list_dms(
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
     items: list[tuple[datetime, DmThreadPublic]] = []
     for dm_id in dm_ids:
-        _, is_group, owner_id, name_ct, name_nonce, epoch, last_seq, created_at = meta_by_dm[dm_id]
+        (
+            _,
+            is_group,
+            owner_id,
+            name_ct,
+            name_nonce,
+            epoch,
+            last_seq,
+            created_at,
+            ch_ttl,
+            dm_ttl,
+        ) = meta_by_dm[dm_id]
         member_users = members_by_dm.get(dm_id, [])
         other_users = [u for u in member_users if u.id != auth.user.id]
         if not is_group and not other_users:
@@ -446,6 +466,7 @@ async def list_dms(
             peer=peer_summary,
             participants=participants,
             current_key_epoch=int(epoch),
+            disappearing_ttl_seconds=ch_ttl if ch_ttl is not None else dm_ttl,
             unread_count=compute_unread_count(int(last_seq), rs),
             muted=rs.muted if rs is not None else False,
             last_message_at=last_msg_at,
