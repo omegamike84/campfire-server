@@ -145,6 +145,7 @@ class Settings(BaseSettings):
     # Wave H1 safety feature flags (disabled until client live sync / ratchets ship)
     enable_treekem_v2: bool = Field(default=False)
     enable_deniable_dm_v1: bool = Field(default=False)
+    require_ratchet_for_deniable_dm: bool = Field(default=True)
 
     @field_validator("default_campfire_scene_id")
     @classmethod

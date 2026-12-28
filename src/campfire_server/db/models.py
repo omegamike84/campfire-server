@@ -612,8 +612,18 @@ class Message(Base):
             postgresql_where=text("deleted_at IS NULL"),
             sqlite_where=text("deleted_at IS NULL"),
         ),
-        Index("ix_messages_expires_at", "expires_at"),
-        Index("ix_messages_queue_expires_at", "queue_expires_at"),
+        Index(
+            "ix_messages_expires_at",
+            "expires_at",
+            postgresql_where=text("expires_at IS NOT NULL"),
+            sqlite_where=text("expires_at IS NOT NULL"),
+        ),
+        Index(
+            "ix_messages_queue_expires_at",
+            "queue_expires_at",
+            postgresql_where=text("queue_expires_at IS NOT NULL"),
+            sqlite_where=text("queue_expires_at IS NOT NULL"),
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
@@ -1486,6 +1496,7 @@ class FederatedGuestGrant(Base):
         Index("ix_federated_guest_grants_channel_id", "channel_id"),
         Index("ix_federated_guest_grants_peer_domain", "peer_domain"),
         Index("ix_federated_guest_grants_peer_domain_expires_at", "peer_domain", "expires_at"),
+        Index("ix_federated_guest_grants_expires_at", "expires_at"),
     )
 
     user_id: Mapped[UUID] = mapped_column(
@@ -1734,6 +1745,7 @@ class HearthTrace(Base):
         CheckConstraint("expected_blob_bytes >= 0", name="expected_blob_bytes_non_negative"),
         Index("ix_hearth_traces_channel_id_expires_at", "channel_id", "expires_at"),
         Index("ix_hearth_traces_author_id", "author_id"),
+        Index("ix_hearth_traces_expires_at", "expires_at"),
     )
 
     id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
@@ -1866,7 +1878,12 @@ class UserOneTimePrekey(Base):
     __tablename__ = "user_one_time_prekeys"
     __table_args__ = (
         UniqueConstraint("device_id", "opk_id", name="uq_user_one_time_prekeys_device_opk"),
-        Index("ix_user_one_time_prekeys_device_id", "device_id"),
+        Index(
+            "ix_user_one_time_prekeys_device_created_opk",
+            "device_id",
+            "created_at",
+            "opk_id",
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
@@ -1968,6 +1985,12 @@ class ReplicationLogEntry(Base):
         ),
         Index("ix_replication_log_entries_entry_type", "entry_type"),
         Index("ix_replication_log_entries_entity_id", "entity_id"),
+        Index(
+            "ix_replication_log_entry_entity_seq",
+            "entry_type",
+            "entity_id",
+            text("seq DESC"),
+        ),
     )
 
     seq: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)

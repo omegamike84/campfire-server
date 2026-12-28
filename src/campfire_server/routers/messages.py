@@ -76,7 +76,7 @@ from campfire_server.security.deps import (
     get_db,
     require_role,
 )
-from campfire_server.security.rate_limit import check_rate_limit
+from campfire_server.security.rate_limit import check_rate_limit, check_weighted_rate_limit
 from campfire_server.security.server_secrets import encrypt_mod_log_note
 from campfire_server.security.tokens import b64_encode, decode_b64_bytes, ensure_utc
 from campfire_server.ws_hub import AppWsHub
@@ -86,6 +86,7 @@ logger = logging.getLogger("campfire_server.routers.messages")
 router = APIRouter(prefix="/api/v1/channels/{channel_id}/messages", tags=["messages"])
 
 _MAX_CIPHERTEXT_BYTES = 64 * 1024  # 64 KiB encrypted message envelope cap
+_MAX_MESSAGE_BYTES_PER_MINUTE = 1024 * 1024  # 1 MiB/min/user anti-stuffing byte budget
 _MAX_RATCHET_HEADER_BYTES = 4096
 _IMPORT_SIG_VERIFY_CONCURRENCY = 4
 _MIN_IMPORT_CREATED_AT = datetime(1990, 1, 1, tzinfo=UTC)
@@ -411,6 +412,14 @@ async def post_message(
         min_len=AES256GCM_TAG_LEN,
         max_len=_MAX_CIPHERTEXT_BYTES,
     )
+    check_weighted_rate_limit(
+        request,
+        "channel_message_bytes",
+        weight=len(ciphertext),
+        limit=_MAX_MESSAGE_BYTES_PER_MINUTE,
+        window_seconds=60,
+        extra_key=str(auth.user.id),
+    )
 
     ratchet_header_json: str | None = None
     if payload.ratchet_header is not None:
@@ -421,6 +430,7 @@ async def post_message(
                 detail="ratchet_header exceeds maximum serialized size (4096 bytes)",
             )
 
+    cfg: Settings = request.app.state.settings
     sender_sig: bytes | None = None
     if payload.sender_sig is None:
         if not (
@@ -432,6 +442,14 @@ async def post_message(
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail="sender_sig is required outside 1:1 direct messages",
+            )
+        if (
+            getattr(cfg, "require_ratchet_for_deniable_dm", True)
+            and payload.ratchet_header is None
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="ratchet_header is required for deniable 1:1 direct messages",
             )
     else:
         sender_sig = decode_b64_bytes(
@@ -1196,6 +1214,15 @@ async def edit_message(
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail="sender_sig is required outside 1:1 direct messages",
+            )
+        cfg: Settings = request.app.state.settings
+        if (
+            getattr(cfg, "require_ratchet_for_deniable_dm", True)
+            and msg.ratchet_header_json is None
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="ratchet_header is required for deniable 1:1 direct messages",
             )
     else:
         sender_sig = decode_b64_bytes(

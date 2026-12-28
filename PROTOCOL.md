@@ -1,10 +1,10 @@
-# Campfire Protocol Specification — v0.21 (Phase 16.5 — Signal-Grade 1:1 DM Privacy)
+# Campfire Protocol Specification — v0.22 (Phase 16.6 — Cutover Hardening, Indexes & Ratchet Enforcement)
 
-> **Status:** Draft v0.21 (Phase 16.5: `cf_pad_v1`, `deniable_dm_v1`, `dm_delete_on_delivery`)
+> **Status:** Draft v0.22 (Phase 16.6: `require_ratchet_for_deniable_dm`, `1 MiB/min` ciphertext byte budget, Alembic `0030`, `enable_treekem_v2` rollout)
 > **Suite Version:** `mlkem768-mldsa65-aes256gcm-v1`
 > **Transport Baseline:** TLS 1.3 with Post-Quantum Hybrid Key Exchange (`X25519MLKEM768`)
 
-This document defines the public wire contract between `campfire-server` and native clients (`campfire-client` or compatible third-party clients/bots) for Phase 0, Phase 1, Phase 2, Phase 3 Wave 1, Phase 5, Phase 5.1, Phase 5.5, Phase 6 Wave 1, Phase 7 Wave 1, Phase 8, Phase 9, Phase 9.1, Phase 9.8, Phase 10, Phase 11, Phase 12, Phase 13, Phase 14, Phase 14.5, Phase 15, Phase 16, and Phase 16.5. All byte layouts, domain-separation labels, and HTTP/WebSocket schemas in this spec are normative and verified by cross-language test vectors in `tests/vectors/pqc_v1_vectors.json`, `vectors/pqc_tabletop_v1_vectors.json`, `vectors/pqc_ratchet_v1_vectors.json`, `vectors/pqc_immortal_v1_vectors.json`, and `vectors/pqc_scale_v2_vectors.json`.
+This document defines the public wire contract between `campfire-server` and native clients (`campfire-client` or compatible third-party clients/bots) for Phase 0, Phase 1, Phase 2, Phase 3 Wave 1, Phase 5, Phase 5.1, Phase 5.5, Phase 6 Wave 1, Phase 7 Wave 1, Phase 8, Phase 9, Phase 9.1, Phase 9.8, Phase 10, Phase 11, Phase 12, Phase 13, Phase 14, Phase 14.5, Phase 15, Phase 16, Phase 16.5, and Phase 16.6. All byte layouts, domain-separation labels, and HTTP/WebSocket schemas in this spec are normative and verified by cross-language test vectors in `tests/vectors/pqc_v1_vectors.json`, `vectors/pqc_tabletop_v1_vectors.json`, `vectors/pqc_ratchet_v1_vectors.json`, `vectors/pqc_immortal_v1_vectors.json`, and `vectors/pqc_scale_v2_vectors.json`.
 
 ---
 
@@ -1901,4 +1901,30 @@ Normative cross-language vectors live in `campfire-sdk/vectors/pqc_privacy_v1_ve
 * **Queue Expiry Reaper:** `reap_expired_messages()` runs a separate pass for `queue_expires_at <= now`, hard-deleting rows + blobs and emitting WS **`dm_server_purged`** (NEVER `messages_expired`), reported as `queue_messages_purged`.
 * **Hearth Keeper Exclusion:** `POST /api/v1/keeper/snapshot` omits all messages (and tombstones) belonging to `delete_on_delivery` DMs or with `queue_expires_at IS NOT NULL`, as well as their `Attachment` `blob_manifest` and `Poll` `poll_ciphertext` entries.
 * **Repitch Validation:** `POST /api/v1/admin/community/repitch` rejects non-null `sender_sig` values that are empty, non-string, invalid base64, or decode to any length other than `HYBRID_SIG_LEN` (`422`).
+
+---
+
+## 23. Phase 16.6 — Cutover Hardening, Indexes & Byte-Rate Limiting
+
+### 23.1 Alembic Head `0030_phase166_indexes_and_cutover`
+
+* Adds composite index `ix_replication_log_entry_entity_seq` on `replication_log_entries (entry_type, entity_id, seq DESC)`.
+* Adds composite FIFO claim index `ix_user_one_time_prekeys_device_created_opk` on `user_one_time_prekeys (device_id, created_at, opk_id)` and drops redundant `ix_user_one_time_prekeys_device_id`.
+* Adds standalone `expires_at` reaper indexes: `ix_federated_guest_grants_expires_at` and `ix_hearth_traces_expires_at`.
+* Converts `ix_messages_expires_at` and `ix_messages_queue_expires_at` to partial indexes (`WHERE expires_at IS NOT NULL` / `WHERE queue_expires_at IS NOT NULL` on both PostgreSQL and SQLite).
+
+### 23.2 Single-Roundtrip `PostgresRateLimiter`
+
+* On PostgreSQL, `PostgresRateLimiter.acheck()` executes a single atomic `INSERT ... ON CONFLICT (bucket_key) DO UPDATE ... RETURNING hit_count, expires_at` statement (avoiding multi-roundtrip SELECT+CAS contention and capping stored `hit_count` against flood overflow). SQLite test harnesses retain the optimistic CAS fallback.
+
+### 23.3 Per-User Message Ciphertext Byte-Rate Limit
+
+* `POST /api/v1/channels/{channel_id}/messages` enforces a weighted sliding-window budget of **`1_048_576` bytes (`1 MiB`) per minute per authenticated user** across decoded message ciphertexts, returning `429 Too Many Requests` with `Retry-After` to deter `64 KiB` `cf_pad_v1` bucket stuffing.
+
+### 23.4 Feature-Flag Rollout & Strict Ratchet Binding
+
+* `CAMPFIRE_ENABLE_TREEKEM_V2` (default `false`): gates both `"treekem_v2"` advertisement in `GET /api/v1/info` and `POST /api/v1/channels/{channel_id}/keys/tree/commit` (`403` when disabled) until clients complete live `treekem_commit` sync rollout.
+* `CAMPFIRE_ENABLE_DENIABLE_DM_V1` (default `false`): gates `"deniable_dm_v1"` advertisement in `GET /api/v1/info`.
+* `CAMPFIRE_REQUIRE_RATCHET_FOR_DENIABLE_DM` (default `true`): when enabled, accepting `sender_sig: null` on a 1:1 DM `default` message (local POST, edit, or federated S2S `dm/deliver`) requires a non-null `ratchet_header` (`422` otherwise) so deniable messages are always bound to an active `PQXDH + SPQR` ratchet session rather than static CEKs.
+
 

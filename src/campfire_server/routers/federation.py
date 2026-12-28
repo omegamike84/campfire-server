@@ -1146,6 +1146,16 @@ async def s2s_deliver_dm(
             )
         ratchet_header = raw_ratchet_header
 
+    if (
+        sender_sig is None
+        and getattr(cfg, "require_ratchet_for_deniable_dm", True)
+        and ratchet_header is None
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="ratchet_header is required for deniable 1:1 direct messages",
+        )
+
     sender_key = (
         await db.execute(
             select(UserIdentityKey).where(

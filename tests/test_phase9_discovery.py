@@ -334,7 +334,7 @@ def test_alembic_0017_single_head_upgrade_and_downgrade(tmp_path: Path) -> None:
 
     script = ScriptDirectory.from_config(alembic_cfg)
     heads = script.get_heads()
-    assert heads == ["0029_phase165_deniable_dm_queue"]
+    assert heads == ["0030_phase166_indexes_and_cutover"]
 
     command.upgrade(alembic_cfg, "0016_phase8_federation")
     command.upgrade(alembic_cfg, "0017_phase9_discovery")

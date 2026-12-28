@@ -8,7 +8,7 @@ import time
 from typing import Any
 
 from fastapi import HTTPException, status
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -16,11 +16,35 @@ from campfire_server.db.models import DistributedRateLimit
 
 _MAX_CAS_RETRIES = 12
 
+_PG_UPSERT_RATE_LIMIT_SQL = text(
+    """
+    INSERT INTO distributed_rate_limits (bucket_key, window_start, hit_count, expires_at)
+    VALUES (:key, :now, 1, :new_expires)
+    ON CONFLICT (bucket_key) DO UPDATE SET
+        window_start = CASE
+            WHEN distributed_rate_limits.expires_at <= :now THEN :now
+            ELSE distributed_rate_limits.window_start
+        END,
+        hit_count = CASE
+            WHEN distributed_rate_limits.expires_at <= :now THEN 1
+            WHEN distributed_rate_limits.hit_count > :limit
+                THEN distributed_rate_limits.hit_count
+            ELSE distributed_rate_limits.hit_count + 1
+        END,
+        expires_at = CASE
+            WHEN distributed_rate_limits.expires_at <= :now THEN :new_expires
+            ELSE distributed_rate_limits.expires_at
+        END
+    RETURNING hit_count, expires_at
+    """
+)
+
 
 class PostgresRateLimiter:
     """Atomic shared-window rate limiter persisted in ``distributed_rate_limits``.
 
-    Works across multiple Uvicorn workers on PostgreSQL and SQLite test harnesses.
+    Uses a single-roundtrip ``INSERT ... ON CONFLICT DO UPDATE ... RETURNING``
+    on PostgreSQL, with an atomic CAS fallback on SQLite test harnesses.
     """
 
     def __init__(
@@ -39,6 +63,33 @@ class PostgresRateLimiter:
         now = time.time()
         new_expires = now + float(window_seconds)
 
+        # Single-roundtrip PostgreSQL fast path.
+        async with self._session_factory() as db:
+            bind = db.get_bind() if hasattr(db, "get_bind") else None
+            if bind is not None and bind.dialect.name == "postgresql":
+                row = (
+                    await db.execute(
+                        _PG_UPSERT_RATE_LIMIT_SQL,
+                        {
+                            "key": key,
+                            "now": now,
+                            "new_expires": new_expires,
+                            "limit": limit,
+                        },
+                    )
+                ).first()
+                if row is not None and int(row[0]) > limit:
+                    retry_after = max(1, math.ceil(float(row[1]) - now))
+                    await db.rollback()
+                    raise HTTPException(
+                        status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                        detail="Rate limit exceeded; please retry shortly",
+                        headers={"Retry-After": str(retry_after)},
+                    )
+                await db.commit()
+                return
+
+        # SQLite / non-PostgreSQL fallback using optimistic CAS loop.
         for attempt in range(self._max_retries):
             async with self._session_factory() as db:
                 row = (

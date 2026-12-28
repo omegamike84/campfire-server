@@ -334,6 +334,7 @@ def _make_unsigned_msg_payload(
     message_type: str = "default",
     ciphertext: bytes = b"ciphertext-body-0123456789abcdef",
     attachment_ids: list[str] | None = None,
+    include_ratchet: bool = True,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "id": msg_id or str(uuid4()),
@@ -344,6 +345,8 @@ def _make_unsigned_msg_payload(
         "ciphertext": _b64(ciphertext),
         "sender_sig": None,
     }
+    if include_ratchet:
+        payload["ratchet_header"] = {"dh_pub": _b64(os.urandom(32)), "pn": 0, "n": 1}
     if attachment_ids is not None:
         payload["attachment_ids"] = attachment_ids
     return payload
@@ -485,7 +488,7 @@ def test_alembic_0029_upgrade_downgrade_and_constraints(tmp_path: Path) -> None:
     cfg.set_main_option("sqlalchemy.url", f"sqlite:///{db_file}")
 
     script = ScriptDirectory.from_config(cfg)
-    assert script.get_current_head() == "0029_phase165_deniable_dm_queue"
+    assert script.get_current_head() == "0030_phase166_indexes_and_cutover"
 
     command.upgrade(cfg, "0028_phase16_merkle_treekem_scale")
     command.upgrade(cfg, "0029_phase165_deniable_dm_queue")
@@ -529,6 +532,84 @@ def test_alembic_0029_upgrade_downgrade_and_constraints(tmp_path: Path) -> None:
     eng2.dispose()
 
 
+def test_alembic_0030_indexes_upgrade_downgrade(tmp_path: Path) -> None:
+    db_file = tmp_path / "mig166.db"
+    cfg = AlembicConfig(str(_SERVER_ROOT / "alembic.ini"))
+    cfg.set_main_option("script_location", str(_SERVER_ROOT / "alembic"))
+    cfg.set_main_option("sqlalchemy.url", f"sqlite:///{db_file}")
+
+    command.upgrade(cfg, "0029_phase165_deniable_dm_queue")
+    command.upgrade(cfg, "0030_phase166_indexes_and_cutover")
+
+    eng = create_engine(f"sqlite:///{db_file}")
+    insp = inspect(eng)
+    rep_idxs = {i["name"] for i in insp.get_indexes("replication_log_entries")}
+    assert "ix_replication_log_entry_entity_seq" in rep_idxs
+    opk_idxs = {i["name"] for i in insp.get_indexes("user_one_time_prekeys")}
+    assert "ix_user_one_time_prekeys_device_created_opk" in opk_idxs
+    assert "ix_user_one_time_prekeys_device_id" not in opk_idxs
+    grant_idxs = {i["name"] for i in insp.get_indexes("federated_guest_grants")}
+    assert "ix_federated_guest_grants_expires_at" in grant_idxs
+    trace_idxs = {i["name"] for i in insp.get_indexes("hearth_traces")}
+    assert "ix_hearth_traces_expires_at" in trace_idxs
+    msg_idxs = {i["name"] for i in insp.get_indexes("messages")}
+    assert "ix_messages_expires_at" in msg_idxs
+    assert "ix_messages_queue_expires_at" in msg_idxs
+    eng.dispose()
+
+    command.downgrade(cfg, "0029_phase165_deniable_dm_queue")
+    eng_d = create_engine(f"sqlite:///{db_file}")
+    insp_d = inspect(eng_d)
+    assert "ix_user_one_time_prekeys_device_id" in {
+        i["name"] for i in insp_d.get_indexes("user_one_time_prekeys")
+    }
+    assert "ix_replication_log_entry_entity_seq" not in {
+        i["name"] for i in insp_d.get_indexes("replication_log_entries")
+    }
+    eng_d.dispose()
+
+    command.upgrade(cfg, "0030_phase166_indexes_and_cutover")
+
+
+def test_message_ciphertext_byte_rate_limit_1mib_per_minute(tmp_path: Path) -> None:
+    db = _SqliteTestDb(tmp_path / "byterl.db")
+    cfg = _make_settings(tmp_path)
+    app = create_app(
+        settings=cfg,
+        session_factory=db.session_factory,
+        livekit_service=_FakeLiveKitService(),
+    )
+    try:
+        with TestClient(app) as client:
+            alice = _register(client, db, "alice", role="owner")
+            bob = _register(client, db, "bob")
+            dm_id = _create_1on1_dm(client, db, alice, bob)
+            big_ct = os.urandom(64 * 1024)  # 64 KiB each; 16 == 1 MiB, 17th must 429
+            for _ in range(16):
+                r_ok = client.post(
+                    f"/api/v1/channels/{dm_id}/messages",
+                    headers=alice["headers"],
+                    json=_make_unsigned_msg_payload(
+                        device_id=alice["device_id"],
+                        ciphertext=big_ct,
+                    ),
+                )
+                assert r_ok.status_code == 201, r_ok.text
+
+            r_429 = client.post(
+                f"/api/v1/channels/{dm_id}/messages",
+                headers=alice["headers"],
+                json=_make_unsigned_msg_payload(
+                    device_id=alice["device_id"],
+                    ciphertext=big_ct,
+                ),
+            )
+            assert r_429.status_code == 429, r_429.text
+            assert "Retry-After" in r_429.headers
+    finally:
+        db.dispose()
+
+
 def test_info_capabilities_and_deniable_dm_rules(tmp_path: Path) -> None:
     db = _SqliteTestDb(tmp_path / "deniable.db")
     cfg = _make_settings(tmp_path)
@@ -566,6 +647,18 @@ def test_info_capabilities_and_deniable_dm_rules(tmp_path: Path) -> None:
             group_id = _seed_group_dm(
                 db, [alice["user_id"], bob["user_id"], carol["user_id"]], alice["user_id"]
             )
+
+            # Phase 16.6: require_ratchet_for_deniable_dm=True rejects null sig without ratchet.
+            assert cfg.require_ratchet_for_deniable_dm is True
+            r_no_ratchet = client.post(
+                f"/api/v1/channels/{dm_id}/messages",
+                headers=alice["headers"],
+                json=_make_unsigned_msg_payload(
+                    device_id=alice["device_id"],
+                    include_ratchet=False,
+                ),
+            )
+            assert r_no_ratchet.status_code == 422, r_no_ratchet.text
 
             # 1:1 DM accepts sender_sig=None on POST and emits null in WS message_created.
             unsigned_post = _make_unsigned_msg_payload(device_id=alice["device_id"])
@@ -1268,6 +1361,27 @@ def test_federated_deniable_dm_and_s2s_ack_flow(tmp_path: Path) -> None:
             assert r_bob_list.status_code == 200, r_bob_list.text
             bob_msg_entry = next(m for m in r_bob_list.json() if m["id"] == str(msg_id))
             assert bob_msg_entry["requires_delivery_ack"] is True
+
+            # Phase 16.6: S2S dm/deliver rejects null sender_sig without ratchet_header (422).
+            bad_noratchet = dict(fed_body)
+            bad_noratchet["id"] = str(uuid4())
+            bad_noratchet.pop("ratchet_header", None)
+            bad_noratchet_bytes = json.dumps(bad_noratchet).encode("utf-8")
+            bad_noratchet_hdrs = _sign_s2s(
+                app_a,
+                "hearth.example",
+                "ember.example",
+                "/api/v1/federation/dm/deliver",
+                bad_noratchet_bytes,
+            )
+            assert (
+                client_b.post(
+                    "/api/v1/federation/dm/deliver",
+                    content=bad_noratchet_bytes,
+                    headers=bad_noratchet_hdrs,
+                ).status_code
+                == 422
+            )
 
             # L1: Reject unknown message_type on S2S dm/deliver fail-closed (422).
             bad_type = dict(fed_body)

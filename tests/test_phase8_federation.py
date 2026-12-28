@@ -451,7 +451,7 @@ def test_alembic_upgrade_downgrade_phase8(tmp_path: Path) -> None:
 
     command.upgrade(cfg, "head")
     script = ScriptDirectory.from_config(cfg)
-    assert script.get_current_head() == "0029_phase165_deniable_dm_queue"
+    assert script.get_current_head() == "0030_phase166_indexes_and_cutover"
 
     eng = create_engine(f"sqlite:///{db_file}")
     try:
