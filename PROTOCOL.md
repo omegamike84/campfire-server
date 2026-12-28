@@ -1919,12 +1919,12 @@ Normative cross-language vectors live in `campfire-sdk/vectors/pqc_privacy_v1_ve
 
 ### 23.3 Per-User Message Ciphertext Byte-Rate Limit
 
-* `POST /api/v1/channels/{channel_id}/messages` enforces a weighted sliding-window budget of **`1_048_576` bytes (`1 MiB`) per minute per authenticated user** across decoded message ciphertexts, returning `429 Too Many Requests` with `Retry-After` to deter `64 KiB` `cf_pad_v1` bucket stuffing.
+* `POST /api/v1/channels/{channel_id}/messages` and `PATCH /api/v1/channels/{channel_id}/messages/{message_id}` enforce a weighted sliding-window budget of **`1_048_576` bytes (`1 MiB`) per minute per authenticated user** (keyed strictly by `user_id` without IP) across decoded message ciphertexts, returning `429 Too Many Requests` with `Retry-After` to deter `64 KiB` `cf_pad_v1` bucket stuffing.
 
 ### 23.4 Feature-Flag Rollout & Strict Ratchet Binding
 
-* `CAMPFIRE_ENABLE_TREEKEM_V2` (default `false`): gates both `"treekem_v2"` advertisement in `GET /api/v1/info` and `POST /api/v1/channels/{channel_id}/keys/tree/commit` (`403` when disabled) until clients complete live `treekem_commit` sync rollout.
-* `CAMPFIRE_ENABLE_DENIABLE_DM_V1` (default `false`): gates `"deniable_dm_v1"` advertisement in `GET /api/v1/info`.
-* `CAMPFIRE_REQUIRE_RATCHET_FOR_DENIABLE_DM` (default `true`): when enabled, accepting `sender_sig: null` on a 1:1 DM `default` message (local POST, edit, or federated S2S `dm/deliver`) requires a non-null `ratchet_header` (`422` otherwise) so deniable messages are always bound to an active `PQXDH + SPQR` ratchet session rather than static CEKs.
+* `CAMPFIRE_ENABLE_TREEKEM_V2` (default `true`): gates both `"treekem_v2"` advertisement in `GET /api/v1/info` and `POST /api/v1/channels/{channel_id}/keys/tree/commit` (`403` when disabled).
+* `CAMPFIRE_ENABLE_DENIABLE_DM_V1` (default `true`): gates `"deniable_dm_v1"` advertisement in `GET /api/v1/info` and unsigned `sender_sig: null` acceptance on local POST/edit and federated S2S `dm/deliver` (`403` when disabled).
+* `CAMPFIRE_REQUIRE_RATCHET_FOR_DENIABLE_DM` (default `true`): when enabled, accepting `sender_sig: null` on a 1:1 DM `default` message (local POST, edit, S2S `dm/deliver`, or `repitch_community`) requires a non-empty `ratchet_header` (`422` otherwise) so deniable messages are always bound to an active `PQXDH + SPQR` ratchet session rather than static CEKs.
 
 

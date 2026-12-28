@@ -142,7 +142,7 @@ class Settings(BaseSettings):
     redis_url: SecretStr | None = Field(default=None)
     worker_id: str = Field(default_factory=lambda: f"w-{secrets.token_hex(6)}")
 
-    # Wave H1 safety feature flags (disabled until client live sync / ratchets ship)
+    # Phase 16.6 cutover defaults (live client sync & SPQR ratchet binding verified)
     enable_treekem_v2: bool = Field(default=True)
     enable_deniable_dm_v1: bool = Field(default=True)
     require_ratchet_for_deniable_dm: bool = Field(default=True)

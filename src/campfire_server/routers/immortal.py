@@ -2098,6 +2098,13 @@ async def repitch_community(
                         status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                         detail="sender_sig is required outside 1:1 direct messages",
                     )
+                if getattr(cfg, "require_ratchet_for_deniable_dm", True):
+                    raw_rh = pjson.get("ratchet_header_json") or pjson.get("ratchet_header")
+                    if not raw_rh or str(raw_rh).strip() in ("", "{}", "null"):
+                        raise HTTPException(
+                            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                            detail="ratchet_header required for restored unsigned 1:1 DM",
+                        )
                 restored_sig: bytes | None = None
             else:
                 if not isinstance(raw_sig, str) or not raw_sig.strip():

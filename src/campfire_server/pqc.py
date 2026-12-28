@@ -32,6 +32,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Final
+from urllib.parse import urlsplit
 from uuid import UUID
 
 import argon2
@@ -2514,8 +2515,19 @@ def verify_migration_cert(
         return False, "reason_too_long"
     if not payload["new_domain"].strip() or not payload["old_domain"].strip():
         return False, "empty_domain"
-    if not payload["new_api_base_url"].strip():
+    raw_url = payload["new_api_base_url"].strip()
+    if not raw_url:
         return False, "empty_new_api_base_url"
+    parsed_mig = urlsplit(raw_url)
+    mig_host = (parsed_mig.hostname or "").strip().lower().rstrip(".")
+    new_dom = payload["new_domain"].strip().lower().rstrip(".")
+    is_loopback = mig_host in ("127.0.0.1", "localhost", "::1")
+    if parsed_mig.scheme != "https" and not (parsed_mig.scheme == "http" and is_loopback):
+        return False, "insecure_new_api_base_url"
+    if parsed_mig.username or parsed_mig.password or parsed_mig.query or parsed_mig.fragment:
+        return False, "invalid_new_api_base_url_components"
+    if not mig_host or (mig_host != new_dom and not mig_host.endswith(f".{new_dom}")):
+        return False, "new_api_base_url_host_mismatch"
 
     new_pub = _decode_strict_b64(payload["new_server_sig_pub"], HYBRID_SIG_PUB_LEN)
     if new_pub is None:

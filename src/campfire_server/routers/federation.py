@@ -1092,10 +1092,22 @@ async def s2s_deliver_dm(
     raw_sender_sig = body.get("sender_sig")
     sender_sig: bytes | None = None
     if raw_sender_sig is None:
+        if not getattr(cfg, "enable_deniable_dm_v1", True):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="deniable_dm_v1 is disabled on this server",
+            )
         if message_type != "default":
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail="sender_sig is required outside 1:1 default direct messages",
+            )
+        if getattr(cfg, "require_ratchet_for_deniable_dm", True) and (
+            not isinstance(body.get("ratchet_header"), dict) or not body.get("ratchet_header")
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="non-empty ratchet_header is required for deniable 1:1 direct messages",
             )
     else:
         if not isinstance(raw_sender_sig, str) or not raw_sender_sig.strip():

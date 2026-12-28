@@ -433,6 +433,11 @@ async def post_message(
     cfg: Settings = request.app.state.settings
     sender_sig: bytes | None = None
     if payload.sender_sig is None:
+        if not getattr(cfg, "enable_deniable_dm_v1", True):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="deniable_dm_v1 is disabled on this server",
+            )
         if not (
             is_dm_channel
             and dm_row is not None
@@ -443,13 +448,14 @@ async def post_message(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail="sender_sig is required outside 1:1 direct messages",
             )
-        if (
-            getattr(cfg, "require_ratchet_for_deniable_dm", True)
-            and payload.ratchet_header is None
+        if getattr(cfg, "require_ratchet_for_deniable_dm", True) and (
+            payload.ratchet_header is None
+            or not isinstance(payload.ratchet_header, dict)
+            or not payload.ratchet_header
         ):
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail="ratchet_header is required for deniable 1:1 direct messages",
+                detail="non-empty ratchet_header is required for deniable 1:1 direct messages",
             )
     else:
         sender_sig = decode_b64_bytes(
@@ -1200,8 +1206,22 @@ async def edit_message(
         min_len=AES256GCM_TAG_LEN,
         max_len=_MAX_CIPHERTEXT_BYTES,
     )
+    check_weighted_rate_limit(
+        request,
+        "channel_message_bytes",
+        weight=len(ciphertext),
+        limit=_MAX_MESSAGE_BYTES_PER_MINUTE,
+        window_seconds=60,
+        extra_key=str(auth.user.id),
+    )
     sender_sig: bytes | None = None
     if payload.sender_sig is None:
+        cfg: Settings = request.app.state.settings
+        if not getattr(cfg, "enable_deniable_dm_v1", True):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="deniable_dm_v1 is disabled on this server",
+            )
         edit_dm_row = (
             await db.get(DmThread, channel.id) if channel.type == "dm" else None
         )
@@ -1215,14 +1235,12 @@ async def edit_message(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail="sender_sig is required outside 1:1 direct messages",
             )
-        cfg: Settings = request.app.state.settings
-        if (
-            getattr(cfg, "require_ratchet_for_deniable_dm", True)
-            and msg.ratchet_header_json is None
+        if getattr(cfg, "require_ratchet_for_deniable_dm", True) and (
+            not msg.ratchet_header_json or msg.ratchet_header_json.strip() in ("", "{}", "null")
         ):
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail="ratchet_header is required for deniable 1:1 direct messages",
+                detail="non-empty ratchet_header is required for deniable 1:1 direct messages",
             )
     else:
         sender_sig = decode_b64_bytes(

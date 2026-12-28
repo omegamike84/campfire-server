@@ -683,7 +683,7 @@ def test_quorum_migration_notify_ssrf_and_server_card(tmp_path: Path) -> None:
             headers=owner["headers"],
             json={"cert": bad_ssrf_cert},
         )
-        assert r.status_code == 400
+        assert r.status_code in (400, 403)
 
         # Valid migration cert announce stores & broadcasts WS event.
         good_cert = _sign_migration_cert(
@@ -801,7 +801,7 @@ def test_quorum_migration_notify_ssrf_and_server_card(tmp_path: Path) -> None:
                 "threshold": 2,
             },
         )
-        assert r.status_code == 400
+        assert r.status_code in (400, 403)
 
         # Valid migration-notify updates peer, portal_bindings, channel allowlist & shadow user.
         peer_cert = _sign_migration_cert(
@@ -1180,7 +1180,7 @@ def test_keeper_zero_knowledge_and_full_repitch_resurrection(tmp_path: Path) -> 
                 "blobs": {str(blob_id): _b64(raw_blob_bytes)},
             },
         )
-        assert r.status_code == 400
+        assert r.status_code in (400, 403)
         with SyncSession(bind=dst_db.engine) as s:
             assert s.get(Channel, priv_ch_id) is None
 

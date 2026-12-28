@@ -225,13 +225,17 @@ def check_weighted_rate_limit(
     limit: int,
     window_seconds: float,
     extra_key: str | None = None,
+    include_ip: bool = False,
 ) -> None:
-    """Apply weighted sliding-window rate limit (e.g., ciphertext bytes/min/user)."""
+    """Apply weighted sliding-window rate limit (keyed strictly by ``extra_key`` when provided)."""
     limiter: SlidingWindowRateLimiter = getattr(
         request.app.state, "rate_limiter", _DEFAULT_LIMITER
     )
-    ip = get_client_ip(request)
-    key = f"{bucket}:{ip}" if extra_key is None else f"{bucket}:{ip}:{extra_key}"
+    if extra_key is not None and not include_ip:
+        key = f"{bucket}:{extra_key}"
+    else:
+        ip = get_client_ip(request)
+        key = f"{bucket}:{ip}" if extra_key is None else f"{bucket}:{ip}:{extra_key}"
     limiter.check_weighted(
         key,
         weight=weight,
