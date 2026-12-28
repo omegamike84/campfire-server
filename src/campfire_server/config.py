@@ -38,6 +38,8 @@ DEFAULT_CAPABILITIES: Final[list[str]] = [
     "hearth_rituals",
     "webpush_wakeup",
     "hearth_traces",
+    "immortal_quorum_v1",
+    "hearth_keeper_v1",
 ]
 
 # Known .env.example / development placeholders rejected when CAMPFIRE_DEV_MODE=false

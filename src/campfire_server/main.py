@@ -106,6 +106,7 @@ from campfire_server.routers import (
     federation,
     friends,
     hearth,
+    immortal,
     invites,
     jukebox,
     keys,
@@ -175,6 +176,10 @@ class ServerInfoResponse(BaseModel):
     ai_agents_enabled: bool = False
     has_server_icon: bool = False
     icon_sha256: str | None = None
+    community_id: str | None = None
+    quorum_threshold: int | None = None
+    quorum_seq: int = 0
+    latest_migration_cert: dict[str, Any] | None = None
 
 
 class HealthChecks(BaseModel):
@@ -968,6 +973,8 @@ def create_app(
             "pq_megolm_ratchet",
             "pqxdh_spqr_dm",
             "disappearing_messages",
+            "immortal_quorum_v1",
+            "hearth_keeper_v1",
         ):
             if cap not in caps:
                 caps.append(cap)
@@ -1030,6 +1037,12 @@ def create_app(
             ),
             has_server_icon=has_icon,
             icon_sha256=server_cfg.icon_sha256 if (server_cfg and has_icon) else None,
+            community_id=server_cfg.community_id if server_cfg is not None else None,
+            quorum_threshold=server_cfg.quorum_threshold if server_cfg is not None else None,
+            quorum_seq=int(server_cfg.quorum_seq or 0) if server_cfg is not None else 0,
+            latest_migration_cert=(
+                server_cfg.latest_migration_cert_json if server_cfg is not None else None
+            ),
         )
 
     @app.get("/api/v1/server-icon", tags=["discovery"])
@@ -1186,6 +1199,7 @@ def create_app(
     app.include_router(hearth.router)
     app.include_router(traces.router)
     app.include_router(portals_party.router)
+    app.include_router(immortal.router)
 
     if cfg.dev_mode:
 

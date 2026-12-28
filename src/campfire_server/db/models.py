@@ -122,6 +122,18 @@ class ServerSettings(Base):
         default="peered_only",
         server_default=text("'peered_only'"),
     )
+    # Phase 15: Immortal Communities M-of-N quorum root metadata
+    community_id: Mapped[str | None] = mapped_column(String(96), nullable=True, index=True)
+    quorum_threshold: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    quorum_seq: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    quorum_stewards_json: Mapped[list[dict[str, Any]]] = mapped_column(
+        _JSONB, nullable=False, default=list, server_default=text("'[]'")
+    )
+    latest_migration_cert_json: Mapped[dict[str, Any] | None] = mapped_column(
+        _JSONB, nullable=True
+    )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
@@ -1347,6 +1359,11 @@ class FederatedPeer(Base):
     max_concurrent_guests: Mapped[int] = mapped_column(
         Integer, nullable=False, default=4, server_default=text("4")
     )
+    # Phase 15: Immortal Communities peer pinning & monotonic migration sequence
+    community_id: Mapped[str | None] = mapped_column(String(96), nullable=True, index=True)
+    migration_seq: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
     created_by: Mapped[UUID | None] = mapped_column(
         _UUID, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )
@@ -1812,6 +1829,102 @@ class UserOneTimePrekey(Base):
     opk_id: Mapped[int] = mapped_column(Integer, nullable=False)
     opk_x25519_pub: Mapped[bytes] = mapped_column(LargeBinary(32), nullable=False)
     opk_mlkem_pub: Mapped[bytes] = mapped_column(LargeBinary(1184), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+
+
+# ---------------------------------------------------------------------------
+# Phase 15: Immortal Communities & Hearth Keeper Zero-Knowledge Backup Log
+# ---------------------------------------------------------------------------
+
+
+class CommunityMigrationCert(Base):
+    """Verified M-of-N PQ-signed ``DomainMigrationCertificate`` records."""
+
+    __tablename__ = "community_migration_certs"
+    __table_args__ = (
+        CheckConstraint("monotonic_seq >= 1", name="monotonic_seq_positive"),
+        UniqueConstraint(
+            "community_id",
+            "monotonic_seq",
+            name="uq_community_migration_certs_community_seq",
+        ),
+        Index("ix_community_migration_certs_community_id", "community_id"),
+    )
+
+    id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
+    community_id: Mapped[str] = mapped_column(String(96), nullable=False)
+    monotonic_seq: Mapped[int] = mapped_column(Integer, nullable=False)
+    old_domain: Mapped[str] = mapped_column(String(255), nullable=False)
+    new_domain: Mapped[str] = mapped_column(String(255), nullable=False)
+    new_api_base_url: Mapped[str] = mapped_column(String(512), nullable=False)
+    new_server_sig_fp: Mapped[str] = mapped_column(String(96), nullable=False)
+    cert_json: Mapped[dict[str, Any]] = mapped_column(_JSONB, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+
+
+class HearthKeeper(Base):
+    """Registered volunteer peer replicating opaque ciphertexts & encrypted blobs."""
+
+    __tablename__ = "hearth_keepers"
+    __table_args__ = (
+        CheckConstraint(
+            "quota_bytes >= 1073741824 AND quota_bytes <= 53687091200",
+            name="quota_bytes_bounds",
+        ),
+        CheckConstraint("last_synced_seq >= 0", name="last_synced_seq_non_negative"),
+    )
+
+    id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
+    user_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, unique=True
+    )
+    device_id: Mapped[UUID] = mapped_column(_UUID, nullable=False)
+    quota_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    last_synced_seq: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=text("true")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=_utcnow,
+        onupdate=_utcnow,
+        server_default=func.now(),
+    )
+
+
+class ReplicationLogEntry(Base):
+    """Append-only hash-chained zero-plaintext replication log entry."""
+
+    __tablename__ = "replication_log_entries"
+    __table_args__ = (
+        CheckConstraint(
+            "entry_type IN ("
+            "'channel_state','identity_key','cek_envelope','message_ciphertext',"
+            "'message_tombstone','blob_manifest','poll_ciphertext','trace_ciphertext'"
+            ")",
+            name="entry_type_valid",
+        ),
+        Index("ix_replication_log_entries_entry_type", "entry_type"),
+        Index("ix_replication_log_entries_entity_id", "entity_id"),
+    )
+
+    seq: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    prev_entry_hash: Mapped[str] = mapped_column(String(96), nullable=False)
+    entry_hash: Mapped[str] = mapped_column(String(96), nullable=False, unique=True)
+    entry_type: Mapped[str] = mapped_column(String(48), nullable=False)
+    entity_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    payload_json: Mapped[dict[str, Any]] = mapped_column(_JSONB, nullable=False)
+    server_sig: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
     )

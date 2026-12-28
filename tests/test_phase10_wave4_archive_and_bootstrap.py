@@ -358,7 +358,7 @@ def test_alembic_0023_single_head_and_roundtrip(tmp_path: Path) -> None:
     alembic_cfg = AlembicConfig(str(_SERVER_ROOT / "alembic.ini"))
     alembic_cfg.set_main_option("script_location", str(_SERVER_ROOT / "alembic"))
     script = ScriptDirectory.from_config(alembic_cfg)
-    assert script.get_heads() == ["0026_phase145_ratchet_prekeys_ttl"]
+    assert script.get_heads() == ["0027_phase15_immortal_hearth_keeper"]
 
     db_path = tmp_path / "mig_0023.db"
     db_url = f"sqlite:///{db_path}"

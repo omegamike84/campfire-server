@@ -367,6 +367,8 @@ async def build_and_sign_server_card(
         "issued_at": _format_utc_iso(ref_now),
         "expires_at": _format_utc_iso(ref_now + timedelta(seconds=bounded_ttl)),
     }
+    if server_cfg.community_id:
+        card["community_id"] = server_cfg.community_id.strip().lower()
 
     canonical_bytes = canonical_json_compact(card).encode("utf-8")
     sig_bytes = await sig_sign_async(
@@ -499,6 +501,12 @@ async def verify_server_card_envelope(
 
     _validate_listed_rooms(card.get("listed_rooms"))
     _validate_linked_portals(card.get("linked_portals"))
+
+    community_id = card.get("community_id")
+    if community_id is not None and (
+        not isinstance(community_id, str) or not _HEX_SHA384_LOWER_RE.fullmatch(community_id)
+    ):
+        raise ServerCardValidationError("community_id must be 96 lowercase hex chars")
 
     pub_b64 = card.get("server_sig_public_key")
     if not isinstance(pub_b64, str) or not pub_b64.strip():

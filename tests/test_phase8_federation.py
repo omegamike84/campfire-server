@@ -451,7 +451,7 @@ def test_alembic_upgrade_downgrade_phase8(tmp_path: Path) -> None:
 
     command.upgrade(cfg, "head")
     script = ScriptDirectory.from_config(cfg)
-    assert script.get_current_head() == "0026_phase145_ratchet_prekeys_ttl"
+    assert script.get_current_head() == "0027_phase15_immortal_hearth_keeper"
 
     eng = create_engine(f"sqlite:///{db_file}")
     try:

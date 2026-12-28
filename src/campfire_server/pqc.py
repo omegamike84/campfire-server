@@ -16,6 +16,7 @@ No custom cryptographic primitives are implemented here.
 from __future__ import annotations
 
 import asyncio
+import base64
 import ctypes
 import ctypes.util
 import functools
@@ -162,6 +163,35 @@ SPQR_DH_RATCHET_INFO: Final[bytes] = b"campfire-dm-dh-ratchet-v1"
 SPQR_PQ_RATCHET_INFO: Final[bytes] = b"campfire-dm-pq-ratchet-v1"
 SPQR_CHAIN_STEP_INFO: Final[bytes] = b"campfire-dm-chain-v1"
 FEDERATED_DM_NAMESPACE_UUID: Final[UUID] = UUID("6f4e6a9c-3b2a-4c11-9d8e-7a5b2c1d0e8f")
+
+# Phase 15: Immortal Communities & Hearth Keeper domain separation prefixes
+COMMUNITY_ROOT_DOMAIN: Final[bytes] = b"campfire-community-root-v1|"
+COMMUNITY_MIGRATION_SIG_DOMAIN: Final[bytes] = b"campfire-community-migration-v1|"
+COMMUNITY_QUORUM_UPDATE_SIG_DOMAIN: Final[bytes] = b"campfire-community-quorum-update-v1|"
+REPLICATION_LOG_SIG_DOMAIN: Final[bytes] = b"campfire-replication-log-v1|"
+REPLICATION_GENESIS_PREV_HASH: Final[str] = "0" * 96
+REPLICATION_ENTRY_TYPES: Final[frozenset[str]] = frozenset(
+    {
+        "channel_state",
+        "identity_key",
+        "cek_envelope",
+        "message_ciphertext",
+        "message_tombstone",
+        "blob_manifest",
+        "poll_ciphertext",
+        "trace_ciphertext",
+    }
+)
+MIN_COMMUNITY_STEWARDS: Final[int] = 1
+MAX_COMMUNITY_STEWARDS: Final[int] = 16
+_HEX_SHA384_LOWER_PATTERN: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{96}$")
+
+
+def canonical_json_bytes(obj: Any) -> bytes:
+    """Serialize ``obj`` to canonical compact UTF-8 JSON (``ensure_ascii=False``)."""
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
+        "utf-8"
+    )
 
 
 def canonical_json_compact(obj: Any) -> str:
@@ -2164,3 +2194,416 @@ def decrypt_server_secret(server_secret_key: bytes, purpose: str, blob: bytes) -
     ciphertext = blob[AES256GCM_NONCE_LEN:]
     aad = SERVER_SECRET_INFO_PREFIX + purpose.encode("utf-8")
     return aead_decrypt(subkey, nonce, ciphertext, aad)
+
+
+# ---------------------------------------------------------------------------
+# Phase 15: Immortal Communities M-of-N Quorum & Hash-Chained Replication Log
+# ---------------------------------------------------------------------------
+
+
+def _is_strict_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _decode_strict_b64(raw: Any, expected_len: int) -> bytes | None:
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        decoded = base64.b64decode(raw, validate=True)
+    except Exception:
+        return None
+    if len(decoded) != expected_len:
+        return None
+    return decoded
+
+
+def _normalize_steward_fingerprint(fp: Any) -> str:
+    if not isinstance(fp, str):
+        raise ValueError("Steward fingerprint must be a 96-character hex SHA-384 string")
+    norm = fp.strip().lower()
+    if not _HEX_SHA384_LOWER_PATTERN.fullmatch(norm):
+        raise ValueError("Steward fingerprint must be a 96-character hex SHA-384 string")
+    return norm
+
+
+def _validate_steward_entries(
+    stewards: Any,
+    *,
+    require_sorted: bool = False,
+) -> tuple[list[dict[str, str]] | None, str]:
+    if not isinstance(stewards, list):
+        return None, "stewards_must_be_list"
+    if not (MIN_COMMUNITY_STEWARDS <= len(stewards) <= MAX_COMMUNITY_STEWARDS):
+        return None, "steward_count_out_of_bounds"
+
+    normalized: list[dict[str, str]] = []
+    seen_fps: set[str] = set()
+    for item in stewards:
+        if not isinstance(item, dict):
+            return None, "steward_entry_must_be_object"
+        label = item.get("label")
+        fp_raw = item.get("steward_sig_fp")
+        pub_raw = item.get("steward_sig_pub")
+        if not isinstance(label, str) or len(label) > 64:
+            return None, "invalid_steward_label"
+        if not isinstance(fp_raw, str) or not _HEX_SHA384_LOWER_PATTERN.fullmatch(fp_raw):
+            return None, "invalid_steward_fp"
+        if fp_raw in seen_fps:
+            return None, "duplicate_steward_fp"
+        pub_bytes = _decode_strict_b64(pub_raw, HYBRID_SIG_PUB_LEN)
+        if pub_bytes is None:
+            return None, "invalid_steward_pub"
+        actual_fp = sig_fingerprint_sha384(pub_bytes).hex().lower()
+        if not hmac.compare_digest(actual_fp, fp_raw):
+            return None, "steward_fp_pub_mismatch"
+        seen_fps.add(fp_raw)
+        normalized.append(
+            {
+                "label": label,
+                "steward_sig_fp": fp_raw,
+                "steward_sig_pub": pub_raw,
+            }
+        )
+
+    if require_sorted:
+        fps = [entry["steward_sig_fp"] for entry in normalized]
+        if fps != sorted(fps):
+            return None, "stewards_not_sorted"
+    return normalized, "ok"
+
+
+def compute_community_id(threshold: int, stewards: list[str] | tuple[str, ...]) -> str:
+    """Compute immutable SHA-384 ``community_id`` over ``(threshold, sorted unique fps)``."""
+    if not _is_strict_int(threshold):
+        raise ValueError("threshold must be an integer")
+    if not isinstance(stewards, (list, tuple)):
+        raise ValueError("stewards must be a list or tuple of SHA-384 hex fingerprints")
+    count = len(stewards)
+    if not (MIN_COMMUNITY_STEWARDS <= threshold <= count <= MAX_COMMUNITY_STEWARDS):
+        raise ValueError(
+            f"Require {MIN_COMMUNITY_STEWARDS} <= threshold ({threshold}) "
+            f"<= len(stewards) ({count}) <= {MAX_COMMUNITY_STEWARDS}"
+        )
+    norm_fps = [_normalize_steward_fingerprint(fp) for fp in stewards]
+    if len(set(norm_fps)) != len(norm_fps):
+        raise ValueError("Steward fingerprints must be unique")
+    sorted_fps = sorted(norm_fps)
+    payload = {"steward_fingerprints": sorted_fps, "threshold": threshold}
+    return hashlib.sha384(COMMUNITY_ROOT_DOMAIN + canonical_json_bytes(payload)).hexdigest()
+
+
+def build_migration_cert_payload(
+    *,
+    community_id: str,
+    issued_at: int | str,
+    monotonic_seq: int,
+    new_api_base_url: str,
+    new_domain: str,
+    new_server_sig_fp: str,
+    new_server_sig_pub: str,
+    old_domain: str,
+    reason: str,
+    threshold: int,
+) -> dict[str, Any]:
+    """Build the canonical ``DomainMigrationCertificate`` signing payload."""
+    cid = _normalize_steward_fingerprint(community_id)
+    new_fp = _normalize_steward_fingerprint(new_server_sig_fp)
+    if not _is_strict_int(monotonic_seq) or monotonic_seq < 1:
+        raise ValueError("monotonic_seq must be a positive integer")
+    if not _is_strict_int(threshold) or not (
+        MIN_COMMUNITY_STEWARDS <= threshold <= MAX_COMMUNITY_STEWARDS
+    ):
+        raise ValueError("threshold must be between 1 and 16")
+    return {
+        "community_id": cid,
+        "issued_at": issued_at,
+        "monotonic_seq": monotonic_seq,
+        "new_api_base_url": new_api_base_url,
+        "new_domain": new_domain.strip().lower(),
+        "new_server_sig_fp": new_fp,
+        "new_server_sig_pub": new_server_sig_pub,
+        "old_domain": old_domain.strip().lower(),
+        "reason": reason,
+        "threshold": threshold,
+    }
+
+
+def _verify_quorum_signatures(
+    *,
+    message: bytes,
+    domain_prefix: bytes,
+    quorum_sigs: Any,
+    active_stewards: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+    required_threshold: int,
+) -> tuple[bool, str]:
+    if not _is_strict_int(required_threshold) or required_threshold < 1:
+        return False, "invalid_required_threshold"
+    if not isinstance(quorum_sigs, list):
+        return False, "quorum_sigs_must_be_list"
+
+    steward_pubs: dict[str, bytes] = {}
+    for st in active_stewards:
+        if not isinstance(st, dict):
+            return False, "invalid_active_steward"
+        fp = st.get("steward_sig_fp")
+        pub_b64 = st.get("steward_sig_pub")
+        if not isinstance(fp, str) or not _HEX_SHA384_LOWER_PATTERN.fullmatch(fp.lower()):
+            return False, "invalid_active_steward_fp"
+        fp_norm = fp.lower()
+        pub_bytes = _decode_strict_b64(pub_b64, HYBRID_SIG_PUB_LEN)
+        if pub_bytes is None:
+            return False, "invalid_active_steward_pub"
+        if not hmac.compare_digest(sig_fingerprint_sha384(pub_bytes).hex().lower(), fp_norm):
+            return False, "active_steward_fp_mismatch"
+        steward_pubs[fp_norm] = pub_bytes
+
+    seen_fps: set[str] = set()
+    for entry in quorum_sigs:
+        if not isinstance(entry, dict):
+            return False, "quorum_sig_entry_must_be_object"
+        fp_raw = entry.get("steward_fp")
+        sig_raw = entry.get("signature")
+        if not isinstance(fp_raw, str):
+            return False, "invalid_signer_fp"
+        fp_norm = fp_raw.strip().lower()
+        if not _HEX_SHA384_LOWER_PATTERN.fullmatch(fp_norm):
+            return False, "invalid_signer_fp"
+        if fp_norm in seen_fps:
+            return False, "duplicate_steward_sig"
+        pub_bytes = steward_pubs.get(fp_norm)
+        if pub_bytes is None:
+            return False, "unknown_steward_signer"
+        sig_bytes = _decode_strict_b64(sig_raw, HYBRID_SIG_LEN)
+        if sig_bytes is None:
+            return False, "invalid_steward_signature_format"
+        if not sig_verify(pub_bytes, message, sig_bytes, domain_prefix=domain_prefix):
+            return False, "invalid_steward_signature"
+        seen_fps.add(fp_norm)
+
+    if len(seen_fps) < required_threshold:
+        return False, "insufficient_quorum"
+    return True, "ok"
+
+
+_MIGRATION_PAYLOAD_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "community_id",
+        "issued_at",
+        "monotonic_seq",
+        "new_api_base_url",
+        "new_domain",
+        "new_server_sig_fp",
+        "new_server_sig_pub",
+        "old_domain",
+        "reason",
+        "threshold",
+    }
+)
+
+
+def verify_migration_cert(
+    cert: dict[str, Any],
+    active_stewards: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+    *,
+    required_threshold: int,
+    expected_community_id: str | None = None,
+    last_seq: int | None = None,
+) -> tuple[bool, str]:
+    """Verify an M-of-N PQ-signed ``DomainMigrationCertificate``."""
+    if not isinstance(cert, dict):
+        return False, "cert_must_be_object"
+    if not _MIGRATION_PAYLOAD_KEYS.issubset(cert.keys()):
+        return False, "missing_cert_fields"
+    if "quorum_sigs" not in cert:
+        return False, "missing_quorum_sigs"
+
+    payload = {key: cert[key] for key in _MIGRATION_PAYLOAD_KEYS}
+    cid = payload["community_id"]
+    if not isinstance(cid, str) or not _HEX_SHA384_LOWER_PATTERN.fullmatch(cid):
+        return False, "invalid_community_id"
+    if expected_community_id is not None and not hmac.compare_digest(
+        cid, expected_community_id.strip().lower()
+    ):
+        return False, "community_id_mismatch"
+
+    seq = payload["monotonic_seq"]
+    if not _is_strict_int(seq) or seq < 1:
+        return False, "invalid_monotonic_seq"
+    if last_seq is not None and seq <= last_seq:
+        return False, "stale_monotonic_seq"
+
+    threshold = payload["threshold"]
+    if not _is_strict_int(threshold) or threshold != required_threshold:
+        return False, "threshold_mismatch"
+
+    issued_at_val = payload["issued_at"]
+    if not (
+        (_is_strict_int(issued_at_val) and issued_at_val > 0)
+        or (isinstance(issued_at_val, str) and bool(issued_at_val.strip()))
+    ):
+        return False, "invalid_issued_at"
+    for str_field in ("new_api_base_url", "new_domain", "old_domain", "reason"):
+        if not isinstance(payload[str_field], str):
+            return False, f"invalid_{str_field}"
+    if not payload["new_domain"].strip() or not payload["old_domain"].strip():
+        return False, "empty_domain"
+    if not payload["new_api_base_url"].strip():
+        return False, "empty_new_api_base_url"
+
+    new_pub = _decode_strict_b64(payload["new_server_sig_pub"], HYBRID_SIG_PUB_LEN)
+    if new_pub is None:
+        return False, "invalid_new_server_sig_pub"
+    new_fp = payload["new_server_sig_fp"]
+    if not isinstance(new_fp, str) or not _HEX_SHA384_LOWER_PATTERN.fullmatch(new_fp):
+        return False, "invalid_new_server_sig_fp"
+    if not hmac.compare_digest(sig_fingerprint_sha384(new_pub).hex().lower(), new_fp):
+        return False, "new_server_sig_fp_mismatch"
+
+    return _verify_quorum_signatures(
+        message=canonical_json_bytes(payload),
+        domain_prefix=COMMUNITY_MIGRATION_SIG_DOMAIN,
+        quorum_sigs=cert["quorum_sigs"],
+        active_stewards=active_stewards,
+        required_threshold=required_threshold,
+    )
+
+
+def build_quorum_update_payload(
+    *,
+    community_id: str,
+    issued_at: int | str,
+    new_stewards: list[dict[str, str]] | tuple[dict[str, str], ...],
+    new_threshold: int,
+    quorum_seq: int,
+) -> dict[str, Any]:
+    """Build the canonical Quorum Update signing payload sorted by ``steward_sig_fp``."""
+    cid = _normalize_steward_fingerprint(community_id)
+    if not _is_strict_int(quorum_seq) or quorum_seq < 1:
+        raise ValueError("quorum_seq must be a positive integer")
+    if not _is_strict_int(new_threshold):
+        raise ValueError("new_threshold must be an integer")
+    validated, reason = _validate_steward_entries(list(new_stewards), require_sorted=False)
+    if validated is None:
+        raise ValueError(f"Invalid new_stewards: {reason}")
+    sorted_stewards = sorted(validated, key=lambda s: s["steward_sig_fp"])
+    if not (MIN_COMMUNITY_STEWARDS <= new_threshold <= len(sorted_stewards)):
+        raise ValueError("new_threshold must satisfy 1 <= new_threshold <= len(new_stewards)")
+    return {
+        "community_id": cid,
+        "issued_at": issued_at,
+        "new_stewards": sorted_stewards,
+        "new_threshold": new_threshold,
+        "quorum_seq": quorum_seq,
+    }
+
+
+_QUORUM_UPDATE_KEYS: Final[frozenset[str]] = frozenset(
+    {"community_id", "issued_at", "new_stewards", "new_threshold", "quorum_seq"}
+)
+
+
+def verify_quorum_update(
+    payload: dict[str, Any],
+    quorum_sigs: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+    active_stewards: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+    *,
+    required_threshold: int,
+    expected_community_id: str | None = None,
+    last_quorum_seq: int | None = None,
+) -> tuple[bool, str]:
+    """Verify an M-of-N PQ-signed Quorum Update against the current active stewards."""
+    if not isinstance(payload, dict):
+        return False, "payload_must_be_object"
+    if set(payload.keys()) != _QUORUM_UPDATE_KEYS:
+        return False, "invalid_payload_keys"
+
+    cid = payload["community_id"]
+    if not isinstance(cid, str) or not _HEX_SHA384_LOWER_PATTERN.fullmatch(cid):
+        return False, "invalid_community_id"
+    if expected_community_id is not None and not hmac.compare_digest(
+        cid, expected_community_id.strip().lower()
+    ):
+        return False, "community_id_mismatch"
+
+    issued_at_val = payload["issued_at"]
+    if not (
+        (_is_strict_int(issued_at_val) and issued_at_val > 0)
+        or (isinstance(issued_at_val, str) and bool(issued_at_val.strip()))
+    ):
+        return False, "invalid_issued_at"
+
+    qseq = payload["quorum_seq"]
+    if not _is_strict_int(qseq) or qseq < 1:
+        return False, "invalid_quorum_seq"
+    if last_quorum_seq is not None and qseq <= last_quorum_seq:
+        return False, "stale_quorum_seq"
+
+    new_stewards, reason = _validate_steward_entries(
+        payload["new_stewards"], require_sorted=True
+    )
+    if new_stewards is None:
+        return False, reason
+
+    new_threshold = payload["new_threshold"]
+    if not _is_strict_int(new_threshold) or not (
+        MIN_COMMUNITY_STEWARDS <= new_threshold <= len(new_stewards)
+    ):
+        return False, "invalid_new_threshold"
+
+    return _verify_quorum_signatures(
+        message=canonical_json_bytes(payload),
+        domain_prefix=COMMUNITY_QUORUM_UPDATE_SIG_DOMAIN,
+        quorum_sigs=list(quorum_sigs) if isinstance(quorum_sigs, tuple) else quorum_sigs,
+        active_stewards=active_stewards,
+        required_threshold=required_threshold,
+    )
+
+
+def compute_replication_entry_hash(
+    prev_entry_hash: str,
+    seq: int,
+    entry_type: str,
+    entity_id: str,
+    payload_json: dict[str, Any],
+) -> str:
+    """Compute SHA-384 hex digest chaining a replication log entry to ``prev_entry_hash``."""
+    if not isinstance(prev_entry_hash, str) or not _HEX_SHA384_LOWER_PATTERN.fullmatch(
+        prev_entry_hash
+    ):
+        raise ValueError("prev_entry_hash must be 96 lowercase hex characters")
+    if not _is_strict_int(seq) or seq < 1:
+        raise ValueError("seq must be a positive integer")
+    if entry_type not in REPLICATION_ENTRY_TYPES:
+        raise ValueError(f"Unsupported replication entry_type: {entry_type!r}")
+    if not isinstance(entity_id, str) or not entity_id or "|" in entity_id:
+        raise ValueError("entity_id must be a non-empty string without '|'")
+    canonical_payload = canonical_json_bytes(payload_json).decode("utf-8")
+    preimage = f"{prev_entry_hash}|{seq}|{entry_type}|{entity_id}|{canonical_payload}".encode()
+    return hashlib.sha384(preimage).hexdigest()
+
+
+def sign_replication_entry(server_sig_priv: bytes, entry_hash: str) -> bytes:
+    """Sign a replication log ``entry_hash`` with the server Hybrid Ed25519+ML-DSA-65 key."""
+    if not isinstance(entry_hash, str) or not _HEX_SHA384_LOWER_PATTERN.fullmatch(entry_hash):
+        raise ValueError("entry_hash must be 96 lowercase hex characters")
+    return sig_sign(
+        server_sig_priv,
+        entry_hash.encode("ascii"),
+        domain_prefix=REPLICATION_LOG_SIG_DOMAIN,
+    )
+
+
+def verify_replication_entry(
+    server_sig_pub: bytes,
+    entry_hash: str,
+    signature: bytes,
+) -> bool:
+    """Verify a server Hybrid Ed25519+ML-DSA-65 signature over a replication ``entry_hash``."""
+    if not isinstance(entry_hash, str) or not _HEX_SHA384_LOWER_PATTERN.fullmatch(entry_hash):
+        return False
+    return sig_verify(
+        server_sig_pub,
+        entry_hash.encode("ascii"),
+        signature,
+        domain_prefix=REPLICATION_LOG_SIG_DOMAIN,
+    )
