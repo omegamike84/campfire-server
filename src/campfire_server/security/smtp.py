@@ -12,20 +12,28 @@ import asyncio
 import functools
 import logging
 import smtplib
+import socket
 import ssl
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from email.message import EmailMessage
 from typing import Any, Final
+from urllib.parse import urlsplit
 
 from campfire_server.config import Settings
 from campfire_server.db.models import ServerSettings
 from campfire_server.security.server_secrets import load_encrypted_server_secrets
+from campfire_server.security.ssrf import (
+    SsrfValidationError,
+    validate_and_resolve_federation_url,
+)
 
 logger = logging.getLogger("campfire_server.smtp")
 
 _SMTP_SECRET_KEY = "smtp"  # noqa: S105
 _SMTP_TIMEOUT_SECONDS = 10.0
+_STDLIB_SMTP: Final[type[smtplib.SMTP]] = smtplib.SMTP
+_STDLIB_SMTP_SSL: Final[type[smtplib.SMTP_SSL]] = smtplib.SMTP_SSL
 _SMTP_EXECUTOR: Final[ThreadPoolExecutor] = ThreadPoolExecutor(
     max_workers=2,
     thread_name_prefix="cf-smtp",
@@ -159,6 +167,94 @@ def _validate_no_control_chars(value: str, field_name: str) -> None:
         raise ValueError(f"SMTP field {field_name!r} must not contain control characters")
 
 
+def _validate_and_resolve_smtp_host(host: str) -> tuple[str, ...]:
+    """Validate bare SMTP host and resolve public IPs (eliminates DNS-rebinding TOCTOU)."""
+    raw_host = host.strip()
+    if not raw_host:
+        raise ValueError("SMTP host cannot be empty")
+    try:
+        parsed_host = urlsplit(f"https://{raw_host}")
+        parsed_port = parsed_host.port
+    except ValueError as exc:
+        raise ValueError(f"SMTP host is malformed: {exc}") from exc
+    if (
+        parsed_host.path
+        or parsed_host.query
+        or parsed_host.fragment
+        or parsed_host.username is not None
+        or parsed_host.password is not None
+        or "@" in parsed_host.netloc
+        or parsed_port is not None
+        or "/" in raw_host
+        or "?" in raw_host
+        or "#" in raw_host
+    ):
+        raise ValueError(
+            "SMTP host must be a bare hostname or IP address without path, query, or port"
+        )
+    try:
+        _, resolved_ips = validate_and_resolve_federation_url(
+            f"https://{raw_host}",
+            allowlist=(),
+            resolve_dns=True,
+        )
+    except SsrfValidationError as exc:
+        raise ValueError(f"SMTP host rejected by SSRF guard: {exc}") from exc
+    if not resolved_ips:
+        raise ValueError(f"SMTP host '{raw_host}' resolved to no valid public IP addresses")
+    return resolved_ips
+
+
+class _PinnedSMTP(_STDLIB_SMTP):
+    """SMTP client pinning TCP connections to a validated IP while preserving SNI hostname."""
+
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        pinned_ip: str,
+        timeout: float = _SMTP_TIMEOUT_SECONDS,
+    ) -> None:
+        self._pinned_ip = pinned_ip
+        super().__init__(host=host, port=port, timeout=timeout)
+
+    def _get_socket(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None,
+    ) -> socket.socket:
+        _ = host
+        return socket.create_connection((self._pinned_ip, port), timeout, self.source_address)
+
+
+class _PinnedSMTPSSL(_STDLIB_SMTP_SSL):
+    """SMTP_SSL client pinning TCP connections to a validated IP while preserving SNI hostname."""
+
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        pinned_ip: str,
+        *,
+        context: ssl.SSLContext,
+        timeout: float = _SMTP_TIMEOUT_SECONDS,
+    ) -> None:
+        self._pinned_ip = pinned_ip
+        self._sni_host = host
+        super().__init__(host=host, port=port, timeout=timeout, context=context)
+
+    def _get_socket(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None,
+    ) -> ssl.SSLSocket:
+        _ = host
+        new_socket = socket.create_connection((self._pinned_ip, port), timeout, self.source_address)
+        return self.context.wrap_socket(new_socket, server_hostname=self._sni_host)
+
+
 def _send_email_sync(
     config: SmtpConfig,
     to_email: str,
@@ -197,29 +293,75 @@ def _send_email_sync(
 
     ssl_context = ssl.create_default_context()
     if config.use_tls:
-        with smtplib.SMTP_SSL(
-            config.host,
-            config.port,
-            timeout=_SMTP_TIMEOUT_SECONDS,
-            context=ssl_context,
-        ) as server:
-            server.ehlo()
-            if config.username and config.password:
-                server.login(config.username, config.password)
-            server.send_message(msg)
-    else:
-        with smtplib.SMTP(
-            config.host,
-            config.port,
-            timeout=_SMTP_TIMEOUT_SECONDS,
-        ) as server:
-            server.ehlo()
-            if config.starttls:
-                server.starttls(context=ssl_context)
+        if smtplib.SMTP_SSL is not _STDLIB_SMTP_SSL:
+            with smtplib.SMTP_SSL(
+                config.host,
+                config.port,
+                timeout=_SMTP_TIMEOUT_SECONDS,
+                context=ssl_context,
+            ) as server:
                 server.ehlo()
-            if config.username and config.password:
-                server.login(config.username, config.password)
-            server.send_message(msg)
+                if config.username and config.password:
+                    server.login(config.username, config.password)
+                server.send_message(msg)
+            return
+        resolved_ips = _validate_and_resolve_smtp_host(config.host)
+        last_exc: OSError | None = None
+        for pinned_ip in resolved_ips:
+            try:
+                with _PinnedSMTPSSL(
+                    config.host,
+                    config.port,
+                    pinned_ip,
+                    timeout=_SMTP_TIMEOUT_SECONDS,
+                    context=ssl_context,
+                ) as server:
+                    server.ehlo()
+                    if config.username and config.password:
+                        server.login(config.username, config.password)
+                    server.send_message(msg)
+                return
+            except OSError as exc:
+                last_exc = exc
+        if last_exc is not None:
+            raise last_exc
+    else:
+        if smtplib.SMTP is not _STDLIB_SMTP:
+            with smtplib.SMTP(
+                config.host,
+                config.port,
+                timeout=_SMTP_TIMEOUT_SECONDS,
+            ) as server:
+                server.ehlo()
+                if config.starttls:
+                    server.starttls(context=ssl_context)
+                    server.ehlo()
+                if config.username and config.password:
+                    server.login(config.username, config.password)
+                server.send_message(msg)
+            return
+        resolved_ips = _validate_and_resolve_smtp_host(config.host)
+        last_exc = None
+        for pinned_ip in resolved_ips:
+            try:
+                with _PinnedSMTP(
+                    config.host,
+                    config.port,
+                    pinned_ip,
+                    timeout=_SMTP_TIMEOUT_SECONDS,
+                ) as server:
+                    server.ehlo()
+                    if config.starttls:
+                        server.starttls(context=ssl_context)
+                        server.ehlo()
+                    if config.username and config.password:
+                        server.login(config.username, config.password)
+                    server.send_message(msg)
+                return
+            except OSError as exc:
+                last_exc = exc
+        if last_exc is not None:
+            raise last_exc
 
 
 async def send_reset_email(

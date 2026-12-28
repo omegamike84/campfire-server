@@ -448,6 +448,8 @@ async def mint_guest_passport(
     ttl_seconds: int = PASSPORT_MAX_TTL_SECONDS,
     channel_id: UUID | None = None,
     jti: str | None = None,
+    party_id: str | None = None,
+    party_size: int | None = None,
 ) -> tuple[str, int, int, str]:
     """Mint a short-lived compact PQ Guest Passport ``cfp1.<hdr>.<payload>.<sig>``."""
     bounded_ttl = max(1, min(int(ttl_seconds), PASSPORT_MAX_TTL_SECONDS))
@@ -481,6 +483,10 @@ async def mint_guest_passport(
     }
     if channel_id is not None:
         payload["channel_id"] = str(channel_id)
+    if party_id is not None:
+        payload["party_id"] = str(party_id).strip().lower()
+    if party_size is not None:
+        payload["party_size"] = int(party_size)
 
     hdr_b64 = _b64url_encode(
         json.dumps(header, separators=(",", ":"), sort_keys=True).encode("utf-8")

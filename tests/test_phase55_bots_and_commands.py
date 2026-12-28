@@ -892,8 +892,12 @@ def test_bot_lifecycle_isolation_e2ee_commands_and_revocation(env: dict[str, Any
         )
         assert m_rnd.status_code == 201
         # Send ping/pong to confirm no ungranted event is sitting ahead on bot's socket.
+        # (Allow #general's own coarse ember_warmth_updated queued after message_created.)
         bot_ws.send_json({"type": "ping"})
         pong = bot_ws.receive_json()
+        while pong["type"] == "ember_warmth_updated":
+            assert pong["payload"]["channel_id"] == str(general_id)
+            pong = bot_ws.receive_json()
         assert pong["type"] == "pong"
 
     # Bot posts E2EE embed & interactive responses.

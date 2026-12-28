@@ -17,13 +17,24 @@ from campfire_server.rooms.livekit_service import (
 )
 from campfire_server.rooms.manifests import (
     DEFAULT_MANIFESTS_DIR,
+    AudioZoneSpec,
     RoomManifest,
     RoomManifestRegistry,
 )
 from campfire_server.rooms.state import (
     DEFAULT_RESERVATION_TTL_S,
+    MAX_BOOTH_ENVELOPES_PER_BATCH,
+    VALID_POSTURES,
+    BoothEnvelopeConflictError,
+    BoothEpochMismatchError,
+    BoothKeyEnvelopeRecord,
+    BoothNotInError,
+    BoothState,
+    BoothTransitionResult,
+    NotBoothLeaderError,
     NotJoinedError,
     OccupantState,
+    RecipientNotInBoothError,
     RoomFinishedResult,
     RoomLeaveResult,
     RoomStateManager,
@@ -41,6 +52,13 @@ from campfire_server.rooms.state import (
 )
 
 __all__ = [
+    "AudioZoneSpec",
+    "BoothEnvelopeConflictError",
+    "BoothEpochMismatchError",
+    "BoothKeyEnvelopeRecord",
+    "BoothNotInError",
+    "BoothState",
+    "BoothTransitionResult",
     "DEFAULT_MANIFESTS_DIR",
     "DEFAULT_RESERVATION_TTL_S",
     "DEFAULT_RING_TIMEOUT_SECONDS",
@@ -52,8 +70,11 @@ __all__ = [
     "LiveKitNotConfiguredError",
     "LiveKitService",
     "LiveKitServiceProtocol",
+    "MAX_BOOTH_ENVELOPES_PER_BATCH",
+    "NotBoothLeaderError",
     "NotJoinedError",
     "OccupantState",
+    "RecipientNotInBoothError",
     "RoomFinishedResult",
     "RoomLeaveResult",
     "RoomManifest",
@@ -70,6 +91,7 @@ __all__ = [
     "SurfaceConflictError",
     "SurfaceUnbindResult",
     "ToastUpdateResult",
+    "VALID_POSTURES",
     "WebhookVerificationError",
     "build_room_name",
 ]

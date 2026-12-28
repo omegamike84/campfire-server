@@ -63,14 +63,24 @@
 			"position": [-6.5, 0.0, -0.5],
 			"size": [10.0, 2.0, 10.0],
 			"radius": 5.0,
-			"acoustic_only": true
+			"acoustic_only": true,
+			"crypto_isolated": false
 		},
 		{
 			"id": "AudioZone_bar_01",
 			"position": [7.0, 0.0, -2.5],
 			"size": [8.5, 2.0, 7.0],
 			"radius": 4.25,
-			"acoustic_only": true
+			"acoustic_only": true,
+			"crypto_isolated": false
+		},
+		{
+			"id": "AudioZone_booth_01",
+			"position": [-5.0, 0.0, 3.9],
+			"size": [6.0, 2.0, 4.0],
+			"radius": 3.0,
+			"acoustic_only": false,
+			"crypto_isolated": true
 		}
 	],
 	"screens": [
@@ -79,6 +89,42 @@
 			"position": [0.0, 0.0, -7.2],
 			"rotation_y": 0.0,
 			"size": [4.0, 2.25]
+		}
+	],
+	"traces": [
+		{
+			"id": "Trace_noticeboard_01",
+			"position": [0.0, 0.0, -7.2],
+			"surface_type": "noticeboard"
+		},
+		{
+			"id": "Trace_table_01",
+			"position": [-7.0, 0.0, -1.1],
+			"surface_type": "table"
+		},
+		{
+			"id": "Trace_bar_01",
+			"position": [7.0, 0.0, -2.5],
+			"surface_type": "bar"
+		}
+	],
+	"tables": [
+		{
+			"id": "Table_hearth_01",
+			"position": [-7.0, 0.0, -1.1],
+			"seat_ids": ["Seat_chair_01", "Seat_chair_02", "Seat_chair_03", "Seat_chair_04"]
+		},
+		{
+			"id": "Table_bar_01",
+			"position": [7.0, 0.0, -2.5],
+			"seat_ids": ["Seat_stool_01", "Seat_stool_02", "Seat_stool_03", "Seat_stool_04"]
+		}
+	],
+	"portals": [
+		{
+			"id": "Portal_door_01",
+			"position": [0.0, 0.0, 8.8],
+			"target_hint": ""
 		}
 	],
 	"colliders": [
@@ -167,5 +213,12 @@
 				"bus": "AmbienceSFX"
 			}
 		]
+	},
+	"environment_cycle": {
+		"default_mode": "auto_clock",
+		"dusk_hour": 18,
+		"midnight_hour": 23,
+		"dawn_hour": 6,
+		"weather_presets": ["clear", "rain", "wind"]
 	}
 }

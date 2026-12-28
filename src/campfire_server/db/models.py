@@ -20,12 +20,14 @@ from sqlalchemy import (
     Boolean,
     CheckConstraint,
     DateTime,
+    Float,
     ForeignKey,
     ForeignKeyConstraint,
     Index,
     Integer,
     LargeBinary,
     String,
+    Text,
     UniqueConstraint,
     func,
     text,
@@ -120,6 +122,18 @@ class ServerSettings(Base):
         default="peered_only",
         server_default=text("'peered_only'"),
     )
+    # Phase 15: Immortal Communities M-of-N quorum root metadata
+    community_id: Mapped[str | None] = mapped_column(String(96), nullable=True, index=True)
+    quorum_threshold: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    quorum_seq: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    quorum_stewards_json: Mapped[list[dict[str, Any]]] = mapped_column(
+        _JSONB, nullable=False, default=list, server_default=text("'[]'")
+    )
+    latest_migration_cert_json: Mapped[dict[str, Any] | None] = mapped_column(
+        _JSONB, nullable=True
+    )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
@@ -158,6 +172,11 @@ class User(Base):
             name="recovery_auth_hash_required_when_active",
         ),
         CheckConstraint("username = lower(username)", name="username_lowercase"),
+        CheckConstraint(
+            "inbound_reachability IN "
+            "('friends_only','peered_servers','message_requests','contact_card_only')",
+            name="inbound_reachability_valid",
+        ),
         Index(
             "uq_users_remote_identity",
             "remote_username",
@@ -215,6 +234,12 @@ class User(Base):
     avatar_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
     is_banned: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    inbound_reachability: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        default="peered_servers",
+        server_default=text("'peered_servers'"),
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
@@ -420,7 +445,8 @@ class Channel(Base):
     __table_args__ = (
         CheckConstraint("type IN ('text','video','campfire','dm')", name="type_valid"),
         CheckConstraint(
-            "federation_access IN ('local_only','federated_public','federated_allowlist')",
+            "federation_access IN "
+            "('local_only','federated_public','federated_allowlist','peered_only','open_guests')",
             name="federation_access_valid",
         ),
         CheckConstraint("current_key_epoch >= 1", name="current_key_epoch_positive"),
@@ -434,6 +460,16 @@ class Channel(Base):
             "AND federation_access != 'local_only')",
             name="is_listed_requires_public_federated",
         ),
+        CheckConstraint("last_message_seq >= 0", name="last_message_seq_non_negative"),
+        CheckConstraint(
+            "disappearing_ttl_seconds IS NULL "
+            "OR disappearing_ttl_seconds BETWEEN 300 AND 2592000",
+            name="disappearing_ttl_seconds_bounds",
+        ),
+        CheckConstraint(
+            "key_distribution_mode IN ('pairwise','treekem_v2')",
+            name="key_distribution_mode_valid",
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
@@ -446,17 +482,29 @@ class Channel(Base):
     is_private: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=text("false")
     )
+    is_archived: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
     is_listed: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=text("false")
     )
     federation_access: Mapped[str] = mapped_column(
-        String(24),
+        String(32),
         nullable=False,
         default="local_only",
         server_default=text("'local_only'"),
     )
     current_key_epoch: Mapped[int] = mapped_column(
         Integer, nullable=False, default=1, server_default=text("1")
+    )
+    last_message_seq: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=text("0")
+    )
+    ember_score: Mapped[float] = mapped_column(
+        Float, nullable=False, default=0.0, server_default=text("0.0")
+    )
+    ember_updated_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
     )
     cek_rotation_pending: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=text("false")
@@ -473,6 +521,13 @@ class Channel(Base):
     workshop_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     max_occupants: Mapped[int] = mapped_column(
         Integer, nullable=False, default=16, server_default=text("16")
+    )
+    disappearing_ttl_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    key_distribution_mode: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default="pairwise",
+        server_default=text("'pairwise'"),
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
@@ -533,6 +588,9 @@ class ChannelKeyEnvelope(Base):
     kem_ciphertext: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
     wrapped_cek: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
     sender_sig: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    merkle_root: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    merkle_proof_json: Mapped[list[dict[str, Any]] | None] = mapped_column(_JSONB, nullable=True)
+    merkle_leaf_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
     )
@@ -554,6 +612,18 @@ class Message(Base):
             postgresql_where=text("deleted_at IS NULL"),
             sqlite_where=text("deleted_at IS NULL"),
         ),
+        Index(
+            "ix_messages_expires_at",
+            "expires_at",
+            postgresql_where=text("expires_at IS NOT NULL"),
+            sqlite_where=text("expires_at IS NOT NULL"),
+        ),
+        Index(
+            "ix_messages_queue_expires_at",
+            "queue_expires_at",
+            postgresql_where=text("queue_expires_at IS NOT NULL"),
+            sqlite_where=text("queue_expires_at IS NOT NULL"),
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
@@ -571,7 +641,16 @@ class Message(Base):
     )
     nonce: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
     ciphertext: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
-    sender_sig: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    sender_sig: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    chain_index: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    ratchet_header_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    queue_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    remote_ack_pending: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
     edited_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
@@ -667,6 +746,7 @@ class ChannelReadState(Base):
     __tablename__ = "channel_read_states"
     __table_args__ = (
         CheckConstraint("unread_count >= 0", name="unread_count_non_negative"),
+        CheckConstraint("last_read_seq >= 0", name="last_read_seq_non_negative"),
         Index("ix_channel_read_states_channel_id", "channel_id"),
     )
 
@@ -679,6 +759,9 @@ class ChannelReadState(Base):
     last_read_message_id: Mapped[UUID | None] = mapped_column(_UUID, nullable=True)
     unread_count: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0, server_default=text("0")
+    )
+    last_read_seq: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=text("0")
     )
     muted: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=text("false")
@@ -891,6 +974,19 @@ class DmThread(Base):
             "OR (is_group = true AND pair_key IS NULL))",
             name="group_pair_key_valid",
         ),
+        CheckConstraint(
+            "disappearing_ttl_seconds IS NULL "
+            "OR disappearing_ttl_seconds BETWEEN 300 AND 2592000",
+            name="disappearing_ttl_seconds_bounds",
+        ),
+        CheckConstraint(
+            "retention_mode IN ('archive', 'disappearing', 'delete_on_delivery')",
+            name="retention_mode_valid",
+        ),
+        CheckConstraint(
+            "is_group = false OR retention_mode != 'delete_on_delivery'",
+            name="group_no_delete_on_delivery",
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(
@@ -905,6 +1001,10 @@ class DmThread(Base):
     )
     name_ciphertext: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
     name_nonce: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    disappearing_ttl_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    retention_mode: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="archive", server_default=text("'archive'")
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
     )
@@ -924,6 +1024,27 @@ class DmParticipant(Base):
     )
     peer_handle: Mapped[str | None] = mapped_column(String(320), nullable=True)
     joined_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+
+
+class DmDeliveryReceipt(Base):
+    """Per-device delivery tracking row for ``delete_on_delivery`` 1:1 DMs (Phase 16.5)."""
+
+    __tablename__ = "dm_delivery_receipts"
+    __table_args__ = (
+        Index("ix_dm_delivery_receipts_device_id", "device_id"),
+        Index("ix_dm_delivery_receipts_user_id", "user_id"),
+    )
+
+    message_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("messages.id", ondelete="CASCADE"), primary_key=True
+    )
+    device_id: Mapped[UUID] = mapped_column(_UUID, primary_key=True)
+    user_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
     )
 
@@ -1206,6 +1327,37 @@ class AiAgentConfig(Base):
     )
 
 
+class BridgeBotConfig(Base):
+    """Opt-in external bridge metadata bound 1:1 to a ``users(is_bot=true)`` row."""
+
+    __tablename__ = "bridge_bot_configs"
+    __table_args__ = (
+        CheckConstraint(
+            "network IN ('matrix','xmpp','discord','irc')",
+            name="bridge_network_valid",
+        ),
+    )
+
+    bot_user_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    network: Mapped[str] = mapped_column(String(24), nullable=False)
+    network_label: Mapped[str] = mapped_column(String(48), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=_utcnow,
+        server_default=func.now(),
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=_utcnow,
+        onupdate=_utcnow,
+        server_default=func.now(),
+    )
+
+
 class AiMemoryRequest(Base):
     """Per-user AI memory view/forget requests and automated ban-purge queue."""
 
@@ -1268,6 +1420,11 @@ class FederatedPeer(Base):
     )
     max_concurrent_guests: Mapped[int] = mapped_column(
         Integer, nullable=False, default=4, server_default=text("4")
+    )
+    # Phase 15: Immortal Communities peer pinning & monotonic migration sequence
+    community_id: Mapped[str | None] = mapped_column(String(96), nullable=True, index=True)
+    migration_seq: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
     )
     created_by: Mapped[UUID | None] = mapped_column(
         _UUID, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
@@ -1339,6 +1496,7 @@ class FederatedGuestGrant(Base):
         Index("ix_federated_guest_grants_channel_id", "channel_id"),
         Index("ix_federated_guest_grants_peer_domain", "peer_domain"),
         Index("ix_federated_guest_grants_peer_domain_expires_at", "peer_domain", "expires_at"),
+        Index("ix_federated_guest_grants_expires_at", "expires_at"),
     )
 
     user_id: Mapped[UUID] = mapped_column(
@@ -1440,5 +1598,506 @@ class FederationDirectoryCard(Base):
     issued_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     fetched_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+
+
+# ---------------------------------------------------------------------------
+# Phase 10 Wave 2: Hearth Gathering Rituals & Zero-Metadata WebPush/UnifiedPush
+# ---------------------------------------------------------------------------
+
+
+class HearthSpark(Base):
+    """Ephemeral 'heading to the fire' signal with optional E2EE note bundle."""
+
+    __tablename__ = "hearth_sparks"
+    __table_args__ = (
+        CheckConstraint("eta_minutes BETWEEN 0 AND 120", name="eta_minutes_bounds"),
+        CheckConstraint("epoch IS NULL OR epoch >= 1", name="epoch_positive"),
+        UniqueConstraint("user_id", name="uq_hearth_sparks_user_id"),
+        Index("ix_hearth_sparks_expires_at", "expires_at"),
+        Index("ix_hearth_sparks_channel_id", "channel_id"),
+    )
+
+    id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
+    user_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    channel_id: Mapped[UUID | None] = mapped_column(
+        _UUID, ForeignKey("channels.id", ondelete="CASCADE"), nullable=True
+    )
+    eta_minutes: Mapped[int] = mapped_column(Integer, nullable=False)
+    epoch: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    sender_device_id: Mapped[UUID | None] = mapped_column(_UUID, nullable=True)
+    note_nonce: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    note_ciphertext: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    sender_sig: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class PushSubscription(Base):
+    """WebPush (RFC 8291/8292) or plain UnifiedPush opaque-wakeup endpoint."""
+
+    __tablename__ = "push_subscriptions"
+    __table_args__ = (
+        CheckConstraint("kind IN ('webpush','unifiedpush')", name="kind_valid"),
+        UniqueConstraint(
+            "user_id",
+            "endpoint_url",
+            name="uq_push_subscriptions_user_id_endpoint_url",
+        ),
+        Index("ix_push_subscriptions_user_id", "user_id"),
+        Index("ix_push_subscriptions_user_id_device_id", "user_id", "device_id"),
+    )
+
+    id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
+    user_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    device_id: Mapped[UUID | None] = mapped_column(_UUID, nullable=True)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    endpoint_url: Mapped[str] = mapped_column(String(1024), nullable=False)
+    p256dh_b64: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    auth_b64: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class UserNotificationPreferences(Base):
+    """Opt-in per-user push wakeup preferences and quiet-hours window (UTC minutes)."""
+
+    __tablename__ = "user_notification_preferences"
+    __table_args__ = (
+        CheckConstraint(
+            "campfire_lit_threshold BETWEEN 2 AND 16",
+            name="campfire_lit_threshold_bounds",
+        ),
+        CheckConstraint(
+            "quiet_hours_start_min BETWEEN 0 AND 1439",
+            name="quiet_hours_start_min_bounds",
+        ),
+        CheckConstraint(
+            "quiet_hours_end_min BETWEEN 0 AND 1439",
+            name="quiet_hours_end_min_bounds",
+        ),
+    )
+
+    user_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    push_enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    notify_sparks: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=text("true")
+    )
+    notify_campfire_lit: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=text("true")
+    )
+    notify_dm_messages: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=text("true")
+    )
+    notify_dm_calls: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=text("true")
+    )
+    campfire_lit_threshold: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=2, server_default=text("2")
+    )
+    quiet_hours_enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    quiet_hours_start_min: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1380, server_default=text("1380")
+    )
+    quiet_hours_end_min: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=420, server_default=text("420")
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=_utcnow,
+        onupdate=_utcnow,
+        server_default=func.now(),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Phase 10 Wave 3: Async E2EE Hearth Traces & Living Ember Warmth
+# ---------------------------------------------------------------------------
+
+
+class HearthTrace(Base):
+    """Zero-knowledge expiring artifact pinned to a scene surface."""
+
+    __tablename__ = "hearth_traces"
+    __table_args__ = (
+        CheckConstraint(
+            "trace_kind IN ('pin_note','pin_image','audio_postcard')",
+            name="trace_kind_valid",
+        ),
+        CheckConstraint("epoch >= 1", name="epoch_positive"),
+        CheckConstraint("ciphertext_byte_size >= 0", name="ciphertext_byte_size_non_negative"),
+        CheckConstraint("expected_blob_bytes >= 0", name="expected_blob_bytes_non_negative"),
+        Index("ix_hearth_traces_channel_id_expires_at", "channel_id", "expires_at"),
+        Index("ix_hearth_traces_author_id", "author_id"),
+        Index("ix_hearth_traces_expires_at", "expires_at"),
+    )
+
+    id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
+    channel_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("channels.id", ondelete="CASCADE"), nullable=False
+    )
+    author_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    sender_device_id: Mapped[UUID] = mapped_column(_UUID, nullable=False)
+    surface_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    trace_kind: Mapped[str] = mapped_column(String(24), nullable=False)
+    epoch: Mapped[int] = mapped_column(Integer, nullable=False)
+    meta_nonce: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    meta_ciphertext: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    sender_sig: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    storage_uuid_path: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    ciphertext_byte_size: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=text("0")
+    )
+    expected_blob_bytes: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=text("0")
+    )
+    blob_uploaded: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+# ---------------------------------------------------------------------------
+# Phase 14 Wave 14.1: Diegetic Portals & Open Reachability Contact Cards
+# ---------------------------------------------------------------------------
+
+
+class PortalBinding(Base):
+    """Per-channel binding connecting a manifest portal anchor to a remote/local target."""
+
+    __tablename__ = "portal_bindings"
+    __table_args__ = (
+        UniqueConstraint("channel_id", "portal_id", name="uq_portal_bindings_channel_portal"),
+        Index("ix_portal_bindings_channel_id", "channel_id"),
+    )
+
+    id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
+    channel_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("channels.id", ondelete="CASCADE"), nullable=False
+    )
+    portal_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    target_domain: Mapped[str] = mapped_column(String(255), nullable=False)
+    target_channel_id: Mapped[UUID | None] = mapped_column(_UUID, nullable=True)
+    display_label: Mapped[str] = mapped_column(
+        String(80), nullable=False, default="", server_default=text("''")
+    )
+    created_by: Mapped[UUID | None] = mapped_column(
+        _UUID, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+
+
+class UserContactCard(Base):
+    """Single-secret PQ Contact Card intro token (stores ONLY hex SHA-384 hash)."""
+
+    __tablename__ = "user_contact_cards"
+    __table_args__ = (
+        CheckConstraint("max_uses >= 1", name="max_uses_positive"),
+        CheckConstraint("uses_count >= 0", name="uses_count_non_negative"),
+        Index("ix_user_contact_cards_user_id", "user_id"),
+    )
+
+    id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
+    user_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    intro_token_hash: Mapped[str] = mapped_column(String(96), nullable=False, unique=True)
+    label: Mapped[str] = mapped_column(
+        String(64), nullable=False, default="", server_default=text("''")
+    )
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    max_uses: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=10, server_default=text("10")
+    )
+    uses_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+
+
+# ---------------------------------------------------------------------------
+# Phase 14.5: PQ-Megolm Ratchet, PQXDH/SPQR Prekey Bundles & Disappearing TTL
+# ---------------------------------------------------------------------------
+
+
+class UserPrekeyBundle(Base):
+    """Per-device Hybrid X25519+ML-KEM-768 Signed Prekey (SPK) bundle."""
+
+    __tablename__ = "user_prekey_bundles"
+
+    device_id: Mapped[UUID] = mapped_column(
+        _UUID,
+        ForeignKey("user_identity_keys.device_id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    user_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    signed_prekey_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    spk_x25519_pub: Mapped[bytes] = mapped_column(LargeBinary(32), nullable=False)
+    spk_mlkem_pub: Mapped[bytes] = mapped_column(LargeBinary(1184), nullable=False)
+    spk_sig: Mapped[bytes] = mapped_column(LargeBinary(3373), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=_utcnow,
+        onupdate=_utcnow,
+        server_default=func.now(),
+    )
+
+
+class UserOneTimePrekey(Base):
+    """Single-use Hybrid X25519+ML-KEM-768 One-Time Prekey (OPK) consumed on claim."""
+
+    __tablename__ = "user_one_time_prekeys"
+    __table_args__ = (
+        UniqueConstraint("device_id", "opk_id", name="uq_user_one_time_prekeys_device_opk"),
+        Index(
+            "ix_user_one_time_prekeys_device_created_opk",
+            "device_id",
+            "created_at",
+            "opk_id",
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
+    device_id: Mapped[UUID] = mapped_column(
+        _UUID,
+        ForeignKey("user_identity_keys.device_id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    user_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    opk_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    opk_x25519_pub: Mapped[bytes] = mapped_column(LargeBinary(32), nullable=False)
+    opk_mlkem_pub: Mapped[bytes] = mapped_column(LargeBinary(1184), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+
+
+# ---------------------------------------------------------------------------
+# Phase 15: Immortal Communities & Hearth Keeper Zero-Knowledge Backup Log
+# ---------------------------------------------------------------------------
+
+
+class CommunityMigrationCert(Base):
+    """Verified M-of-N PQ-signed ``DomainMigrationCertificate`` records."""
+
+    __tablename__ = "community_migration_certs"
+    __table_args__ = (
+        CheckConstraint("monotonic_seq >= 1", name="monotonic_seq_positive"),
+        UniqueConstraint(
+            "community_id",
+            "monotonic_seq",
+            name="uq_community_migration_certs_community_seq",
+        ),
+        Index("ix_community_migration_certs_community_id", "community_id"),
+    )
+
+    id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
+    community_id: Mapped[str] = mapped_column(String(96), nullable=False)
+    monotonic_seq: Mapped[int] = mapped_column(Integer, nullable=False)
+    old_domain: Mapped[str] = mapped_column(String(255), nullable=False)
+    new_domain: Mapped[str] = mapped_column(String(255), nullable=False)
+    new_api_base_url: Mapped[str] = mapped_column(String(512), nullable=False)
+    new_server_sig_fp: Mapped[str] = mapped_column(String(96), nullable=False)
+    cert_json: Mapped[dict[str, Any]] = mapped_column(_JSONB, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+
+
+class HearthKeeper(Base):
+    """Registered volunteer peer replicating opaque ciphertexts & encrypted blobs."""
+
+    __tablename__ = "hearth_keepers"
+    __table_args__ = (
+        CheckConstraint(
+            "quota_bytes >= 1073741824 AND quota_bytes <= 53687091200",
+            name="quota_bytes_bounds",
+        ),
+        CheckConstraint("last_synced_seq >= 0", name="last_synced_seq_non_negative"),
+    )
+
+    id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
+    user_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, unique=True
+    )
+    device_id: Mapped[UUID] = mapped_column(_UUID, nullable=False)
+    quota_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    last_synced_seq: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=text("true")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=_utcnow,
+        onupdate=_utcnow,
+        server_default=func.now(),
+    )
+
+
+class ReplicationLogEntry(Base):
+    """Append-only hash-chained zero-plaintext replication log entry."""
+
+    __tablename__ = "replication_log_entries"
+    __table_args__ = (
+        CheckConstraint(
+            "entry_type IN ("
+            "'channel_state','identity_key','cek_envelope','message_ciphertext',"
+            "'message_tombstone','blob_manifest','poll_ciphertext','trace_ciphertext'"
+            ")",
+            name="entry_type_valid",
+        ),
+        Index("ix_replication_log_entries_entry_type", "entry_type"),
+        Index("ix_replication_log_entries_entity_id", "entity_id"),
+        Index(
+            "ix_replication_log_entry_entity_seq",
+            "entry_type",
+            "entity_id",
+            text("seq DESC"),
+        ),
+    )
+
+    seq: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    prev_entry_hash: Mapped[str] = mapped_column(String(96), nullable=False)
+    entry_hash: Mapped[str] = mapped_column(String(96), nullable=False, unique=True)
+    entry_type: Mapped[str] = mapped_column(String(48), nullable=False)
+    entity_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    payload_json: Mapped[dict[str, Any]] = mapped_column(_JSONB, nullable=False)
+    server_sig: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+
+
+# ---------------------------------------------------------------------------
+# Phase 16: Merkle-Batch CEK Envelopes, Hybrid PQ-TreeKEM & Horizontal Scale
+# ---------------------------------------------------------------------------
+
+
+class ChannelTreeKemNode(Base):
+    """Public node in a channel's Hybrid PQ-TreeKEM ratchet tree."""
+
+    __tablename__ = "channel_treekem_nodes"
+    __table_args__ = (
+        CheckConstraint("node_index >= 0", name="node_index_non_negative"),
+        CheckConstraint("generation_epoch >= 1", name="generation_epoch_positive"),
+    )
+
+    channel_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("channels.id", ondelete="CASCADE"), primary_key=True
+    )
+    node_index: Mapped[int] = mapped_column(Integer, primary_key=True)
+    device_id: Mapped[UUID | None] = mapped_column(_UUID, nullable=True)
+    kem_pub: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    generation_epoch: Mapped[int] = mapped_column(Integer, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=_utcnow,
+        onupdate=_utcnow,
+        server_default=func.now(),
+    )
+
+
+class ChannelTreeKemCommit(Base):
+    """Signed Hybrid PQ-TreeKEM v2 epoch commit record."""
+
+    __tablename__ = "channel_treekem_commits"
+    __table_args__ = (
+        CheckConstraint("epoch >= 1", name="epoch_positive"),
+        CheckConstraint("leaf_count >= 1", name="leaf_count_positive"),
+    )
+
+    channel_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("channels.id", ondelete="CASCADE"), primary_key=True
+    )
+    epoch: Mapped[int] = mapped_column(Integer, primary_key=True)
+    sender_device_id: Mapped[UUID] = mapped_column(_UUID, nullable=False)
+    leaf_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    commit_json: Mapped[dict[str, Any]] = mapped_column(_JSONB, nullable=False)
+    commit_sig: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+
+
+class DistributedRoomState(Base):
+    """Shared multi-worker room state snapshot with optimistic CAS version."""
+
+    __tablename__ = "distributed_room_state"
+
+    channel_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    state_json: Mapped[dict[str, Any]] = mapped_column(_JSONB, nullable=False)
+    version: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default=text("1")
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=_utcnow,
+        onupdate=_utcnow,
+        server_default=func.now(),
+    )
+
+
+class DistributedRateLimit(Base):
+    """Shared multi-worker fixed/sliding window rate limit bucket."""
+
+    __tablename__ = "distributed_rate_limits"
+    __table_args__ = (Index("ix_distributed_rate_limits_expires_at", "expires_at"),)
+
+    bucket_key: Mapped[str] = mapped_column(String(256), primary_key=True)
+    window_start: Mapped[float] = mapped_column(Float, nullable=False)
+    hit_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    expires_at: Mapped[float] = mapped_column(Float, nullable=False)
+
+
+class WsPubsubOverflow(Base):
+    """Overflow storage for PostgreSQL LISTEN/NOTIFY WS fanout payloads > 7500 bytes."""
+
+    __tablename__ = "ws_pubsub_overflow"
+    __table_args__ = (Index("ix_ws_pubsub_overflow_created_at", "created_at"),)
+
+    id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
+    channel: Mapped[str] = mapped_column(String(64), nullable=False)
+    payload_json: Mapped[dict[str, Any]] = mapped_column(_JSONB, nullable=False)
+    origin_worker_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
     )

@@ -5,11 +5,11 @@ from __future__ import annotations
 import logging
 import re
 from datetime import UTC, datetime
-from typing import Literal
+from typing import Any, Literal
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import and_, delete, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -147,6 +147,7 @@ class FriendRequestInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     handle: str
+    intro_token: str | None = Field(default=None, max_length=256)
 
 
 class FriendshipPublic(BaseModel):
@@ -161,6 +162,7 @@ class FriendshipPublic(BaseModel):
     has_avatar: bool = False
     avatar_sha256: str | None = None
     presence: str | None = None
+    activity: dict[str, Any] | None = None
     status: FriendshipStatus
     created_at: datetime
     updated_at: datetime
@@ -174,6 +176,7 @@ def _build_friendship_public(
     is_blocked = row.status == "blocked"
     has_avatar = bool(peer and peer.avatar_sha256)
     presence: str | None = None
+    activity: dict[str, Any] | None = None
     if (
         not is_blocked
         and peer is not None
@@ -182,6 +185,13 @@ def _build_friendship_public(
         and not peer.is_banned
     ):
         presence = ws_hub.get_presence(peer.id) if ws_hub is not None else "offline"
+        if row.status == "accepted" and ws_hub is not None:
+            activity = ws_hub.get_activity_for_viewer(
+                peer.id,
+                row.user_id,
+                is_friend=True,
+                is_blocked=False,
+            )
     return FriendshipPublic(
         id=row.id,
         peer_user_id=row.peer_user_id,
@@ -192,6 +202,7 @@ def _build_friendship_public(
         has_avatar=has_avatar,
         avatar_sha256=peer.avatar_sha256 if (peer is not None and has_avatar) else None,
         presence=presence,
+        activity=activity,
         status=row.status,  # type: ignore[arg-type]
         created_at=row.created_at,
         updated_at=row.updated_at,
@@ -328,6 +339,7 @@ async def send_friend_request(
                 "from_display_name": caller.display_name,
                 "avatar_sha256": caller.avatar_sha256,
                 "to_username": username,
+                **({"intro_token": payload.intro_token} if payload.intro_token else {}),
                 "devices": [
                     {
                         "device_id": str(k.device_id),
@@ -389,6 +401,34 @@ async def send_friend_request(
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=_BLOCKED_GENERIC_DETAIL,
+        )
+
+    existing_mutual = (
+        await db.execute(
+            select(Friendship).where(
+                Friendship.user_id == auth.user.id,
+                Friendship.peer_handle == peer_handle,
+            )
+        )
+    ).scalar_one_or_none()
+    is_already_friends_or_reply = existing_mutual is not None and existing_mutual.status in (
+        "accepted",
+        "pending_in",
+    )
+    from campfire_server.routers.portals_party import check_inbound_reachability
+
+    reach_ok, reach_reason = await check_inbound_reachability(
+        db,
+        target,
+        caller_is_remote=False,
+        caller_is_peered=True,
+        already_friends=is_already_friends_or_reply,
+        intro_token=payload.intro_token,
+    )
+    if not reach_ok:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=reach_reason or "reachability_denied",
         )
 
     caller = await db.get(User, auth.user.id)
@@ -942,9 +982,23 @@ async def block_user(
                 )
 
     if ws_hub is not None:
+        caller_had_target = ws_hub.remove_from_activity_audience(target_id, caller_id)
+        target_had_caller = ws_hub.remove_from_activity_audience(caller_id, target_id)
         await ws_hub.send_to_user(
             caller_id, "friend_updated", _ws_friendship_payload(caller_pub)
         )
+        if caller_had_target:
+            await ws_hub.send_to_user(
+                caller_id,
+                "activity_updated",
+                {"user_id": str(target_id), "activity": None},
+            )
+        if target_had_caller and not target_is_remote:
+            await ws_hub.send_to_user(
+                target_id,
+                "activity_updated",
+                {"user_id": str(caller_id), "activity": None},
+            )
         if target_had_non_blocked:
             await ws_hub.send_to_user(
                 target_id,

@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import secrets
 from pathlib import Path
-from typing import Final
+from typing import Final, Literal
 
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -35,6 +35,13 @@ DEFAULT_CAPABILITIES: Final[list[str]] = [
     "dm_calling_v1",
     "federated_dm_attachments_v1",
     "p2p_file_transfer_v1",
+    "hearth_rituals",
+    "webpush_wakeup",
+    "hearth_traces",
+    "immortal_quorum_v1",
+    "hearth_keeper_v1",
+    "merkle_batch_v1",
+    "treekem_v2",
 ]
 
 # Known .env.example / development placeholders rejected when CAMPFIRE_DEV_MODE=false
@@ -129,6 +136,16 @@ class Settings(BaseSettings):
     p2p_turn_ttl_seconds: int = Field(default=3600, ge=60, le=86400)
 
     log_level: str = Field(default="INFO")
+
+    # Phase 16: pluggable multi-worker horizontal scale backend
+    scale_backend: Literal["memory", "postgres", "redis"] = Field(default="memory")
+    redis_url: SecretStr | None = Field(default=None)
+    worker_id: str = Field(default_factory=lambda: f"w-{secrets.token_hex(6)}")
+
+    # Phase 16.6 cutover defaults (live client sync & SPQR ratchet binding verified)
+    enable_treekem_v2: bool = Field(default=True)
+    enable_deniable_dm_v1: bool = Field(default=True)
+    require_ratchet_for_deniable_dm: bool = Field(default=True)
 
     @field_validator("default_campfire_scene_id")
     @classmethod

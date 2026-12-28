@@ -146,6 +146,44 @@ async def receive_livekit_webhook(request: Request) -> dict[str, str]:
                 "max_occupants": max_occupants,
             },
         )
+        session_factory = getattr(request.app.state, "db_session_factory", None)
+        if session_factory is not None:
+            from campfire_server.routers.hearth import evaluate_campfire_lit_trigger
+            from campfire_server.routers.traces import (
+                EMBER_DELTA_ROOM_JOIN,
+                apply_channel_ember_bump,
+                emit_ember_warmth_updated,
+            )
+
+            ember_res: tuple[float, str, bool] | None = None
+            async with session_factory() as db_session:
+                ch_row = await db_session.get(Channel, channel_id)
+                if ch_row is not None and ch_row.type in ("campfire", "video"):
+                    ember_res = await apply_channel_ember_bump(
+                        db_session, channel_id, EMBER_DELTA_ROOM_JOIN
+                    )
+                    if ember_res is not None:
+                        await db_session.commit()
+            if ember_res is not None and ember_res[2]:
+                await emit_ember_warmth_updated(
+                    ws_hub,
+                    channel_id,
+                    member_ids,
+                    ember_res[0],
+                    ember_res[1],
+                )
+
+            try:
+                actor_uuid = UUID(str(identity))
+            except ValueError:
+                actor_uuid = None
+            await evaluate_campfire_lit_trigger(
+                request.app.state,
+                session_factory,
+                channel_id=channel_id,
+                occupant_count=occupant_count,
+                actor_user_id=actor_uuid,
+            )
         return {"status": "ok", "event": event_name}
 
     if event_name == "participant_left":
@@ -188,6 +226,46 @@ async def receive_livekit_webhook(request: Request) -> dict[str, str]:
                     "user_id": None,
                 },
             )
+        if result.exited_booth is not None:
+            await ws_hub.broadcast_channel(
+                channel_id,
+                member_ids,
+                "booth_state_changed",
+                result.exited_booth,
+            )
+        for table_summary in result.tables_updated:
+            await ws_hub.broadcast_channel(
+                channel_id,
+                member_ids,
+                "table_session_updated",
+                {
+                    "channel_id": str(channel_id),
+                    "table": table_summary,
+                    "actor_user_id": str(identity).lower(),
+                },
+            )
+        if result.bard_updated is not None:
+            await ws_hub.broadcast_channel(
+                channel_id,
+                member_ids,
+                "bard_state_updated",
+                {
+                    "channel_id": str(channel_id),
+                    "bard": result.bard_updated,
+                    "actor_user_id": str(identity).lower(),
+                },
+            )
+        if result.cowatch_updated is not None:
+            await ws_hub.broadcast_channel(
+                channel_id,
+                member_ids,
+                "cowatch_state_updated",
+                {
+                    "channel_id": str(channel_id),
+                    "cowatch": result.cowatch_updated,
+                    "actor_user_id": str(identity).lower(),
+                },
+            )
         if result.released_toast:
             await ws_hub.broadcast_channel(
                 channel_id,
@@ -211,6 +289,9 @@ async def receive_livekit_webhook(request: Request) -> dict[str, str]:
             },
         )
         if result.occupant_count == 0:
+            from campfire_server.routers.hearth import get_campfire_lit_tracker
+
+            await get_campfire_lit_tracker(request.app.state).reset_channel(channel_id)
             dm_calls_mgr = getattr(request.app.state, "dm_calls", None)
             if dm_calls_mgr is not None:
                 active_call = dm_calls_mgr.get_call(channel_id)
@@ -268,6 +349,46 @@ async def receive_livekit_webhook(request: Request) -> dict[str, str]:
                     "user_id": None,
                 },
             )
+        for exited_booth in result.cleared_booths:
+            await ws_hub.broadcast_channel(
+                channel_id,
+                member_ids,
+                "booth_state_changed",
+                exited_booth,
+            )
+        for table_summary in result.tables_updated:
+            await ws_hub.broadcast_channel(
+                channel_id,
+                member_ids,
+                "table_session_updated",
+                {
+                    "channel_id": str(channel_id),
+                    "table": table_summary,
+                    "actor_user_id": None,
+                },
+            )
+        if result.bard_updated is not None:
+            await ws_hub.broadcast_channel(
+                channel_id,
+                member_ids,
+                "bard_state_updated",
+                {
+                    "channel_id": str(channel_id),
+                    "bard": result.bard_updated,
+                    "actor_user_id": None,
+                },
+            )
+        if result.cowatch_updated is not None:
+            await ws_hub.broadcast_channel(
+                channel_id,
+                member_ids,
+                "cowatch_state_updated",
+                {
+                    "channel_id": str(channel_id),
+                    "cowatch": result.cowatch_updated,
+                    "actor_user_id": None,
+                },
+            )
         if result.released_toast:
             await ws_hub.broadcast_channel(
                 channel_id,
@@ -290,6 +411,9 @@ async def receive_livekit_webhook(request: Request) -> dict[str, str]:
                 "max_occupants": max_occupants,
             },
         )
+        from campfire_server.routers.hearth import get_campfire_lit_tracker
+
+        await get_campfire_lit_tracker(request.app.state).reset_channel(channel_id)
         return {"status": "ok", "event": event_name}
 
     return {"status": "ignored", "event": str(event_name)}

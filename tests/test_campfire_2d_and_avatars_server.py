@@ -98,7 +98,8 @@ def test_all_three_manifests_load_and_sort_stably() -> None:
         assert "keepers" not in manifest.raw
 
         audio_zones = manifest.raw.get("audio_zones")
-        assert isinstance(audio_zones, list) and len(audio_zones) == 2
+        expected_zone_count = 3 if manifest.scene_id == "medieval_tavern_2d_v1" else 2
+        assert isinstance(audio_zones, list) and len(audio_zones) == expected_zone_count
         assert all(
             isinstance(z, dict) and str(z.get("id", "")).startswith("AudioZone_")
             for z in audio_zones

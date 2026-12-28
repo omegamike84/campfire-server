@@ -12,6 +12,7 @@ import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any, Literal
+from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 import httpx
@@ -26,10 +27,17 @@ from campfire_server.db.models import (
     AccountClaimToken,
     AiAgentConfig,
     AiMemoryRequest,
+    Attachment,
     Channel,
     ChannelMember,
+    CustomAvatarAsset,
+    CustomJukeboxTrack,
+    CustomRoom,
+    HearthSpark,
+    HearthTrace,
     ModerationLog,
     PasswordResetToken,
+    PushSubscription,
     ServerSettings,
     Session,
     User,
@@ -56,6 +64,7 @@ from campfire_server.security.deps import (
     check_moderation_hierarchy,
     check_role_assignment_allowed,
     get_db,
+    invalidate_auth_cache,
     require_role,
 )
 from campfire_server.security.images import validate_image_bytes
@@ -67,6 +76,10 @@ from campfire_server.security.server_secrets import (
     save_encrypted_server_secrets,
 )
 from campfire_server.security.smtp import has_control_chars
+from campfire_server.security.ssrf import (
+    SsrfValidationError,
+    validate_and_resolve_federation_url,
+)
 from campfire_server.security.tokens import (
     decode_b64_bytes,
     generate_opaque_token,
@@ -547,6 +560,7 @@ async def update_user_role(
     )
     await db.commit()
     await db.refresh(target)
+    invalidate_auth_cache(request, user_id=target.id)
 
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
     await _broadcast_member_updated(ws_hub, target, action="role_changed")
@@ -702,6 +716,8 @@ async def ban_user(
         )
 
     await db.execute(delete(ChannelMember).where(ChannelMember.user_id == target.id))
+    await db.execute(delete(HearthSpark).where(HearthSpark.user_id == target.id))
+    await db.execute(delete(PushSubscription).where(PushSubscription.user_id == target.id))
     await db.flush()
 
     private_ch_ids = [cid for cid, is_priv, _ in accessible_channels if is_priv]
@@ -823,6 +839,51 @@ async def ban_user(
                     },
                     exclude_user_id=target_id,
                 )
+            if leave_result is not None and leave_result.exited_booth is not None:
+                await ws_hub.broadcast_channel(
+                    ch_id,
+                    rot_members,
+                    "booth_state_changed",
+                    leave_result.exited_booth,
+                    exclude_user_id=target_id,
+                )
+            if leave_result is not None:
+                for table_summary in leave_result.tables_updated:
+                    await ws_hub.broadcast_channel(
+                        ch_id,
+                        rot_members,
+                        "table_session_updated",
+                        {
+                            "channel_id": str(ch_id),
+                            "table": table_summary,
+                            "actor_user_id": str(target_id),
+                        },
+                        exclude_user_id=target_id,
+                    )
+            if leave_result is not None and leave_result.bard_updated is not None:
+                await ws_hub.broadcast_channel(
+                    ch_id,
+                    rot_members,
+                    "bard_state_updated",
+                    {
+                        "channel_id": str(ch_id),
+                        "bard": leave_result.bard_updated,
+                        "actor_user_id": str(target_id),
+                    },
+                    exclude_user_id=target_id,
+                )
+            if leave_result is not None and leave_result.cowatch_updated is not None:
+                await ws_hub.broadcast_channel(
+                    ch_id,
+                    rot_members,
+                    "cowatch_state_updated",
+                    {
+                        "channel_id": str(ch_id),
+                        "cowatch": leave_result.cowatch_updated,
+                        "actor_user_id": str(target_id),
+                    },
+                    exclude_user_id=target_id,
+                )
             await ws_hub.broadcast_channel(
                 ch_id,
                 rot_members,
@@ -838,6 +899,7 @@ async def ban_user(
                 exclude_user_id=target_id,
             )
 
+    invalidate_auth_cache(request, user_id=target_id)
     if ws_hub is not None:
         if target_is_guest:
             ws_hub.clear_guest_channels(target_id)
@@ -914,6 +976,7 @@ async def unban_user(
     )
     await db.commit()
     await db.refresh(target)
+    invalidate_auth_cache(request, user_id=target.id)
 
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
     await _broadcast_member_updated(ws_hub, target, action="unban")
@@ -1147,6 +1210,7 @@ async def reset_user_mfa(
     )
     await db.commit()
     await db.refresh(target)
+    invalidate_auth_cache(request, user_id=target.id)
 
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
     if ws_hub is not None:
@@ -1346,6 +1410,47 @@ async def update_admin_settings(
                             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                             detail=f"smtp.{key} must not contain control characters",
                         )
+                    if key == "host":
+                        raw_host = str(value).strip()
+                        try:
+                            parsed_host = urlsplit(f"https://{raw_host}")
+                            parsed_port = parsed_host.port
+                        except ValueError as exc:
+                            raise HTTPException(
+                                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                                detail=f"smtp.host is malformed: {exc}",
+                            ) from exc
+                        if (
+                            parsed_host.path
+                            or parsed_host.query
+                            or parsed_host.fragment
+                            or parsed_host.username is not None
+                            or parsed_host.password is not None
+                            or "@" in parsed_host.netloc
+                            or parsed_port is not None
+                            or "/" in raw_host
+                            or "?" in raw_host
+                            or "#" in raw_host
+                        ):
+                            raise HTTPException(
+                                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                                detail=(
+                                    "smtp.host must be a bare hostname or IP address "
+                                    "without path, query, or port"
+                                ),
+                            )
+                        try:
+                            validate_and_resolve_federation_url(
+                                f"https://{raw_host}",
+                                allowlist=(),
+                                resolve_dns=True,
+                            )
+                        except SsrfValidationError as exc:
+                            raise HTTPException(
+                                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                                detail=f"smtp.host rejected by SSRF guard: {exc}",
+                            ) from exc
+                        value = raw_host
                     smtp_cfg[key] = value
         if not cfg.dev_mode and smtp_cfg.get("host"):
             eff_use_tls, eff_starttls = _resolve_smtp_tls_flags(smtp_cfg)
@@ -1389,6 +1494,8 @@ async def update_admin_settings(
     await db.commit()
     await db.refresh(row)
 
+    for ai_bot_id in ai_agent_ids_to_disconnect:
+        invalidate_auth_cache(request, user_id=ai_bot_id)
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
     if ws_hub is not None and ai_agent_ids_to_disconnect:
         for ai_bot_id in ai_agent_ids_to_disconnect:
@@ -1521,49 +1628,18 @@ def _resolve_server_version(cfg: Settings) -> str:
         return cfg.server_version
 
 
-def _collect_storage_stats(uploads_dir: Path) -> AdminHealthStorage:
-    """Walk ``uploads_dir`` off the event loop without following symlinks."""
-    uploads_bytes = 0
-    uploads_file_count = 0
-
-    if uploads_dir.exists() and not uploads_dir.is_symlink() and uploads_dir.is_dir():
-        stack: list[Path] = [uploads_dir]
-        while stack:
-            current = stack.pop()
-            try:
-                with os.scandir(current) as entries:
-                    for entry in entries:
-                        try:
-                            if entry.is_symlink():
-                                continue
-                            if entry.is_file(follow_symlinks=False):
-                                uploads_bytes += entry.stat(follow_symlinks=False).st_size
-                                uploads_file_count += 1
-                            elif entry.is_dir(follow_symlinks=False):
-                                stack.append(Path(entry.path))
-                        except OSError:
-                            continue
-            except OSError:
-                continue
-
-    disk_free_bytes = 0
-    disk_total_bytes = 0
+def _collect_disk_usage(uploads_dir: Path) -> tuple[int, int]:
+    """Read filesystem free/total bytes off the event loop without following symlinks."""
+    if uploads_dir.is_symlink():
+        return 0, 0
     probe_path = uploads_dir
     while not probe_path.exists() and probe_path.parent != probe_path:
         probe_path = probe_path.parent
     try:
         usage = shutil.disk_usage(probe_path)
-        disk_free_bytes = int(usage.free)
-        disk_total_bytes = int(usage.total)
+        return int(usage.free), int(usage.total)
     except OSError:
-        pass
-
-    return AdminHealthStorage(
-        uploads_bytes=uploads_bytes,
-        uploads_file_count=uploads_file_count,
-        disk_free_bytes=disk_free_bytes,
-        disk_total_bytes=disk_total_bytes,
-    )
+        return 0, 0
 
 
 async def _probe_admin_livekit(
@@ -1661,9 +1737,65 @@ async def get_admin_health(
         db_ok = False
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
-    livekit_status, storage_stats = await asyncio.gather(
+    uploads_bytes = 0
+    uploads_file_count = 0
+    if db_ok and not cfg.uploads_dir.is_symlink():
+        att_bytes, att_count = (
+            await db.execute(
+                select(
+                    func.coalesce(func.sum(Attachment.ciphertext_byte_size), 0),
+                    func.count(Attachment.id),
+                )
+            )
+        ).one()
+        rm_bytes, rm_count = (
+            await db.execute(
+                select(
+                    func.coalesce(func.sum(CustomRoom.ciphertext_byte_size), 0),
+                    func.count(CustomRoom.id),
+                ).where(CustomRoom.ciphertext_byte_size > 0)
+            )
+        ).one()
+        jb_bytes, jb_count = (
+            await db.execute(
+                select(
+                    func.coalesce(func.sum(CustomJukeboxTrack.ciphertext_byte_size), 0),
+                    func.count(CustomJukeboxTrack.id),
+                ).where(CustomJukeboxTrack.ciphertext_byte_size > 0)
+            )
+        ).one()
+        av_bytes, av_count = (
+            await db.execute(
+                select(
+                    func.coalesce(func.sum(CustomAvatarAsset.ciphertext_byte_size), 0),
+                    func.count(CustomAvatarAsset.id),
+                ).where(CustomAvatarAsset.ciphertext_byte_size > 0)
+            )
+        ).one()
+        tr_bytes, tr_count = (
+            await db.execute(
+                select(
+                    func.coalesce(func.sum(HearthTrace.ciphertext_byte_size), 0),
+                    func.count(HearthTrace.id),
+                ).where(HearthTrace.ciphertext_byte_size > 0)
+            )
+        ).one()
+        uploads_bytes = (
+            int(att_bytes) + int(rm_bytes) + int(jb_bytes) + int(av_bytes) + int(tr_bytes)
+        )
+        uploads_file_count = (
+            int(att_count) + int(rm_count) + int(jb_count) + int(av_count) + int(tr_count)
+        )
+
+    livekit_status, (disk_free_bytes, disk_total_bytes) = await asyncio.gather(
         _probe_admin_livekit(request, cfg),
-        asyncio.to_thread(_collect_storage_stats, cfg.uploads_dir),
+        asyncio.to_thread(_collect_disk_usage, cfg.uploads_dir),
+    )
+    storage_stats = AdminHealthStorage(
+        uploads_bytes=uploads_bytes,
+        uploads_file_count=uploads_file_count,
+        disk_free_bytes=disk_free_bytes,
+        disk_total_bytes=disk_total_bytes,
     )
 
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)

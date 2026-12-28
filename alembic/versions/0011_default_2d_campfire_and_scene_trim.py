@@ -56,19 +56,19 @@ def upgrade() -> None:
 
     op.execute(
         sa.text(
-            f"UPDATE server_settings SET default_campfire_scene_id = 'retro_forest_camp_2d_v1' "
+            f"UPDATE server_settings SET default_campfire_scene_id = 'retro_forest_camp_2d_v1' "  # noqa: S608
             f"WHERE default_campfire_scene_id IN ({retired_all_sql})"
         )
     )
     op.execute(
         sa.text(
-            f"UPDATE channels SET scene_id = 'retro_forest_camp_2d_v1', theme_tag = 'fantasy' "
+            f"UPDATE channels SET scene_id = 'retro_forest_camp_2d_v1', theme_tag = 'fantasy' "  # noqa: S608
             f"WHERE type = 'campfire' AND scene_id IN ({retired_2d_sql})"
         )
     )
     op.execute(
         sa.text(
-            f"UPDATE channels SET scene_id = 'forest_camp_v1', theme_tag = 'fantasy' "
+            f"UPDATE channels SET scene_id = 'forest_camp_v1', theme_tag = 'fantasy' "  # noqa: S608
             f"WHERE type = 'campfire' AND scene_id IN ({retired_3d_sql})"
         )
     )

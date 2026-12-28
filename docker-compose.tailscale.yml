@@ -1,0 +1,13 @@
+# Docker Compose override for Tailscale MagicDNS deployment mode.
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.tailscale.yml up -d --build
+#
+# Expects TLS certs provisioned via `tailscale cert` at:
+#   ./certs/${CAMPFIRE_DOMAIN}.crt
+#   ./certs/${CAMPFIRE_DOMAIN}.key
+
+services:
+  caddy:
+    volumes:
+      - ./Caddyfile.tailscale:/etc/caddy/Caddyfile:ro
+      - ./certs:/etc/caddy/certs:ro

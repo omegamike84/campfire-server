@@ -16,18 +16,23 @@ No custom cryptographic primitives are implemented here.
 from __future__ import annotations
 
 import asyncio
+import base64
 import ctypes
 import ctypes.util
 import functools
 import hashlib
+import hmac
 import json
 import os
+import re
 import struct
 import threading
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from typing import Any, Final
+from urllib.parse import urlsplit
 from uuid import UUID
 
 import argon2
@@ -118,6 +123,16 @@ ROOM_PACK_SIG_DOMAIN: Final[bytes] = b"campfire-room-pack-sig-v1|"
 JUKEBOX_SIG_DOMAIN: Final[bytes] = b"campfire-jukebox-sig-v1|"
 AVATAR_ASSET_SIG_DOMAIN: Final[bytes] = b"campfire-avatar-asset-sig-v1|"
 MEK_INFO_PREFIX: Final[bytes] = b"campfire-livekit-e2ee-v1|"
+BOOTH_KEY_AAD_PREFIX: Final[bytes] = b"campfire-booth-key-v1|"
+BOOTH_KEY_SIG_DOMAIN: Final[bytes] = b"campfire-booth-key-sig-v1|"
+BOOTH_MEK_INFO_PREFIX: Final[bytes] = b"campfire-booth-mek-v1|"
+CARTRIDGE_PACK_SIG_DOMAIN: Final[bytes] = b"campfire-cartridge-pack-sig-v1|"
+TABLE_STATE_AAD_PREFIX: Final[bytes] = b"campfire-table-state-v1|"
+TABLE_STATE_SIG_DOMAIN: Final[bytes] = b"campfire-table-sig-v1|"
+TABLE_SLICE_AAD_PREFIX: Final[bytes] = b"campfire-table-slice-v1|"
+TABLE_SLICE_SIG_DOMAIN: Final[bytes] = b"campfire-table-slice-sig-v1|"
+RNG_COMMIT_PREFIX: Final[bytes] = b"campfire-table-rng-commit-v1|"
+RNG_SEED_PREFIX: Final[bytes] = b"campfire-table-rng-seed-v1|"
 AUTH_SECRET_INFO: Final[bytes] = b"campfire-auth-v1"
 VAULT_KEY_INFO: Final[bytes] = b"campfire-vault-v1"
 RECOVERY_AUTH_INFO: Final[bytes] = b"campfire-recovery-auth-v1"
@@ -130,8 +145,69 @@ SERVER_SECRET_INFO_PREFIX: Final[bytes] = b"campfire-server-secret-v1|"
 FED_S2S_SIG_DOMAIN: Final[bytes] = b"campfire-fed-s2s-v1|"
 GUEST_PASSPORT_SIG_DOMAIN: Final[bytes] = b"campfire-guest-passport-v1|"
 SERVER_CARD_SIG_DOMAIN: Final[bytes] = b"campfire-server-card-v1|"
+WELL_KNOWN_SIG_DOMAIN: Final[bytes] = b"campfire-well-known-sig-v1|"
 P2P_SIG_DOMAIN: Final[bytes] = b"campfire-p2p-sig-v1|"
+SPARK_NOTE_AAD_PREFIX: Final[bytes] = b"campfire-spark-note-v1|"
+SPARK_SIG_DOMAIN: Final[bytes] = b"campfire-spark-sig-v1|"
+TRACE_META_AAD_PREFIX: Final[bytes] = b"campfire-trace-meta-v1|"
+TRACE_BLOB_AAD_PREFIX: Final[bytes] = b"campfire-trace-blob-v1|"
+TRACE_SIG_DOMAIN: Final[bytes] = b"campfire-trace-sig-v1|"
+PARTY_WHISPER_AAD_PREFIX: Final[bytes] = b"campfire-party-whisper-v1|"
+PARTY_WHISPER_SIG_DOMAIN: Final[bytes] = b"campfire-party-whisper-sig-v1|"
+VISIT_KEY_AAD_PREFIX: Final[bytes] = b"campfire-visit-key-v1|"
+VISIT_KEY_SIG_DOMAIN: Final[bytes] = b"campfire-visit-key-sig-v1|"
+SENDER_CHAIN_INIT_PREFIX: Final[bytes] = b"campfire-sender-chain-v1|"
+MSG_RATCHET_STEP_INFO: Final[bytes] = b"campfire-msg-ratchet-v1"
+MSG_RATCHET_AAD_PREFIX: Final[bytes] = b"campfire-msg-ratchet-aad-v1|"
+PREKEY_SIG_DOMAIN: Final[bytes] = b"campfire-prekey-sig-v1|"
+PQXDH_SALT: Final[bytes] = b"campfire-pqxdh-v1"
+SPQR_DH_RATCHET_INFO: Final[bytes] = b"campfire-dm-dh-ratchet-v1"
+SPQR_PQ_RATCHET_INFO: Final[bytes] = b"campfire-dm-pq-ratchet-v1"
+SPQR_CHAIN_STEP_INFO: Final[bytes] = b"campfire-dm-chain-v1"
 FEDERATED_DM_NAMESPACE_UUID: Final[UUID] = UUID("6f4e6a9c-3b2a-4c11-9d8e-7a5b2c1d0e8f")
+
+# Phase 15: Immortal Communities & Hearth Keeper domain separation prefixes
+COMMUNITY_ROOT_DOMAIN: Final[bytes] = b"campfire-community-root-v1|"
+COMMUNITY_MIGRATION_SIG_DOMAIN: Final[bytes] = b"campfire-community-migration-v1|"
+COMMUNITY_QUORUM_UPDATE_SIG_DOMAIN: Final[bytes] = b"campfire-community-quorum-update-v1|"
+REPLICATION_LOG_SIG_DOMAIN: Final[bytes] = b"campfire-replication-log-v1|"
+REPLICATION_GENESIS_PREV_HASH: Final[str] = "0" * 96
+REPLICATION_ENTRY_TYPES: Final[frozenset[str]] = frozenset(
+    {
+        "channel_state",
+        "identity_key",
+        "cek_envelope",
+        "message_ciphertext",
+        "message_tombstone",
+        "blob_manifest",
+        "poll_ciphertext",
+        "trace_ciphertext",
+    }
+)
+MIN_COMMUNITY_STEWARDS: Final[int] = 1
+MAX_COMMUNITY_STEWARDS: Final[int] = 16
+MAX_MIGRATION_REASON_LEN: Final[int] = 256
+MAX_ISSUED_AT_FUTURE_SKEW_SECONDS: Final[int] = 300
+_HEX_SHA384_LOWER_PATTERN: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{96}$")
+_STRICT_UTC_ISO_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|\+00:00)$"
+)
+
+# Phase 16: Merkle-Batch CEK Envelopes & Hybrid PQ-TreeKEM (O(log D))
+PQC_TREEKEM_SUITE_VERSION: Final[str] = "mlkem768-mldsa65-aes256gcm-treekem-v2"
+CEK_MERKLE_LEAF_DOMAIN: Final[bytes] = b"campfire-cek-merkle-leaf-v1|"
+CEK_MERKLE_NODE_DOMAIN: Final[bytes] = b"campfire-cek-merkle-node-v1|"
+CEK_MERKLE_BATCH_SIG_DOMAIN: Final[bytes] = b"campfire-cek-merkle-batch-sig-v1|"
+TREEKEM_COMMIT_SIG_DOMAIN: Final[bytes] = b"campfire-treekem-commit-sig-v2|"
+MERKLE_HASH_LEN: Final[int] = FINGERPRINT_SHA384_LEN  # 48 B (SHA-384)
+MAX_MERKLE_PROOF_DEPTH: Final[int] = 32
+
+
+def canonical_json_bytes(obj: Any) -> bytes:
+    """Serialize ``obj`` to canonical compact UTF-8 JSON (``ensure_ascii=False``)."""
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
+        "utf-8"
+    )
 
 
 def canonical_json_compact(obj: Any) -> str:
@@ -983,6 +1059,76 @@ def build_p2p_signal_aad(
     )
 
 
+def build_spark_note_aad(
+    channel_id: str | bytes,
+    spark_id: str | bytes,
+    user_id: str | bytes,
+    epoch: int,
+) -> bytes:
+    """Build canonical AES-256-GCM AAD for an E2EE Hearth Spark note bundle."""
+    if isinstance(epoch, bool) or epoch < 1:
+        raise ValueError(f"epoch must be >= 1, got {epoch}")
+    ch = _to_utf8_no_pipe(channel_id, "channel_id").lower()
+    sid = _to_utf8_no_pipe(spark_id, "spark_id").lower()
+    uid = _to_utf8_no_pipe(user_id, "user_id").lower()
+    if not ch or not sid or not uid:
+        raise ValueError("channel_id, spark_id, and user_id must be non-empty")
+    return (
+        SPARK_NOTE_AAD_PREFIX
+        + ch
+        + b"|"
+        + sid
+        + b"|"
+        + uid
+        + b"|"
+        + str(epoch).encode("ascii")
+    )
+
+
+def build_trace_meta_aad(
+    channel_id: str | bytes,
+    trace_id: str | bytes,
+    surface_id: str | bytes,
+    author_id: str | bytes,
+    epoch: int,
+) -> bytes:
+    """Build canonical AES-256-GCM AAD for an E2EE Hearth Trace metadata bundle."""
+    if isinstance(epoch, bool) or epoch < 1:
+        raise ValueError(f"epoch must be >= 1, got {epoch}")
+    ch = _to_utf8_no_pipe(channel_id, "channel_id").lower()
+    tid = _to_utf8_no_pipe(trace_id, "trace_id").lower()
+    surf = _to_utf8_no_pipe(surface_id, "surface_id")
+    aid = _to_utf8_no_pipe(author_id, "author_id").lower()
+    if not ch or not tid or not surf or not aid:
+        raise ValueError("channel_id, trace_id, surface_id, and author_id must be non-empty")
+    return (
+        TRACE_META_AAD_PREFIX
+        + ch
+        + b"|"
+        + tid
+        + b"|"
+        + surf
+        + b"|"
+        + aid
+        + b"|"
+        + str(epoch).encode("ascii")
+    )
+
+
+def build_trace_blob_aad(
+    channel_id: str | bytes,
+    trace_id: str | bytes,
+    surface_id: str | bytes,
+) -> bytes:
+    """Build canonical AES-256-GCM AAD for an E2EE Hearth Trace encrypted blob."""
+    ch = _to_utf8_no_pipe(channel_id, "channel_id").lower()
+    tid = _to_utf8_no_pipe(trace_id, "trace_id").lower()
+    surf = _to_utf8_no_pipe(surface_id, "surface_id")
+    if not ch or not tid or not surf:
+        raise ValueError("channel_id, trace_id, and surface_id must be non-empty")
+    return TRACE_BLOB_AAD_PREFIX + ch + b"|" + tid + b"|" + surf
+
+
 def build_cek_envelope_aad(
     channel_id: str | bytes,
     epoch: int,
@@ -1009,6 +1155,19 @@ def build_cek_envelope_aad(
         + b"|"
         + recipient
     )
+
+
+def build_cek_envelope_sig_payload(
+    channel_id: str | bytes,
+    epoch: int,
+    sender_device_id: str | bytes,
+    recipient_device_id: str | bytes,
+    kem_ciphertext: bytes,
+    wrapped_cek: bytes,
+) -> bytes:
+    """Build canonical payload signed for a wrapped CEK envelope (without domain prefix)."""
+    aad = build_cek_envelope_aad(channel_id, epoch, sender_device_id, recipient_device_id)
+    return aad + b"|" + kem_ciphertext + wrapped_cek
 
 
 def build_poll_question_aad(
@@ -1482,6 +1641,287 @@ def derive_mek(cek: bytes, channel_id: str | bytes, epoch: int) -> bytes:
     return hkdf_sha384(ikm=cek, salt=b"", info=info, length=AES256GCM_KEY_LEN)
 
 
+def build_booth_key_aad(
+    channel_id: str,
+    booth_id: str,
+    booth_epoch: int,
+    sender_device_id: str,
+    recipient_device_id: str,
+) -> bytes:
+    """Build canonical AES-256-GCM AAD for a PQ-wrapped spatial booth key envelope.
+
+    Preserves ``booth_id`` exact case (``.strip()`` only) and lowercases UUID fields.
+    """
+    if isinstance(booth_epoch, bool) or not isinstance(booth_epoch, int) or booth_epoch < 1:
+        raise ValueError(f"booth_epoch must be >= 1, got {booth_epoch}")
+    cid = channel_id.strip().lower()
+    bid = booth_id.strip()
+    sdev = sender_device_id.strip().lower()
+    rdev = recipient_device_id.strip().lower()
+    if not cid or not bid or not sdev or not rdev:
+        raise ValueError(
+            "channel_id, booth_id, sender_device_id, and recipient_device_id must be non-empty"
+        )
+    for field_name, val in (
+        ("channel_id", cid),
+        ("booth_id", bid),
+        ("sender_device_id", sdev),
+        ("recipient_device_id", rdev),
+    ):
+        if "|" in val:
+            raise ValueError(f"AAD field {field_name!r} must not contain '|'")
+    return BOOTH_KEY_AAD_PREFIX + f"{cid}|{bid}|{booth_epoch}|{sdev}|{rdev}".encode()
+
+
+def _validate_aad_uuid_field(value: UUID | str, field_name: str) -> str:
+    cleaned = str(value).strip().lower()
+    if not cleaned:
+        raise ValueError(f"AAD field {field_name!r} must be non-empty")
+    if "|" in cleaned or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        raise ValueError(f"AAD field {field_name!r} must not contain '|' or control characters")
+    return cleaned
+
+
+def build_party_whisper_aad(
+    channel_id: UUID | str,
+    party_id: UUID | str,
+    party_epoch: int,
+    sender_device_id: UUID | str,
+    recipient_device_id: UUID | str,
+) -> bytes:
+    """Build canonical AES-256-GCM AAD for a PQ-wrapped squad whisper key (``MEK_party``)."""
+    if isinstance(party_epoch, bool) or not isinstance(party_epoch, int) or party_epoch < 1:
+        raise ValueError(f"party_epoch must be >= 1, got {party_epoch}")
+    cid = _validate_aad_uuid_field(channel_id, "channel_id")
+    pid = _validate_aad_uuid_field(party_id, "party_id")
+    sdev = _validate_aad_uuid_field(sender_device_id, "sender_device_id")
+    rdev = _validate_aad_uuid_field(recipient_device_id, "recipient_device_id")
+    return PARTY_WHISPER_AAD_PREFIX + f"{cid}|{pid}|{party_epoch}|{sdev}|{rdev}".encode()
+
+
+def build_visit_key_aad(
+    channel_id: UUID | str,
+    visit_epoch: int,
+    sender_device_id: UUID | str,
+    recipient_device_id: UUID | str,
+) -> bytes:
+    """Build canonical AES-256-GCM AAD for a PQ-wrapped ephemeral ``CEK_visit`` envelope."""
+    if isinstance(visit_epoch, bool) or not isinstance(visit_epoch, int) or visit_epoch < 1:
+        raise ValueError(f"visit_epoch must be >= 1, got {visit_epoch}")
+    cid = _validate_aad_uuid_field(channel_id, "channel_id")
+    sdev = _validate_aad_uuid_field(sender_device_id, "sender_device_id")
+    rdev = _validate_aad_uuid_field(recipient_device_id, "recipient_device_id")
+    return VISIT_KEY_AAD_PREFIX + f"{cid}|{visit_epoch}|{sdev}|{rdev}".encode()
+
+
+def build_prekey_sig_payload(
+    device_id: UUID | str,
+    signed_prekey_id: int,
+    spk_x25519_pub: bytes,
+    spk_mlkem_pub: bytes,
+) -> bytes:
+    """Build canonical payload signed under ``PREKEY_SIG_DOMAIN`` for a device's SPK."""
+    if (
+        isinstance(signed_prekey_id, bool)
+        or not isinstance(signed_prekey_id, int)
+        or signed_prekey_id < 1
+    ):
+        raise ValueError(f"signed_prekey_id must be >= 1, got {signed_prekey_id}")
+    if len(spk_x25519_pub) != X25519_PUB_LEN:
+        raise ValueError(
+            f"spk_x25519_pub must be {X25519_PUB_LEN} bytes, got {len(spk_x25519_pub)}"
+        )
+    if len(spk_mlkem_pub) != MLKEM768_PUB_LEN:
+        raise ValueError(
+            f"spk_mlkem_pub must be {MLKEM768_PUB_LEN} bytes, got {len(spk_mlkem_pub)}"
+        )
+    return (
+        f"{str(device_id).lower()}|{signed_prekey_id}|".encode()
+        + spk_x25519_pub
+        + spk_mlkem_pub
+    )
+
+
+def derive_booth_mek(
+    booth_secret: bytes,
+    channel_id: str,
+    booth_id: str,
+    booth_epoch: int,
+) -> bytes:
+    """Derive 32-byte isolated spatial booth LiveKit SFrame Media Epoch Key (MEK_booth).
+
+    Preserves ``booth_id`` exact case (``.strip()`` only) and lowercases ``channel_id``.
+    """
+    if len(booth_secret) != AES256GCM_KEY_LEN:
+        raise ValueError(
+            f"booth_secret must be {AES256GCM_KEY_LEN} bytes, got {len(booth_secret)}"
+        )
+    if isinstance(booth_epoch, bool) or not isinstance(booth_epoch, int) or booth_epoch < 1:
+        raise ValueError(f"booth_epoch must be >= 1, got {booth_epoch}")
+    cid = channel_id.strip().lower()
+    bid = booth_id.strip()
+    if not cid or not bid:
+        raise ValueError("channel_id and booth_id must be non-empty")
+    if "|" in cid:
+        raise ValueError("channel_id must not contain '|'")
+    if "|" in bid:
+        raise ValueError("booth_id must not contain '|'")
+    info = BOOTH_MEK_INFO_PREFIX + f"{cid}|{bid}|{booth_epoch}".encode()
+    return hkdf_sha384(ikm=booth_secret, salt=b"", info=info, length=AES256GCM_KEY_LEN)
+
+
+# ---------------------------------------------------------------------------
+# 4b. Tabletop WASM Cartridges, Ephemeral State/Slices & Commit-Reveal RNG
+# ---------------------------------------------------------------------------
+
+_TABLE_CONTROL_CHARS_RE: Final[re.Pattern[str]] = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_HEX_SHA384_DIGEST_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-fA-F]{96}$")
+
+
+def _validate_table_field(value: str, field_name: str, *, lowercase: bool = False) -> str:
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"{field_name} must be a non-empty string")
+    if "|" in value:
+        raise ValueError(f"{field_name} must not contain '|'")
+    if _TABLE_CONTROL_CHARS_RE.search(value):
+        raise ValueError(f"{field_name} must not contain control characters")
+    if not value.strip():
+        raise ValueError(f"{field_name} must not be blank")
+    return value.lower() if lowercase else value
+
+
+def _validate_sha384_hex(value: str, field_name: str) -> str:
+    if not isinstance(value, str) or not _HEX_SHA384_DIGEST_RE.fullmatch(value):
+        raise ValueError(f"{field_name} must be a 96-character hex SHA-384 digest")
+    return value.lower()
+
+
+def build_cartridge_pack_sig_payload(
+    cartridge_id: str,
+    version: str,
+    wasm_sha384: str,
+    manifest_sha384: str,
+) -> bytes:
+    """Build canonical payload signed under ``CARTRIDGE_PACK_SIG_DOMAIN``."""
+    cid = _validate_table_field(cartridge_id, "cartridge_id")
+    ver = _validate_table_field(version, "version")
+    w_hex = _validate_sha384_hex(wasm_sha384, "wasm_sha384")
+    m_hex = _validate_sha384_hex(manifest_sha384, "manifest_sha384")
+    return CARTRIDGE_PACK_SIG_DOMAIN + f"{cid}|{ver}|{w_hex}|{m_hex}".encode()
+
+
+def build_table_state_aad(
+    channel_id: UUID | str,
+    table_id: str,
+    cartridge_id: str,
+    table_epoch: int,
+    seq: int,
+    sender_device_id: UUID | str,
+) -> bytes:
+    """Build canonical AES-256-GCM AAD for a tabletop state/RNG envelope.
+
+    Preserves exact ``table_id`` case and lowercases UUID fields.
+    """
+    if isinstance(table_epoch, bool) or not isinstance(table_epoch, int) or table_epoch < 1:
+        raise ValueError(f"table_epoch must be >= 1, got {table_epoch}")
+    if isinstance(seq, bool) or not isinstance(seq, int) or seq < 0:
+        raise ValueError(f"seq must be >= 0, got {seq}")
+    cid = _validate_table_field(str(channel_id), "channel_id", lowercase=True)
+    tid = _validate_table_field(table_id, "table_id")
+    cart_id = _validate_table_field(cartridge_id, "cartridge_id")
+    sdev = _validate_table_field(str(sender_device_id), "sender_device_id", lowercase=True)
+    return TABLE_STATE_AAD_PREFIX + f"{cid}|{tid}|{cart_id}|{table_epoch}|{seq}|{sdev}".encode()
+
+
+def build_table_slice_aad(
+    channel_id: UUID | str,
+    table_id: str,
+    table_epoch: int,
+    seat_index: int,
+    sender_device_id: UUID | str,
+    recipient_device_id: UUID | str,
+) -> bytes:
+    """Build canonical AES-256-GCM AAD for a PQ-wrapped tabletop private seat slice.
+
+    Preserves exact ``table_id`` case and lowercases UUID fields.
+    """
+    if isinstance(table_epoch, bool) or not isinstance(table_epoch, int) or table_epoch < 1:
+        raise ValueError(f"table_epoch must be >= 1, got {table_epoch}")
+    if (
+        isinstance(seat_index, bool)
+        or not isinstance(seat_index, int)
+        or not (0 <= seat_index <= 7)
+    ):
+        raise ValueError(f"seat_index must be in [0, 7], got {seat_index}")
+    cid = _validate_table_field(str(channel_id), "channel_id", lowercase=True)
+    tid = _validate_table_field(table_id, "table_id")
+    sdev = _validate_table_field(str(sender_device_id), "sender_device_id", lowercase=True)
+    rdev = _validate_table_field(str(recipient_device_id), "recipient_device_id", lowercase=True)
+    return TABLE_SLICE_AAD_PREFIX + f"{cid}|{tid}|{table_epoch}|{seat_index}|{sdev}|{rdev}".encode()
+
+
+def compute_rng_commit(
+    channel_id: UUID | str,
+    table_id: str,
+    round_id: int,
+    seat_index: int,
+    salt: bytes,
+    seed: bytes,
+) -> bytes:
+    """Compute canonical HMAC-SHA384 commitment for tabletop commit-reveal RNG."""
+    if isinstance(round_id, bool) or not isinstance(round_id, int) or round_id < 0:
+        raise ValueError(f"round_id must be >= 0, got {round_id}")
+    if (
+        isinstance(seat_index, bool)
+        or not isinstance(seat_index, int)
+        or not (0 <= seat_index <= 7)
+    ):
+        raise ValueError(f"seat_index must be in [0, 7], got {seat_index}")
+    if not isinstance(salt, (bytes, bytearray)) or len(salt) != 32:
+        raise ValueError(f"salt must be 32 bytes, got {len(salt)}")
+    if not isinstance(seed, (bytes, bytearray)) or len(seed) != 32:
+        raise ValueError(f"seed must be 32 bytes, got {len(seed)}")
+    cid = _validate_table_field(str(channel_id), "channel_id", lowercase=True)
+    tid = _validate_table_field(table_id, "table_id")
+    msg = RNG_COMMIT_PREFIX + f"{cid}|{tid}|{round_id}|{seat_index}|".encode() + bytes(seed)
+    return hmac.new(bytes(salt), msg, hashlib.sha384).digest()
+
+
+def derive_rng_round_seed(
+    channel_id: UUID | str,
+    table_id: str,
+    round_id: int,
+    seat_seeds: dict[int, bytes] | list[tuple[int, bytes]],
+) -> bytes:
+    """Derive canonical HMAC-SHA384 round seed from revealed seat seeds sorted by ``seat_index``.
+
+    ``HMAC-SHA384(key=RNG_SEED_PREFIX + lower(channel_id)|table_id|round_id,
+    msg=concat(u8(seat_index) + seed_32b for seat_index asc))``
+    """
+    if isinstance(round_id, bool) or not isinstance(round_id, int) or round_id < 0:
+        raise ValueError(f"round_id must be >= 0, got {round_id}")
+    cid = _validate_table_field(str(channel_id), "channel_id", lowercase=True)
+    tid = _validate_table_field(table_id, "table_id")
+    items = list(seat_seeds.items()) if isinstance(seat_seeds, dict) else list(seat_seeds)
+    if not items:
+        raise ValueError("seat_seeds must be non-empty")
+    seen_seats: set[int] = set()
+    validated: list[tuple[int, bytes]] = []
+    for seat_idx, seed in items:
+        if isinstance(seat_idx, bool) or not isinstance(seat_idx, int) or not (0 <= seat_idx <= 7):
+            raise ValueError(f"seat_index must be in [0, 7], got {seat_idx}")
+        if seat_idx in seen_seats:
+            raise ValueError(f"Duplicate seat_index in seat_seeds: {seat_idx}")
+        if not isinstance(seed, (bytes, bytearray)) or len(seed) != 32:
+            raise ValueError(f"seed for seat {seat_idx} must be 32 bytes, got {len(seed)}")
+        seen_seats.add(seat_idx)
+        validated.append((seat_idx, bytes(seed)))
+    validated.sort(key=lambda pair: pair[0])
+    key = RNG_SEED_PREFIX + f"{cid}|{tid}|{round_id}".encode()
+    msg = b"".join(bytes([seat_idx]) + seed_bytes for seat_idx, seed_bytes in validated)
+    return hmac.new(key, msg, hashlib.sha384).digest()
+
+
 # ---------------------------------------------------------------------------
 # 5. Password & Recovery KDF (Argon2id + HKDF-SHA384)
 # ---------------------------------------------------------------------------
@@ -1783,3 +2223,864 @@ def decrypt_server_secret(server_secret_key: bytes, purpose: str, blob: bytes) -
     ciphertext = blob[AES256GCM_NONCE_LEN:]
     aad = SERVER_SECRET_INFO_PREFIX + purpose.encode("utf-8")
     return aead_decrypt(subkey, nonce, ciphertext, aad)
+
+
+# ---------------------------------------------------------------------------
+# Phase 15: Immortal Communities M-of-N Quorum & Hash-Chained Replication Log
+# ---------------------------------------------------------------------------
+
+
+def _is_strict_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _validate_issued_at(
+    value: Any,
+    *,
+    now: int | None = None,
+    max_future_skew_seconds: int = MAX_ISSUED_AT_FUTURE_SKEW_SECONDS,
+) -> bool:
+    ref_now = int(datetime.now(UTC).timestamp()) if now is None else int(now)
+    max_ts = ref_now + max_future_skew_seconds
+    if _is_strict_int(value):
+        return 0 < value <= max_ts
+    if isinstance(value, str):
+        if not _STRICT_UTC_ISO_PATTERN.fullmatch(value):
+            return False
+        iso_norm = value[:-1] + "+00:00" if value.endswith("Z") else value
+        try:
+            parsed = datetime.fromisoformat(iso_norm)
+        except ValueError:
+            return False
+        if parsed.tzinfo is None or parsed.utcoffset() != timedelta(0):
+            return False
+        ts = parsed.timestamp()
+        return 0 < ts <= max_ts
+    return False
+
+
+def _decode_strict_b64(raw: Any, expected_len: int) -> bytes | None:
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        decoded = base64.b64decode(raw, validate=True)
+    except Exception:
+        return None
+    if len(decoded) != expected_len:
+        return None
+    return decoded
+
+
+def _normalize_steward_fingerprint(fp: Any) -> str:
+    if not isinstance(fp, str):
+        raise ValueError("Steward fingerprint must be a 96-character hex SHA-384 string")
+    norm = fp.strip().lower()
+    if not _HEX_SHA384_LOWER_PATTERN.fullmatch(norm):
+        raise ValueError("Steward fingerprint must be a 96-character hex SHA-384 string")
+    return norm
+
+
+def _validate_steward_entries(
+    stewards: Any,
+    *,
+    require_sorted: bool = False,
+) -> tuple[list[dict[str, str]] | None, str]:
+    if not isinstance(stewards, list):
+        return None, "stewards_must_be_list"
+    if not (MIN_COMMUNITY_STEWARDS <= len(stewards) <= MAX_COMMUNITY_STEWARDS):
+        return None, "steward_count_out_of_bounds"
+
+    normalized: list[dict[str, str]] = []
+    seen_fps: set[str] = set()
+    for item in stewards:
+        if not isinstance(item, dict):
+            return None, "steward_entry_must_be_object"
+        label = item.get("label")
+        fp_raw = item.get("steward_sig_fp")
+        pub_raw = item.get("steward_sig_pub")
+        if not isinstance(label, str) or len(label) > 64:
+            return None, "invalid_steward_label"
+        if not isinstance(fp_raw, str) or not _HEX_SHA384_LOWER_PATTERN.fullmatch(fp_raw):
+            return None, "invalid_steward_fp"
+        if fp_raw in seen_fps:
+            return None, "duplicate_steward_fp"
+        pub_bytes = _decode_strict_b64(pub_raw, HYBRID_SIG_PUB_LEN)
+        if pub_bytes is None:
+            return None, "invalid_steward_pub"
+        actual_fp = sig_fingerprint_sha384(pub_bytes).hex().lower()
+        if not hmac.compare_digest(actual_fp, fp_raw):
+            return None, "steward_fp_pub_mismatch"
+        seen_fps.add(fp_raw)
+        normalized.append(
+            {
+                "label": label,
+                "steward_sig_fp": fp_raw,
+                "steward_sig_pub": pub_raw,
+            }
+        )
+
+    if require_sorted:
+        fps = [entry["steward_sig_fp"] for entry in normalized]
+        if fps != sorted(fps):
+            return None, "stewards_not_sorted"
+    return normalized, "ok"
+
+
+def compute_community_id(threshold: int, stewards: list[str] | tuple[str, ...]) -> str:
+    """Compute immutable SHA-384 ``community_id`` over ``(threshold, sorted unique fps)``."""
+    if not _is_strict_int(threshold):
+        raise ValueError("threshold must be an integer")
+    if not isinstance(stewards, (list, tuple)):
+        raise ValueError("stewards must be a list or tuple of SHA-384 hex fingerprints")
+    count = len(stewards)
+    if not (MIN_COMMUNITY_STEWARDS <= threshold <= count <= MAX_COMMUNITY_STEWARDS):
+        raise ValueError(
+            f"Require {MIN_COMMUNITY_STEWARDS} <= threshold ({threshold}) "
+            f"<= len(stewards) ({count}) <= {MAX_COMMUNITY_STEWARDS}"
+        )
+    norm_fps = [_normalize_steward_fingerprint(fp) for fp in stewards]
+    if len(set(norm_fps)) != len(norm_fps):
+        raise ValueError("Steward fingerprints must be unique")
+    sorted_fps = sorted(norm_fps)
+    payload = {"steward_fingerprints": sorted_fps, "threshold": threshold}
+    return hashlib.sha384(COMMUNITY_ROOT_DOMAIN + canonical_json_bytes(payload)).hexdigest()
+
+
+def build_migration_cert_payload(
+    *,
+    community_id: str,
+    issued_at: int | str,
+    monotonic_seq: int,
+    new_api_base_url: str,
+    new_domain: str,
+    new_server_sig_fp: str,
+    new_server_sig_pub: str,
+    old_domain: str,
+    reason: str,
+    threshold: int,
+) -> dict[str, Any]:
+    """Build the canonical ``DomainMigrationCertificate`` signing payload."""
+    cid = _normalize_steward_fingerprint(community_id)
+    new_fp = _normalize_steward_fingerprint(new_server_sig_fp)
+    if not _is_strict_int(monotonic_seq) or monotonic_seq < 1:
+        raise ValueError("monotonic_seq must be a positive integer")
+    if not _is_strict_int(threshold) or not (
+        MIN_COMMUNITY_STEWARDS <= threshold <= MAX_COMMUNITY_STEWARDS
+    ):
+        raise ValueError("threshold must be between 1 and 16")
+    if not isinstance(reason, str) or len(reason) > MAX_MIGRATION_REASON_LEN:
+        raise ValueError(f"reason must be a string of at most {MAX_MIGRATION_REASON_LEN} chars")
+    return {
+        "community_id": cid,
+        "issued_at": issued_at,
+        "monotonic_seq": monotonic_seq,
+        "new_api_base_url": new_api_base_url,
+        "new_domain": new_domain.strip().lower(),
+        "new_server_sig_fp": new_fp,
+        "new_server_sig_pub": new_server_sig_pub,
+        "old_domain": old_domain.strip().lower(),
+        "reason": reason,
+        "threshold": threshold,
+    }
+
+
+def _verify_quorum_signatures(
+    *,
+    message: bytes,
+    domain_prefix: bytes,
+    quorum_sigs: Any,
+    active_stewards: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+    required_threshold: int,
+) -> tuple[bool, str]:
+    if not _is_strict_int(required_threshold) or required_threshold < 1:
+        return False, "invalid_required_threshold"
+    if not isinstance(quorum_sigs, list):
+        return False, "quorum_sigs_must_be_list"
+    if len(quorum_sigs) > MAX_COMMUNITY_STEWARDS:
+        return False, "too_many_quorum_sigs"
+
+    steward_pubs: dict[str, bytes] = {}
+    for st in active_stewards:
+        if not isinstance(st, dict):
+            return False, "invalid_active_steward"
+        fp = st.get("steward_sig_fp")
+        pub_b64 = st.get("steward_sig_pub")
+        if not isinstance(fp, str) or not _HEX_SHA384_LOWER_PATTERN.fullmatch(fp.lower()):
+            return False, "invalid_active_steward_fp"
+        fp_norm = fp.lower()
+        pub_bytes = _decode_strict_b64(pub_b64, HYBRID_SIG_PUB_LEN)
+        if pub_bytes is None:
+            return False, "invalid_active_steward_pub"
+        if not hmac.compare_digest(sig_fingerprint_sha384(pub_bytes).hex().lower(), fp_norm):
+            return False, "active_steward_fp_mismatch"
+        steward_pubs[fp_norm] = pub_bytes
+
+    seen_fps: set[str] = set()
+    for entry in quorum_sigs:
+        if not isinstance(entry, dict):
+            return False, "quorum_sig_entry_must_be_object"
+        fp_raw = entry.get("steward_fp")
+        sig_raw = entry.get("signature")
+        if not isinstance(fp_raw, str):
+            return False, "invalid_signer_fp"
+        fp_norm = fp_raw.strip().lower()
+        if not _HEX_SHA384_LOWER_PATTERN.fullmatch(fp_norm):
+            return False, "invalid_signer_fp"
+        if fp_norm in seen_fps:
+            return False, "duplicate_steward_sig"
+        pub_bytes = steward_pubs.get(fp_norm)
+        if pub_bytes is None:
+            return False, "unknown_steward_signer"
+        sig_bytes = _decode_strict_b64(sig_raw, HYBRID_SIG_LEN)
+        if sig_bytes is None:
+            return False, "invalid_steward_signature_format"
+        if not sig_verify(pub_bytes, message, sig_bytes, domain_prefix=domain_prefix):
+            return False, "invalid_steward_signature"
+        seen_fps.add(fp_norm)
+
+    if len(seen_fps) < required_threshold:
+        return False, "insufficient_quorum"
+    return True, "ok"
+
+
+_MIGRATION_PAYLOAD_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "community_id",
+        "issued_at",
+        "monotonic_seq",
+        "new_api_base_url",
+        "new_domain",
+        "new_server_sig_fp",
+        "new_server_sig_pub",
+        "old_domain",
+        "reason",
+        "threshold",
+    }
+)
+
+
+_MIGRATION_CERT_KEYS: Final[frozenset[str]] = _MIGRATION_PAYLOAD_KEYS | {"quorum_sigs"}
+
+
+def verify_migration_cert(
+    cert: dict[str, Any],
+    active_stewards: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+    *,
+    required_threshold: int,
+    expected_community_id: str | None = None,
+    last_seq: int | None = None,
+    now: int | None = None,
+    max_future_skew_seconds: int = MAX_ISSUED_AT_FUTURE_SKEW_SECONDS,
+) -> tuple[bool, str]:
+    """Verify an M-of-N PQ-signed ``DomainMigrationCertificate``."""
+    if not isinstance(cert, dict):
+        return False, "cert_must_be_object"
+    cert_keys = set(cert.keys())
+    if not _MIGRATION_PAYLOAD_KEYS.issubset(cert_keys):
+        return False, "missing_cert_fields"
+    if "quorum_sigs" not in cert_keys:
+        return False, "missing_quorum_sigs"
+    if cert_keys != _MIGRATION_CERT_KEYS:
+        return False, "unexpected_cert_fields"
+
+    payload = {key: cert[key] for key in _MIGRATION_PAYLOAD_KEYS}
+    cid = payload["community_id"]
+    if not isinstance(cid, str) or not _HEX_SHA384_LOWER_PATTERN.fullmatch(cid):
+        return False, "invalid_community_id"
+    if expected_community_id is not None and not hmac.compare_digest(
+        cid, expected_community_id.strip().lower()
+    ):
+        return False, "community_id_mismatch"
+
+    seq = payload["monotonic_seq"]
+    if not _is_strict_int(seq) or seq < 1:
+        return False, "invalid_monotonic_seq"
+    if last_seq is not None and seq <= last_seq:
+        return False, "stale_monotonic_seq"
+
+    threshold = payload["threshold"]
+    if not _is_strict_int(threshold) or threshold != required_threshold:
+        return False, "threshold_mismatch"
+
+    if not _validate_issued_at(
+        payload["issued_at"],
+        now=now,
+        max_future_skew_seconds=max_future_skew_seconds,
+    ):
+        return False, "invalid_issued_at"
+    for str_field in ("new_api_base_url", "new_domain", "old_domain", "reason"):
+        if not isinstance(payload[str_field], str):
+            return False, f"invalid_{str_field}"
+    if len(payload["reason"]) > MAX_MIGRATION_REASON_LEN:
+        return False, "reason_too_long"
+    if not payload["new_domain"].strip() or not payload["old_domain"].strip():
+        return False, "empty_domain"
+    raw_url = payload["new_api_base_url"].strip()
+    if not raw_url:
+        return False, "empty_new_api_base_url"
+    parsed_mig = urlsplit(raw_url)
+    mig_host = (parsed_mig.hostname or "").strip().lower().rstrip(".")
+    new_dom = payload["new_domain"].strip().lower().rstrip(".")
+    is_loopback = mig_host in ("127.0.0.1", "localhost", "::1")
+    if parsed_mig.scheme != "https" and not (parsed_mig.scheme == "http" and is_loopback):
+        return False, "insecure_new_api_base_url"
+    if parsed_mig.username or parsed_mig.password or parsed_mig.query or parsed_mig.fragment:
+        return False, "invalid_new_api_base_url_components"
+    if not mig_host or (mig_host != new_dom and not mig_host.endswith(f".{new_dom}")):
+        return False, "new_api_base_url_host_mismatch"
+
+    new_pub = _decode_strict_b64(payload["new_server_sig_pub"], HYBRID_SIG_PUB_LEN)
+    if new_pub is None:
+        return False, "invalid_new_server_sig_pub"
+    new_fp = payload["new_server_sig_fp"]
+    if not isinstance(new_fp, str) or not _HEX_SHA384_LOWER_PATTERN.fullmatch(new_fp):
+        return False, "invalid_new_server_sig_fp"
+    if not hmac.compare_digest(sig_fingerprint_sha384(new_pub).hex().lower(), new_fp):
+        return False, "new_server_sig_fp_mismatch"
+
+    return _verify_quorum_signatures(
+        message=canonical_json_bytes(payload),
+        domain_prefix=COMMUNITY_MIGRATION_SIG_DOMAIN,
+        quorum_sigs=cert["quorum_sigs"],
+        active_stewards=active_stewards,
+        required_threshold=required_threshold,
+    )
+
+
+def build_quorum_update_payload(
+    *,
+    community_id: str,
+    issued_at: int | str,
+    new_stewards: list[dict[str, str]] | tuple[dict[str, str], ...],
+    new_threshold: int,
+    quorum_seq: int,
+) -> dict[str, Any]:
+    """Build the canonical Quorum Update signing payload sorted by ``steward_sig_fp``."""
+    cid = _normalize_steward_fingerprint(community_id)
+    if not _is_strict_int(quorum_seq) or quorum_seq < 1:
+        raise ValueError("quorum_seq must be a positive integer")
+    if not _is_strict_int(new_threshold):
+        raise ValueError("new_threshold must be an integer")
+    validated, reason = _validate_steward_entries(list(new_stewards), require_sorted=False)
+    if validated is None:
+        raise ValueError(f"Invalid new_stewards: {reason}")
+    sorted_stewards = sorted(validated, key=lambda s: s["steward_sig_fp"])
+    if not (MIN_COMMUNITY_STEWARDS <= new_threshold <= len(sorted_stewards)):
+        raise ValueError("new_threshold must satisfy 1 <= new_threshold <= len(new_stewards)")
+    return {
+        "community_id": cid,
+        "issued_at": issued_at,
+        "new_stewards": sorted_stewards,
+        "new_threshold": new_threshold,
+        "quorum_seq": quorum_seq,
+    }
+
+
+_QUORUM_UPDATE_KEYS: Final[frozenset[str]] = frozenset(
+    {"community_id", "issued_at", "new_stewards", "new_threshold", "quorum_seq"}
+)
+
+
+def verify_quorum_update(
+    payload: dict[str, Any],
+    quorum_sigs: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+    active_stewards: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+    *,
+    required_threshold: int,
+    expected_community_id: str | None = None,
+    last_quorum_seq: int | None = None,
+    now: int | None = None,
+    max_future_skew_seconds: int = MAX_ISSUED_AT_FUTURE_SKEW_SECONDS,
+) -> tuple[bool, str]:
+    """Verify an M-of-N PQ-signed Quorum Update against the current active stewards."""
+    if not isinstance(payload, dict):
+        return False, "payload_must_be_object"
+    if set(payload.keys()) != _QUORUM_UPDATE_KEYS:
+        return False, "invalid_payload_keys"
+
+    cid = payload["community_id"]
+    if not isinstance(cid, str) or not _HEX_SHA384_LOWER_PATTERN.fullmatch(cid):
+        return False, "invalid_community_id"
+    if expected_community_id is not None and not hmac.compare_digest(
+        cid, expected_community_id.strip().lower()
+    ):
+        return False, "community_id_mismatch"
+
+    if not _validate_issued_at(
+        payload["issued_at"],
+        now=now,
+        max_future_skew_seconds=max_future_skew_seconds,
+    ):
+        return False, "invalid_issued_at"
+
+    qseq = payload["quorum_seq"]
+    if not _is_strict_int(qseq) or qseq < 1:
+        return False, "invalid_quorum_seq"
+    if last_quorum_seq is not None and qseq <= last_quorum_seq:
+        return False, "stale_quorum_seq"
+
+    new_stewards, reason = _validate_steward_entries(
+        payload["new_stewards"], require_sorted=True
+    )
+    if new_stewards is None:
+        return False, reason
+
+    new_threshold = payload["new_threshold"]
+    if not _is_strict_int(new_threshold) or not (
+        MIN_COMMUNITY_STEWARDS <= new_threshold <= len(new_stewards)
+    ):
+        return False, "invalid_new_threshold"
+
+    return _verify_quorum_signatures(
+        message=canonical_json_bytes(payload),
+        domain_prefix=COMMUNITY_QUORUM_UPDATE_SIG_DOMAIN,
+        quorum_sigs=list(quorum_sigs) if isinstance(quorum_sigs, tuple) else quorum_sigs,
+        active_stewards=active_stewards,
+        required_threshold=required_threshold,
+    )
+
+
+def compute_replication_entry_hash(
+    prev_entry_hash: str,
+    seq: int,
+    entry_type: str,
+    entity_id: str,
+    payload_json: dict[str, Any],
+) -> str:
+    """Compute SHA-384 hex digest chaining a replication log entry to ``prev_entry_hash``."""
+    if not isinstance(prev_entry_hash, str) or not _HEX_SHA384_LOWER_PATTERN.fullmatch(
+        prev_entry_hash
+    ):
+        raise ValueError("prev_entry_hash must be 96 lowercase hex characters")
+    if not _is_strict_int(seq) or seq < 1:
+        raise ValueError("seq must be a positive integer")
+    if entry_type not in REPLICATION_ENTRY_TYPES:
+        raise ValueError(f"Unsupported replication entry_type: {entry_type!r}")
+    if not isinstance(entity_id, str) or not entity_id or "|" in entity_id:
+        raise ValueError("entity_id must be a non-empty string without '|'")
+    canonical_payload = canonical_json_bytes(payload_json).decode("utf-8")
+    preimage = f"{prev_entry_hash}|{seq}|{entry_type}|{entity_id}|{canonical_payload}".encode()
+    return hashlib.sha384(preimage).hexdigest()
+
+
+def sign_replication_entry(server_sig_priv: bytes, entry_hash: str) -> bytes:
+    """Sign a replication log ``entry_hash`` with the server Hybrid Ed25519+ML-DSA-65 key."""
+    if not isinstance(entry_hash, str) or not _HEX_SHA384_LOWER_PATTERN.fullmatch(entry_hash):
+        raise ValueError("entry_hash must be 96 lowercase hex characters")
+    return sig_sign(
+        server_sig_priv,
+        entry_hash.encode("ascii"),
+        domain_prefix=REPLICATION_LOG_SIG_DOMAIN,
+    )
+
+
+def verify_replication_entry(
+    server_sig_pub: bytes,
+    entry_hash: str,
+    signature: bytes,
+) -> bool:
+    """Verify a server Hybrid Ed25519+ML-DSA-65 signature over a replication ``entry_hash``."""
+    if not isinstance(entry_hash, str) or not _HEX_SHA384_LOWER_PATTERN.fullmatch(entry_hash):
+        return False
+    return sig_verify(
+        server_sig_pub,
+        entry_hash.encode("ascii"),
+        signature,
+        domain_prefix=REPLICATION_LOG_SIG_DOMAIN,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Phase 16: Merkle-Batch CEK Envelope Signing & Hybrid PQ-TreeKEM (O(log D))
+# ---------------------------------------------------------------------------
+
+
+def compute_merkle_leaf_hash(envelope_sig_payload: bytes) -> bytes:
+    """Compute 48-byte SHA-384 Merkle leaf hash over a CEK envelope signature payload."""
+    return hashlib.sha384(CEK_MERKLE_LEAF_DOMAIN + envelope_sig_payload).digest()
+
+
+def compute_merkle_node_hash(left: bytes, right: bytes) -> bytes:
+    """Compute 48-byte SHA-384 internal Merkle node hash from two 48-byte children."""
+    if len(left) != MERKLE_HASH_LEN or len(right) != MERKLE_HASH_LEN:
+        raise ValueError(f"Merkle node children must each be {MERKLE_HASH_LEN} bytes")
+    return hashlib.sha384(CEK_MERKLE_NODE_DOMAIN + left + right).digest()
+
+
+def compute_merkle_root(leaf_hashes: list[bytes] | tuple[bytes, ...]) -> bytes:
+    """Compute SHA-384 Merkle root promoting any odd trailing node as-is."""
+    if not leaf_hashes:
+        raise ValueError("leaf_hashes must be non-empty")
+    for leaf in leaf_hashes:
+        if len(leaf) != MERKLE_HASH_LEN:
+            raise ValueError(f"Each leaf hash must be {MERKLE_HASH_LEN} bytes, got {len(leaf)}")
+    level = list(leaf_hashes)
+    while len(level) > 1:
+        next_level: list[bytes] = []
+        i = 0
+        n = len(level)
+        while i < n:
+            if i + 1 < n:
+                next_level.append(compute_merkle_node_hash(level[i], level[i + 1]))
+            else:
+                next_level.append(level[i])
+            i += 2
+        level = next_level
+    return level[0]
+
+
+def build_merkle_proofs(
+    leaf_hashes: list[bytes] | tuple[bytes, ...],
+) -> tuple[bytes, list[list[dict[str, str]]]]:
+    """Compute ``(merkle_root, proofs)`` for all leaves in a single bottom-up pass.
+
+    Each proof step uses ``{"hash": "<96-char lowercase hex>", "side": "L"|"R"}``.
+    Odd trailing nodes promoted as-is emit no proof step for that level.
+    """
+    if not leaf_hashes:
+        raise ValueError("leaf_hashes must be non-empty")
+    for leaf in leaf_hashes:
+        if len(leaf) != MERKLE_HASH_LEN:
+            raise ValueError(f"Each leaf hash must be {MERKLE_HASH_LEN} bytes, got {len(leaf)}")
+    levels: list[list[bytes]] = [list(leaf_hashes)]
+    while len(levels[-1]) > 1:
+        cur = levels[-1]
+        nxt: list[bytes] = []
+        i = 0
+        n = len(cur)
+        while i < n:
+            if i + 1 < n:
+                nxt.append(compute_merkle_node_hash(cur[i], cur[i + 1]))
+            else:
+                nxt.append(cur[i])
+            i += 2
+        levels.append(nxt)
+
+    root = levels[-1][0]
+    proofs: list[list[dict[str, str]]] = []
+    for leaf_idx in range(len(leaf_hashes)):
+        idx = leaf_idx
+        steps: list[dict[str, str]] = []
+        for level in levels[:-1]:
+            if idx % 2 == 0:
+                if idx + 1 < len(level):
+                    steps.append({"hash": level[idx + 1].hex(), "side": "R"})
+            else:
+                steps.append({"hash": level[idx - 1].hex(), "side": "L"})
+            idx //= 2
+        proofs.append(steps)
+    return root, proofs
+
+
+def verify_merkle_proof(
+    leaf_hash: bytes,
+    proof: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+    expected_root: bytes,
+    *,
+    leaf_count: int | None = None,
+) -> bool:
+    """Verify a SHA-384 Merkle inclusion proof against ``expected_root``.
+
+    Strictly accepts bounded steps formatted as exact 2-key dicts:
+    ``{"hash": "<96-char lowercase hex>", "side": "L"|"R"}``.
+    """
+    if len(leaf_hash) != MERKLE_HASH_LEN or len(expected_root) != MERKLE_HASH_LEN:
+        return False
+    if not isinstance(proof, (list, tuple)):
+        return False
+    if len(proof) > MAX_MERKLE_PROOF_DEPTH:
+        return False
+    if leaf_count is not None:
+        if not _is_strict_int(leaf_count) or leaf_count < 1:
+            return False
+        if len(proof) > (leaf_count - 1).bit_length():
+            return False
+    cur = leaf_hash
+    for step in proof:
+        if not isinstance(step, dict) or set(step.keys()) != {"hash", "side"}:
+            return False
+        side = step.get("side")
+        hash_hex = step.get("hash")
+        if side not in ("L", "R") or not isinstance(hash_hex, str):
+            return False
+        if not _HEX_SHA384_LOWER_PATTERN.fullmatch(hash_hex):
+            return False
+        sibling = bytes.fromhex(hash_hex)
+        if side == "L":
+            cur = compute_merkle_node_hash(sibling, cur)
+        else:
+            cur = compute_merkle_node_hash(cur, sibling)
+    return hmac.compare_digest(cur, expected_root)
+
+
+def build_merkle_batch_sig_payload(
+    channel_id: UUID | str,
+    epoch: int,
+    sender_device_id: UUID | str,
+    merkle_root: bytes,
+    leaf_count: int,
+) -> bytes:
+    """Build exact 92-byte Merkle-batch root signing payload."""
+    ch_uuid = channel_id if isinstance(channel_id, UUID) else UUID(str(channel_id))
+    sender_uuid = (
+        sender_device_id if isinstance(sender_device_id, UUID) else UUID(str(sender_device_id))
+    )
+    if not _is_strict_int(epoch) or epoch < 1:
+        raise ValueError(f"epoch must be a positive integer, got {epoch}")
+    if len(merkle_root) != MERKLE_HASH_LEN:
+        raise ValueError(f"merkle_root must be {MERKLE_HASH_LEN} bytes, got {len(merkle_root)}")
+    if not _is_strict_int(leaf_count) or leaf_count < 1 or leaf_count > 0xFFFFFFFF:
+        raise ValueError(f"leaf_count must be in [1, 2^32 - 1], got {leaf_count}")
+    return (
+        ch_uuid.bytes
+        + epoch.to_bytes(8, "big")
+        + sender_uuid.bytes
+        + merkle_root
+        + leaf_count.to_bytes(4, "big")
+    )
+
+
+def sign_merkle_batch(
+    sender_ik_sig_priv: bytes,
+    channel_id: UUID | str,
+    epoch: int,
+    sender_device_id: UUID | str,
+    merkle_root: bytes,
+    leaf_count: int,
+) -> bytes:
+    """Sign a 92-byte Merkle-batch CEK envelope root with a single domain prefix."""
+    payload = build_merkle_batch_sig_payload(
+        channel_id, epoch, sender_device_id, merkle_root, leaf_count
+    )
+    return sig_sign(
+        sender_ik_sig_priv,
+        payload,
+        domain_prefix=CEK_MERKLE_BATCH_SIG_DOMAIN,
+    )
+
+
+def verify_merkle_batch_sig(
+    sender_ik_sig_pub: bytes,
+    channel_id: UUID | str,
+    epoch: int,
+    sender_device_id: UUID | str,
+    merkle_root: bytes,
+    leaf_count: int,
+    signature: bytes,
+) -> bool:
+    """Verify a Merkle-batch CEK envelope root signature with a single domain prefix."""
+    try:
+        payload = build_merkle_batch_sig_payload(
+            channel_id, epoch, sender_device_id, merkle_root, leaf_count
+        )
+    except (ValueError, TypeError):
+        return False
+    return sig_verify(
+        sender_ik_sig_pub,
+        payload,
+        signature,
+        domain_prefix=CEK_MERKLE_BATCH_SIG_DOMAIN,
+    )
+
+
+async def verify_merkle_batch_sig_async(
+    sender_ik_sig_pub: bytes,
+    channel_id: UUID | str,
+    epoch: int,
+    sender_device_id: UUID | str,
+    merkle_root: bytes,
+    leaf_count: int,
+    signature: bytes,
+) -> bool:
+    """Verify a Merkle-batch CEK envelope root signature on the bounded PQC executor."""
+    try:
+        payload = build_merkle_batch_sig_payload(
+            channel_id, epoch, sender_device_id, merkle_root, leaf_count
+        )
+    except (ValueError, TypeError):
+        return False
+    return await sig_verify_async(
+        sender_ik_sig_pub,
+        payload,
+        signature,
+        domain_prefix=CEK_MERKLE_BATCH_SIG_DOMAIN,
+    )
+
+
+def treekem_capacity(leaf_count: int) -> int:
+    """Return power-of-two capacity for a left-balanced complete binary TreeKEM tree."""
+    if not _is_strict_int(leaf_count) or leaf_count < 1:
+        raise ValueError(f"leaf_count must be a positive integer, got {leaf_count!r}")
+    return 1 if leaf_count <= 1 else (1 << (leaf_count - 1).bit_length())
+
+
+def treekem_max_node_index(leaf_count: int) -> int:
+    """Return inclusive maximum TreeKEM node index ``2 * capacity - 2``."""
+    return 2 * treekem_capacity(leaf_count) - 2
+
+
+def treekem_leaf_node_index(leaf_idx: int, leaf_count: int) -> int:
+    """Return binary-heap node index for leaf ``leaf_idx`` (``0 <= leaf_idx < leaf_count``)."""
+    if not _is_strict_int(leaf_idx) or leaf_idx < 0 or leaf_idx >= leaf_count:
+        raise ValueError(f"leaf_idx must be in [0, {leaf_count - 1}], got {leaf_idx!r}")
+    return (treekem_capacity(leaf_count) - 1) + leaf_idx
+
+
+def treekem_dirty_nodes_for_removals(
+    removed_leaf_indices: list[int] | tuple[int, ...],
+    leaf_count: int,
+) -> set[int]:
+    """Return all leaf nodes and ancestor nodes up to root ``0`` dirty from removals."""
+    dirty: set[int] = set()
+    for r_leaf in removed_leaf_indices:
+        node = treekem_leaf_node_index(r_leaf, leaf_count)
+        while True:
+            if node in dirty:
+                break
+            dirty.add(node)
+            if node == 0:
+                break
+            node = (node - 1) // 2
+    return dirty
+
+
+def build_treekem_commit_sig_payload(
+    *,
+    channel_id: UUID | str,
+    epoch: int,
+    sender_device_id: UUID | str,
+    leaf_count: int,
+    updated_nodes: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+    copath_ciphertexts: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+    removed_leaf_indices: list[int] | tuple[int, ...],
+) -> bytes:
+    """Build canonical UTF-8 JSON bytes for a Hybrid PQ-TreeKEM v2 commit signature."""
+    sorted_updated = sorted(
+        (
+            {
+                "encrypted_node_priv_b64": str(n["encrypted_node_priv_b64"]),
+                "node_idx": int(n["node_idx"]),
+                "node_pub_b64": str(n["node_pub_b64"]),
+            }
+            for n in updated_nodes
+        ),
+        key=lambda n: n["node_idx"],
+    )
+    sorted_copath = sorted(
+        (
+            {
+                "kem_ciphertext_b64": str(c["kem_ciphertext_b64"]),
+                "node_idx": int(c["node_idx"]),
+                "target_node_idx": int(c["target_node_idx"]),
+                "wrapped_path_secret_b64": str(c["wrapped_path_secret_b64"]),
+            }
+            for c in copath_ciphertexts
+        ),
+        key=lambda c: (c["node_idx"], c["target_node_idx"]),
+    )
+    sorted_removed = sorted({int(i) for i in removed_leaf_indices})
+    return canonical_json_bytes(
+        {
+            "channel_id": str(channel_id).strip().lower(),
+            "copath_ciphertexts": sorted_copath,
+            "epoch": int(epoch),
+            "leaf_count": int(leaf_count),
+            "removed_leaf_indices": sorted_removed,
+            "sender_device_id": str(sender_device_id).strip().lower(),
+            "updated_nodes": sorted_updated,
+        }
+    )
+
+
+def sign_treekem_commit(
+    sender_ik_sig_priv: bytes,
+    *,
+    channel_id: UUID | str,
+    epoch: int,
+    sender_device_id: UUID | str,
+    leaf_count: int,
+    updated_nodes: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+    copath_ciphertexts: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+    removed_leaf_indices: list[int] | tuple[int, ...],
+) -> bytes:
+    """Sign a Hybrid PQ-TreeKEM v2 commit payload with a single domain prefix."""
+    payload = build_treekem_commit_sig_payload(
+        channel_id=channel_id,
+        epoch=epoch,
+        sender_device_id=sender_device_id,
+        leaf_count=leaf_count,
+        updated_nodes=updated_nodes,
+        copath_ciphertexts=copath_ciphertexts,
+        removed_leaf_indices=removed_leaf_indices,
+    )
+    return sig_sign(
+        sender_ik_sig_priv,
+        payload,
+        domain_prefix=TREEKEM_COMMIT_SIG_DOMAIN,
+    )
+
+
+def verify_treekem_commit_sig(
+    sender_ik_sig_pub: bytes,
+    *,
+    channel_id: UUID | str,
+    epoch: int,
+    sender_device_id: UUID | str,
+    leaf_count: int,
+    updated_nodes: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+    copath_ciphertexts: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+    removed_leaf_indices: list[int] | tuple[int, ...],
+    signature: bytes,
+) -> bool:
+    """Verify a Hybrid PQ-TreeKEM v2 commit signature with a single domain prefix."""
+    try:
+        payload = build_treekem_commit_sig_payload(
+            channel_id=channel_id,
+            epoch=epoch,
+            sender_device_id=sender_device_id,
+            leaf_count=leaf_count,
+            updated_nodes=updated_nodes,
+            copath_ciphertexts=copath_ciphertexts,
+            removed_leaf_indices=removed_leaf_indices,
+        )
+    except (ValueError, TypeError, KeyError):
+        return False
+    return sig_verify(
+        sender_ik_sig_pub,
+        payload,
+        signature,
+        domain_prefix=TREEKEM_COMMIT_SIG_DOMAIN,
+    )
+
+
+async def verify_treekem_commit_sig_async(
+    sender_ik_sig_pub: bytes,
+    *,
+    channel_id: UUID | str,
+    epoch: int,
+    sender_device_id: UUID | str,
+    leaf_count: int,
+    updated_nodes: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+    copath_ciphertexts: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+    removed_leaf_indices: list[int] | tuple[int, ...],
+    signature: bytes,
+) -> bool:
+    """Verify a Hybrid PQ-TreeKEM v2 commit signature on the bounded PQC executor."""
+    try:
+        payload = build_treekem_commit_sig_payload(
+            channel_id=channel_id,
+            epoch=epoch,
+            sender_device_id=sender_device_id,
+            leaf_count=leaf_count,
+            updated_nodes=updated_nodes,
+            copath_ciphertexts=copath_ciphertexts,
+            removed_leaf_indices=removed_leaf_indices,
+        )
+    except (ValueError, TypeError, KeyError):
+        return False
+    return await sig_verify_async(
+        sender_ik_sig_pub,
+        payload,
+        signature,
+        domain_prefix=TREEKEM_COMMIT_SIG_DOMAIN,
+    )

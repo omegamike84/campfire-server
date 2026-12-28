@@ -1,0 +1,38 @@
+#cloud-config
+# Campfire Self-Hosted Server — Private Tailscale MagicDNS Node Template
+# Supply a valid Tailscale auth key in /etc/campfire/bootstrap.env before boot.
+
+package_update: true
+package_upgrade: true
+packages:
+  - ca-certificates
+  - curl
+  - git
+  - openssl
+  - python3
+  - ufw
+
+write_files:
+  - path: /etc/campfire/bootstrap.env
+    permissions: "0600"
+    content: |
+      CAMPFIRE_MODE=tailscale
+      TAILSCALE_AUTHKEY=REPLACE_WITH_TSKEY_AUTH
+      CAMPFIRE_COMMUNITY_NAME=Private Tailscale Campfire
+      CAMPFIRE_OWNER_USERNAME=owner
+      CAMPFIRE_OWNER_DISPLAY_NAME=Owner
+
+runcmd:
+  - curl -fsSL https://get.docker.com | sh
+  - systemctl enable --now docker
+  - curl -fsSL https://tailscale.com/install.sh | sh
+  - systemctl enable --now tailscaled
+  - ufw default deny incoming
+  - ufw default allow outgoing
+  - ufw allow in on tailscale0 to any port 22 proto tcp
+  - ufw allow in on tailscale0 to any port 443 proto tcp
+  - ufw allow in on tailscale0 to any port 7881 proto tcp
+  - ufw allow in on tailscale0 to any port 7882 proto udp
+  - ufw --force enable
+  - git clone --branch main https://github.com/campfire/campfire-server.git /opt/campfire-server
+  - bash -lc 'umask 077 && install -m 600 /dev/null /root/campfire-bootstrap.log && source /etc/campfire/bootstrap.env && tailscale up --authkey="$TAILSCALE_AUTHKEY" --hostname="campfire" && /opt/campfire-server/scripts/bootstrap_campfire.sh --non-interactive --mode tailscale --community-name "$CAMPFIRE_COMMUNITY_NAME" --owner-username "$CAMPFIRE_OWNER_USERNAME" --owner-display-name "$CAMPFIRE_OWNER_DISPLAY_NAME" | tee /root/campfire-bootstrap.log'

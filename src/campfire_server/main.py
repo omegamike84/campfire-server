@@ -49,6 +49,8 @@ from campfire_server.db.models import (
     FederationDirectoryCard,
     FederationDmOutbox,
     FederationReplayNonce,
+    HearthSpark,
+    HearthTrace,
     PasswordResetToken,
     RecoveryResetChallenge,
     ServerSettings,
@@ -103,18 +105,24 @@ from campfire_server.routers import (
     emojis,
     federation,
     friends,
+    hearth,
+    immortal,
     invites,
     jukebox,
     keys,
     messages,
     polls,
+    portals_party,
+    ratchet_prekeys,
     reactions,
     read_states,
     rooms,
+    traces,
     users,
     webhooks,
     ws,
 )
+from campfire_server.security.deps import AuthSessionCache
 from campfire_server.security.rate_limit import SlidingWindowRateLimiter
 from campfire_server.security.smtp import is_smtp_configured
 from campfire_server.ws_hub import AppWsHub
@@ -125,9 +133,12 @@ _SERVER_IDENTITY_PURPOSE = "server_sig_private_key"
 _LIVEKIT_TOKEN_TTL_SECONDS = 600
 _MAINTENANCE_INTERVAL_SECONDS = 900.0
 _GUEST_REAPER_INTERVAL_SECONDS = 60.0
+_MESSAGE_REAPER_INTERVAL_SECONDS = 60.0
 _OUTBOX_TICK_INTERVAL_SECONDS = 15.0
 _DISCOVERY_SYNC_INTERVAL_SECONDS = 1800.0
 _DM_CALL_REAPER_INTERVAL_SECONDS = 5.0
+_SCALE_CLEANUP_INTERVAL_SECONDS = 300.0
+_WS_OVERFLOW_MAX_AGE_SECONDS = 3600.0
 _HEALTHZ_CACHE_TTL_SECONDS = 3.0
 _HEX_SHA384_RE = re.compile(r"^[0-9a-fA-F]{96}$")
 _ROLE_TYPE = Literal["owner", "admin", "moderator", "member"]
@@ -167,6 +178,10 @@ class ServerInfoResponse(BaseModel):
     ai_agents_enabled: bool = False
     has_server_icon: bool = False
     icon_sha256: str | None = None
+    community_id: str | None = None
+    quorum_threshold: int | None = None
+    quorum_seq: int = 0
+    latest_migration_cert: dict[str, Any] | None = None
 
 
 class HealthChecks(BaseModel):
@@ -296,6 +311,8 @@ async def run_maintenance_sweep(
     federation_nonces_deleted = 0
     federation_outbox_deleted = 0
     directory_cards_deleted = 0
+    expired_sparks_deleted = 0
+    expired_traces_deleted = 0
     orphan_attachments_deleted = 0
     outbox_delivered_cutoff = now - timedelta(days=7)
     outbox_failed_cutoff = now - timedelta(days=30)
@@ -349,6 +366,11 @@ async def run_maintenance_sweep(
             )
             await db.commit()
             directory_cards_deleted = int(dir_res.rowcount or 0)
+            spark_res = await db.execute(
+                delete(HearthSpark).where(HearthSpark.expires_at <= now)
+            )
+            await db.commit()
+            expired_sparks_deleted = int(spark_res.rowcount or 0)
         federation_outbox_deleted = await _batch_delete_by_pk(
             session_factory,
             FederationDmOutbox,
@@ -399,6 +421,34 @@ async def run_maintenance_sweep(
             if len(rows) < batch_size:
                 break
 
+        while True:
+            async with session_factory() as db:
+                trace_rows = (
+                    await db.execute(
+                        select(HearthTrace.id, HearthTrace.storage_uuid_path)
+                        .where(HearthTrace.expires_at <= now)
+                        .limit(batch_size)
+                    )
+                ).all()
+                if not trace_rows:
+                    break
+                trace_ids = [row[0] for row in trace_rows]
+                trace_paths_to_unlink = [row[1] for row in trace_rows if row[1]]
+                trace_res = await db.execute(
+                    delete(HearthTrace).where(HearthTrace.id.in_(trace_ids))
+                )
+                await db.commit()
+                expired_traces_deleted += int(trace_res.rowcount or len(trace_ids))
+
+            for stored_path in trace_paths_to_unlink:
+                await asyncio.to_thread(
+                    attachments.safe_unlink_upload,
+                    uploads_dir,
+                    stored_path,
+                )
+            if len(trace_rows) < batch_size:
+                break
+
     rooms_pruned = await room_state.prune_idle_rooms() if room_state is not None else 0
     return {
         "sessions_deleted": sessions_deleted,
@@ -408,6 +458,8 @@ async def run_maintenance_sweep(
         "federation_nonces_deleted": federation_nonces_deleted,
         "federation_outbox_deleted": federation_outbox_deleted,
         "directory_cards_deleted": directory_cards_deleted,
+        "expired_sparks_deleted": expired_sparks_deleted,
+        "expired_traces_deleted": expired_traces_deleted,
         "orphan_attachments_deleted": orphan_attachments_deleted,
         "rooms_pruned": rooms_pruned,
     }
@@ -509,6 +561,29 @@ async def reap_expired_guest_grants(
     }
 
 
+async def cleanup_postgres_scale_tables(
+    session_factory: Any,
+    *,
+    overflow_max_age_seconds: float = _WS_OVERFLOW_MAX_AGE_SECONDS,
+) -> dict[str, int]:
+    """Reap expired ``distributed_rate_limits`` and stale ``ws_pubsub_overflow`` rows."""
+    if session_factory is None:
+        return {"rate_limits_deleted": 0, "ws_overflow_deleted": 0}
+    from campfire_server.scale import PostgresRateLimiter, PostgresWsFanout
+
+    rl_deleted = await PostgresRateLimiter(session_factory).cleanup_expired()
+    overflow_deleted = await PostgresWsFanout(session_factory).cleanup_overflow(
+        max_age_seconds=overflow_max_age_seconds
+    )
+    return {
+        "rate_limits_deleted": rl_deleted,
+        "ws_overflow_deleted": overflow_deleted,
+    }
+
+
+reap_expired_messages = ratchet_prekeys.reap_expired_messages
+
+
 def create_app(
     settings: Settings | None = None,
     *,
@@ -584,9 +659,11 @@ def create_app(
 
         maintenance_task: asyncio.Task[None] | None = None
         guest_reaper_task: asyncio.Task[None] | None = None
+        message_reaper_task: asyncio.Task[None] | None = None
         outbox_task: asyncio.Task[None] | None = None
         discovery_task: asyncio.Task[None] | None = None
         dm_call_reaper_task: asyncio.Task[None] | None = None
+        scale_cleanup_task: asyncio.Task[None] | None = None
 
         async def _maintenance_loop() -> None:
             while True:
@@ -626,6 +703,27 @@ def create_app(
                 except Exception as exc:
                     logger.warning(
                         "guest expiry reaper failed",
+                        extra={"error": type(exc).__name__},
+                    )
+
+        async def _message_reaper_loop() -> None:
+            while True:
+                await asyncio.sleep(_MESSAGE_REAPER_INTERVAL_SECONDS)
+                try:
+                    reap_summary = await reap_expired_messages(
+                        app.state,
+                        app.state.db_session_factory,
+                    )
+                    if (
+                        reap_summary["messages_expired"] > 0
+                        or reap_summary.get("queue_messages_purged", 0) > 0
+                    ):
+                        logger.info("expired disappearing messages reaped", extra=reap_summary)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning(
+                        "message expiry reaper failed",
                         extra={"error": type(exc).__name__},
                     )
 
@@ -735,8 +833,31 @@ def create_app(
                         extra={"error": type(exc).__name__},
                     )
 
+        async def _scale_cleanup_loop() -> None:
+            while True:
+                await asyncio.sleep(_SCALE_CLEANUP_INTERVAL_SECONDS)
+                try:
+                    cleanup_summary = await cleanup_postgres_scale_tables(
+                        app.state.db_session_factory
+                    )
+                    if (
+                        cleanup_summary["rate_limits_deleted"] > 0
+                        or cleanup_summary["ws_overflow_deleted"] > 0
+                    ):
+                        logger.info("postgres scale tables cleaned", extra=cleanup_summary)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning(
+                        "postgres scale cleanup failed",
+                        extra={"error": type(exc).__name__},
+                    )
+
         async with httpx.AsyncClient() as http_client:
             app.state.http_client = http_client
+            start_fanout = getattr(app.state.ws_hub, "start_fanout", None)
+            if callable(start_fanout):
+                await start_fanout()
             dm_call_reaper_task = asyncio.create_task(
                 _dm_call_reaper_loop(),
                 name="campfire-dm-call-reaper",
@@ -750,6 +871,10 @@ def create_app(
                     _guest_reaper_loop(),
                     name="campfire-guest-expiry-reaper",
                 )
+                message_reaper_task = asyncio.create_task(
+                    _message_reaper_loop(),
+                    name="campfire-message-expiry-reaper",
+                )
                 outbox_task = asyncio.create_task(
                     _outbox_tick_loop(),
                     name="campfire-federation-outbox",
@@ -758,6 +883,11 @@ def create_app(
                     _discovery_loop(),
                     name="campfire-discovery-sync",
                 )
+                if cfg.scale_backend == "postgres":
+                    scale_cleanup_task = asyncio.create_task(
+                        _scale_cleanup_loop(),
+                        name="campfire-scale-cleanup",
+                    )
             logger.info(
                 "campfire-server started",
                 extra={
@@ -775,14 +905,26 @@ def create_app(
                 for bg_task in (
                     maintenance_task,
                     guest_reaper_task,
+                    message_reaper_task,
                     outbox_task,
                     discovery_task,
                     dm_call_reaper_task,
+                    scale_cleanup_task,
                 ):
                     if bg_task is not None:
                         bg_task.cancel()
                         with contextlib.suppress(asyncio.CancelledError):
                             await bg_task
+
+                stop_fanout = getattr(app.state.ws_hub, "stop_fanout", None)
+                if callable(stop_fanout):
+                    await stop_fanout()
+
+        for resource_attr in ("distributed_rate_limiter", "room_backend"):
+            resource = getattr(app.state, resource_attr, None)
+            aclose = getattr(resource, "aclose", None)
+            if callable(aclose):
+                await aclose()
 
         fed_aclose = getattr(app.state.federation_client, "aclose", None)
         if callable(fed_aclose):
@@ -810,13 +952,68 @@ def create_app(
     app.state.server_sig_fingerprint_sha384 = server_fp_hex
     app.state.db_engine = db_engine
     app.state.db_session_factory = active_session_factory
+    dist_rate_limiter: Any | None = None
+    room_backend: Any | None = None
+    ws_fanout_backend: Any | None = None
+    if cfg.scale_backend == "postgres" and active_session_factory is not None:
+        from campfire_server.scale import (
+            PostgresRateLimiter,
+            PostgresRoomBackend,
+            PostgresWsFanout,
+        )
+
+        dist_rate_limiter = PostgresRateLimiter(active_session_factory)
+        room_backend = PostgresRoomBackend(active_session_factory)
+        ws_fanout_backend = PostgresWsFanout(
+            active_session_factory,
+            worker_id=cfg.worker_id,
+        )
+    elif cfg.scale_backend == "redis":
+        from campfire_server.scale import (
+            RedisRateLimiter,
+            RedisRoomBackend,
+            RedisWsFanout,
+        )
+
+        redis_url_val = cfg.redis_url.get_secret_value().strip() if cfg.redis_url else ""
+        if not redis_url_val:
+            raise ValueError("CAMPFIRE_REDIS_URL is required when CAMPFIRE_SCALE_BACKEND=redis")
+        dist_rate_limiter = RedisRateLimiter(redis_url_val)
+        room_backend = RedisRoomBackend(redis_url_val)
+        ws_fanout_backend = RedisWsFanout(
+            redis_url_val,
+            worker_id=cfg.worker_id,
+        )
+
     app.state.rate_limiter = SlidingWindowRateLimiter()
+    app.state.distributed_rate_limiter = dist_rate_limiter
+    app.state.room_backend = room_backend
+    app.state.auth_cache = AuthSessionCache()
     app.state.healthz_cache = None
     app.state.healthz_lock_by_loop = {}
     app.state.room_manifests = room_manifests or RoomManifestRegistry(cfg.room_manifests_dir)
     app.state.room_state = room_state or RoomStateManager()
     app.state.dm_calls = dm_calls_manager or DmCallManager()
-    app.state.ws_hub = ws_hub or AppWsHub()
+    app.state.campfire_lit_state = hearth.CampfireLitTracker()
+    app.state.ws_hub = ws_hub or AppWsHub(fanout_backend=ws_fanout_backend)
+    if hasattr(app.state.ws_hub, "set_activity_cleared_callback"):
+
+        async def _on_disconnect_activity_cleared(
+            user_id_str: str,
+            prev_audience: set[str],
+        ) -> None:
+            try:
+                uid = UUID(user_id_str)
+            except ValueError:
+                return
+            await ws._broadcast_activity_cleared(
+                app,
+                app.state.ws_hub,
+                uid,
+                prev_audience=prev_audience,
+            )
+
+        app.state.ws_hub.set_activity_cleared_callback(_on_disconnect_activity_cleared)
     app.state.livekit_service = livekit_service or LiveKitService(cfg)
     app.state.federation_client = federation_client or HttpFederationClient()
 
@@ -858,9 +1055,41 @@ def create_app(
             "group_dms_e2ee",
             "room_toys",
             "ai_agents_opt_in",
+            "hearth_rituals",
+            "webpush_wakeup",
+            "hearth_traces",
+            "archive_import",
+            "sidecar_bridges",
+            "crypto_booths",
+            "presence_postures",
+            "bard_mode",
+            "cowatch_sync",
+            "ephemeral_activity",
+            "tabletop_wasm",
+            "diegetic_portals",
+            "party_travel",
+            "open_reachability",
+            "cek_visit",
+            "pq_megolm_ratchet",
+            "pqxdh_spqr_dm",
+            "disappearing_messages",
+            "immortal_quorum_v1",
+            "hearth_keeper_v1",
+            "cf_pad_v1",
+            "dm_delete_on_delivery",
         ):
             if cap not in caps:
                 caps.append(cap)
+        if cfg.enable_treekem_v2:
+            if "treekem_v2" not in caps:
+                caps.append("treekem_v2")
+        else:
+            caps = [c for c in caps if c != "treekem_v2"]
+        if cfg.enable_deniable_dm_v1:
+            if "deniable_dm_v1" not in caps:
+                caps.append("deniable_dm_v1")
+        else:
+            caps = [c for c in caps if c != "deniable_dm_v1"]
         if is_smtp_configured(cfg, server_cfg) and "smtp_reset" not in caps:
             caps.append("smtp_reset")
 
@@ -920,6 +1149,12 @@ def create_app(
             ),
             has_server_icon=has_icon,
             icon_sha256=server_cfg.icon_sha256 if (server_cfg and has_icon) else None,
+            community_id=server_cfg.community_id if server_cfg is not None else None,
+            quorum_threshold=server_cfg.quorum_threshold if server_cfg is not None else None,
+            quorum_seq=int(server_cfg.quorum_seq or 0) if server_cfg is not None else 0,
+            latest_migration_cert=(
+                server_cfg.latest_migration_cert_json if server_cfg is not None else None
+            ),
         )
 
     @app.get("/api/v1/server-icon", tags=["discovery"])
@@ -1051,6 +1286,7 @@ def create_app(
     app.include_router(friends.router)
     app.include_router(dms.router)
     app.include_router(dm_calls.router)
+    app.include_router(ratchet_prekeys.router)
     app.include_router(keys.router)
     app.include_router(channels.router)
     app.include_router(messages.router)
@@ -1072,6 +1308,10 @@ def create_app(
     app.include_router(admin.router)
     app.include_router(federation.router)
     app.include_router(discovery.router)
+    app.include_router(hearth.router)
+    app.include_router(traces.router)
+    app.include_router(portals_party.router)
+    app.include_router(immortal.router)
 
     if cfg.dev_mode:
 

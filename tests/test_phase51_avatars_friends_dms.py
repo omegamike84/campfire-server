@@ -1394,6 +1394,34 @@ def test_blocked_pair_hides_presence_in_directory_and_ws(env: Any) -> None:
     hub.set_forced_presence(bob["user_id"], "online")
     hub.set_forced_presence(carol["user_id"], "online")
 
+    # Friend Carol with both Alice and Bob so Carol is in their presence fanout scope.
+    r_req_ac = client.post(
+        "/api/v1/friends/request",
+        headers=alice["headers"],
+        json={"handle": "carol"},
+    )
+    assert r_req_ac.status_code == 201, r_req_ac.text
+    assert (
+        client.post(
+            f"/api/v1/friends/{alice['user_id']}/accept",
+            headers=carol["headers"],
+        ).status_code
+        == 200
+    )
+    r_req_bc = client.post(
+        "/api/v1/friends/request",
+        headers=bob["headers"],
+        json={"handle": "carol"},
+    )
+    assert r_req_bc.status_code == 201, r_req_bc.text
+    assert (
+        client.post(
+            f"/api/v1/friends/{bob['user_id']}/accept",
+            headers=carol["headers"],
+        ).status_code
+        == 200
+    )
+
     # Alice blocks Bob.
     assert (
         client.post(

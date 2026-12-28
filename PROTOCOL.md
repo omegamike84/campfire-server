@@ -1,10 +1,10 @@
-# Campfire Protocol Specification — v0.12 (Phase 9.8 DM Calling, Federated DM Attachments & P2P File Transfer)
+# Campfire Protocol Specification — v0.22 (Phase 16.6 — Cutover Hardening, Indexes & Ratchet Enforcement)
 
-> **Status:** Draft v0.12 (Phase 9.8: LiveKit DM Calling for 1:1/Group/Federated DMs, Blind Proxied Federated DM Attachments, and Ephemeral PQ-Signed `campfire-p2p-file-v1` Signaling)  
-> **Suite Version:** `mlkem768-mldsa65-aes256gcm-v1`  
+> **Status:** Draft v0.22 (Phase 16.6: `require_ratchet_for_deniable_dm`, `1 MiB/min` ciphertext byte budget, Alembic `0030`, `enable_treekem_v2` rollout)
+> **Suite Version:** `mlkem768-mldsa65-aes256gcm-v1`
 > **Transport Baseline:** TLS 1.3 with Post-Quantum Hybrid Key Exchange (`X25519MLKEM768`)
 
-This document defines the public wire contract between `campfire-server` and native clients (`campfire-client` or compatible third-party clients/bots) for Phase 0, Phase 1, Phase 2, Phase 3 Wave 1, Phase 5, Phase 5.1, Phase 5.5, Phase 6 Wave 1, Phase 7 Wave 1, Phase 8, Phase 9, Phase 9.1, and Phase 9.8. All byte layouts, domain-separation labels, and HTTP/WebSocket schemas in this spec are normative and verified by cross-language test vectors in `tests/vectors/pqc_v1_vectors.json`.
+This document defines the public wire contract between `campfire-server` and native clients (`campfire-client` or compatible third-party clients/bots) for Phase 0, Phase 1, Phase 2, Phase 3 Wave 1, Phase 5, Phase 5.1, Phase 5.5, Phase 6 Wave 1, Phase 7 Wave 1, Phase 8, Phase 9, Phase 9.1, Phase 9.8, Phase 10, Phase 11, Phase 12, Phase 13, Phase 14, Phase 14.5, Phase 15, Phase 16, Phase 16.5, and Phase 16.6. All byte layouts, domain-separation labels, and HTTP/WebSocket schemas in this spec are normative and verified by cross-language test vectors in `tests/vectors/pqc_v1_vectors.json`, `vectors/pqc_tabletop_v1_vectors.json`, `vectors/pqc_ratchet_v1_vectors.json`, `vectors/pqc_immortal_v1_vectors.json`, and `vectors/pqc_scale_v2_vectors.json`.
 
 ---
 
@@ -1463,3 +1463,468 @@ Cross-language canonical test vectors: **`campfire-sdk/vectors/p2p_file_v1_vecto
 | `POST /api/v1/federation/dm/call/signal` | S2S signed | Relay federated 1:1 DM call signals (`ring`, `accept`, `decline`, `end`, `timeout`). |
 | `POST /api/v1/federation/dm/p2p/signal` | S2S signed | Relay ephemeral PQ-signed `campfire-p2p-file-v1` signaling frame (friends only). |
 | `POST /api/v1/federation/guest/exchange` | Guest Passport `cfp1` | Extended to issue `gch = dm_id` scoped guest JWT for an active federated DM call with active `FederatedGuestGrant`. |
+
+---
+
+## 14. Phase 10 — "The Living Hearth" (v0.13)
+
+### 14.1 Discovery Capabilities (`GET /api/v1/info`)
+
+Phase 10 appends the following capability strings to `capabilities`:
+* `hearth_rituals` — Hearth Sparks, `campfire_lit` thresholds, and `/api/v1/hearth/status`.
+* `webpush_wakeup` — Zero-metadata RFC 8291/8292 WebPush & UnifiedPush wakeup engine.
+* `hearth_traces` — Expiring E2EE surface-pinned Traces and coarse decayed `ember_warmth`.
+* `archive_import` — Read-only archived channels (`is_archived`) and `import-batch`.
+* `sidecar_bridges` — Opt-in external bridge bot configs and `active_bridges` channel badges.
+
+### 14.2 Wave 1: Scoped Presence (`subscribe_channel`) & O(1) Seq Unreads
+
+* **WebSocket Control Frame:** Clients send `{"type":"subscribe_channel","channel_id":"<uuid>|null"}` to bind their connection to a single actively viewed channel (or `null` to unsubscribe). Server verifies channel access (`ChannelMember` for private channels, `DmParticipant` for DMs where `DmThread.id == channels.id`, `BotChannelGrant` for bots, active `FederatedGuestGrant` for guests) and responds with `{"type":"subscribed","channel_id":"<uuid>|null"}` or `{"type":"error","code":"forbidden"}`.
+* **Scoped `presence_update` Fanout:** Broadcast strictly to accepted friends, DM/private-channel peers, active room co-occupants, and users subscribed to the same channel (excluding blocked peers, bots, and guests outside shared active rooms). Removing a private-channel member, DM participant, or revoking a guest/bot grant immediately clears any stale subscription.
+* **O(1) Unreads:** Channels maintain monotonic message `seq` counters; read states compare `last_read_seq` against the channel's head sequence rather than running full-table `COUNT(*)` scans.
+
+### 14.3 Wave 2: Hearth Sparks & Zero-Metadata Push Wakeups
+
+* **Hearth Status & Sparks:**
+  * `GET /api/v1/hearth/status` returns active non-expired `sparks`, `lit_channels` (`occupant_count >= 2` with coarse `ember_warmth` and `ember_tier`), and `server_time`.
+  * `POST /api/v1/sparks` (rate-limited `10/min/user`, non-bot, non-guest) replaces the caller's active Spark (`eta_minutes` `0..120`, `ttl_minutes` `5..180`). Rejects DM channels (`422`) and archived channels (`403 channel_archived`).
+  * Optional E2EE note bundle is **all-or-nothing** (`epoch`, `sender_device_id`, `note_nonce` 12 B, `note_ciphertext` `16..2048` B, `sender_sig` `3373` B). Requires `channel_id` and `epoch <= current_key_epoch`.
+  * **AAD & Signature:** `build_spark_note_aad` = `b"campfire-spark-note-v1|" + lower(channel_id) + b"|" + lower(spark_id) + b"|" + lower(author_id) + b"|" + str(epoch)`. Hybrid `Ed25519 + ML-DSA-65` `sender_sig` signs `aad + b"|" + note_nonce + note_ciphertext` under `SPARK_SIG_DOMAIN = b"campfire-spark-sig-v1|"`.
+  * `DELETE /api/v1/sparks/me` extinguishes the caller's Spark and emits WS `spark_extinguished`.
+* **`campfire_lit` Gathering Trigger:** Cooldown `900s` per `campfire`/`video` channel (resets when occupancy drops to `0`), emitted when occupancy crosses `>= 2`.
+* **Zero-Metadata WebPush / UnifiedPush:**
+  * Endpoints: `GET /api/v1/push/vapid-public-key`, `GET/PUT /api/v1/push/preferences`, `GET/POST /api/v1/push/subscriptions` (max `8`/user, SSRF-validated via federation guard), `DELETE /api/v1/push/subscriptions/{sub_id}`.
+  * When `device_id` is supplied on `POST /api/v1/push/subscriptions`, the server verifies it belongs to an **active, unrevoked** `user_identity_keys` row owned by the caller (`400` otherwise); if omitted, binds to `auth.device_id`.
+  * **Zero-Metadata Payload Invariant:** Push relays receive ONLY opaque wakeup tickles — WebPush (RFC 8291 `aes128gcm` + RFC 8292 VAPID ES256): `{"v":1,"t":"wakeup","ts":<unix_s>,"n":"<16_hex>"}`; UnifiedPush (plain): `{"v":1,"t":"wakeup"}`.
+  * Outbound deliveries run asynchronously via `schedule_push_wakeups(...)` (never stalling HTTP responses) with concurrency bounded by `asyncio.Semaphore(8)` and automatic pruning on `404`/`410`.
+
+### 14.4 Wave 3: Async E2EE Hearth Traces & Living Ember Warmth
+
+* **Endpoints:**
+  * `GET /api/v1/channels/{channel_id}/traces` — returns active non-expired traces (excluding blocked authors) plus coarsely decayed `ember_warmth` and `ember_tier`.
+  * `POST /api/v1/channels/{channel_id}/traces` (`20/min/user`, non-DM, non-bot, non-guest, rejects archived channels with `403 channel_archived`) — max `24` active traces per channel, `ttl_hours` `24..168` (default `72`).
+  * `PUT /api/v1/channels/{channel_id}/traces/{trace_id}/blob` (`20/min/user`, author-only, rejects archived channels with `403 channel_archived`, Caddy body cap `6MB`) — streams raw ciphertext bytes matching `expected_blob_bytes` (`pin_image <= 5 MiB`, `audio_postcard <= 512 KiB`, `pin_note == 0`). Uses a unique temp file + atomic conditional `UPDATE ... WHERE blob_uploaded = false` (returning `409` on concurrent duplicates without clobbering the winning file) and emits WS `trace_updated` after commit.
+  * `GET /api/v1/channels/{channel_id}/traces/{trace_id}/blob` — streams opaque ciphertext with `Content-Disposition: attachment; filename="blob.enc"`, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'`, `Cache-Control: no-store`.
+  * `DELETE /api/v1/channels/{channel_id}/traces/{trace_id}` — author or staff only; unlinks blob and emits WS `trace_deleted`.
+* **Quota Accounting:** `get_user_used_bytes()` includes both uploaded `ciphertext_byte_size` and pending `expected_blob_bytes` for unexpired traces (`blob_uploaded == false`).
+* **Surface Validation & Case-Preservation:** `surface_id` MUST match an exact entry from the channel scene manifest's `valid_trace_ids(scene_id)` and MUST NOT contain `|`. **Case is strictly preserved** (never lowercased) in both storage and cryptographic AADs.
+* **Trace AAD, Signature & Encrypted Metadata Payload:**
+  * `TRACE_META_AAD_PREFIX = b"campfire-trace-meta-v1|"`
+  * `meta_aad = b"campfire-trace-meta-v1|" + lower(channel_id) + b"|" + lower(trace_id) + b"|" + surface_id + b"|" + lower(author_id) + b"|" + str(epoch)`
+  * `TRACE_SIG_DOMAIN = b"campfire-trace-sig-v1|"` — `sender_sig` (`3373` B) signs `meta_aad + b"|" + meta_nonce + meta_ciphertext + b"|" + str(expected_blob_bytes)`.
+  * `TRACE_BLOB_AAD_PREFIX = b"campfire-trace-blob-v1|"`
+  * `blob_aad = b"campfire-trace-blob-v1|" + lower(channel_id) + b"|" + lower(trace_id) + b"|" + surface_id`
+  * For media traces (`pin_image`, `audio_postcard`), the client-decrypted `meta_ciphertext` JSON carries `fek_b64` (per-trace AES-256-GCM file encryption key), `blob_nonce_b64` (12 B nonce), and `blob_sha384` (**lowercase hex `SHA-384(plaintext)`**, verified after decryption).
+* **Living Ember Warmth:** Decays exponentially (`half_life_hours = 6.0`) and is coarsely quantized down to `0.05` steps (`< 0.05` snaps to `0.0`, tiers: `cold`, `smoldering`, `warm`, `glowing`, `blazing`) to prevent high-precision activity timing fingerprinting. WS event `ember_warmth_updated` fires only when the quantized step changes.
+
+### 14.5 Wave 4: Archived Read-Only Channels & Batch E2EE Imports
+
+* **Archived Channels:** Channels expose `is_archived: bool`. Archived channels remain readable for history and key rotation but reject new live messages, Spark creation, Trace creation, and Trace blob uploads with `403 channel_archived`.
+* **Batch E2EE Import (`POST /api/v1/channels/{channel_id}/messages/import-batch`, `owner`/`admin` + MFA required, `300/min/user`, non-DM, Caddy body cap `10MB`):**
+  * Accepts `{ "sender_device_id": "<uuid>", "messages": [1..100 strict ciphertext-only items] }` (`extra="forbid"`).
+  * Each item carries `id`, `epoch` (must match `current_key_epoch`; `409` on stale, `400` on future), optional `reply_to_id`, `message_type` (`"default"|"system"`), `nonce`, `ciphertext`, `sender_sig`, optional timezone-aware historical `created_at`, and `attachment_ids` (unique across the batch, max `10`/message).
+  * Idempotent on message `id`; returns `{ "channel_id", "imported_count", "skipped_duplicate_count", "imported_ids" }`.
+  * **Client-Side `archived_origin` Anti-Spoofing:** Any historical provenance metadata (e.g., `archived_origin`) travels **inside the E2EE ciphertext** and MUST only be rendered by clients when the message author holds server-verified `owner`/`admin` authority (or was imported via an admin-only historical archive channel).
+
+### 14.6 Wave 5: Open Sidecar Bridges & Canonical `bridged_author` Anti-Spoofing
+
+* **Bridge Bot Metadata (`bridge_bot_configs`):** Bound 1:1 to a `users(is_bot=true)` row with `network` in `('matrix','xmpp','discord','irc')` and `network_label` (`1..48` chars).
+  * `PUT /api/v1/admin/bots/{bot_id}/bridge` (`owner`/`admin`): upserts bridge config and emits `channel_updated` with updated `active_bridges` on all granted channels.
+  * `DELETE /api/v1/admin/bots/{bot_id}/bridge` (`owner`/`admin`): **atomically** deletes all `BotChannelGrant` rows and channel-scoped `BotCommand` rows for the bot, marks affected channels `cek_rotation_pending = true`, deletes `BridgeBotConfig`, logs `bot_bridge_removed`, emits `cek_rotation_required` (`reason="bot_removed"`, `excluded_user_id=bot.id`) and `channel_updated` (with `active_bridges` emptied) on every affected channel.
+* **Channel Badge Exposure:** Channels include `active_bridges: list[BridgeBadgePublic]` (`bot_user_id`, `username`, `display_name`, `network`, `network_label`) so clients visibly indicate active sidecar bridges.
+* **Canonical 4-Rule Client Anti-Spoofing for `bridged_author`:**
+  Clients displaying an E2EE `bridged_author` attribution label MUST only trust and render it when ALL four rules hold:
+  1. The message's verified `author_id` corresponds to a server-flagged **bot account** (`is_bot == true`).
+  2. That bot is currently registered in the channel's server-authoritative `active_bridges` list.
+  3. The message's Hybrid `Ed25519 + ML-DSA-65` `sender_sig` verifies against an active device key owned by that exact bridge bot.
+  4. The claimed bridge network/origin in the decrypted `bridged_author` payload matches the server-authoritative `network` recorded for that bot in `active_bridges`.
+  If any rule fails, clients MUST ignore `bridged_author` and display the message as authored directly by the underlying sender account.
+
+---
+
+## 15. Phase 11 — Cryptographic Spatial Booths & Graduated Presence Postures
+
+### 15.1 Capabilities & Scene Manifest Schema
+
+* `GET /api/v1/info` advertises `"crypto_booths"` and `"presence_postures"` in `capabilities`.
+* Scene manifests (`audio_zones[]`) support mutually exclusive `crypto_isolated: bool` and `acoustic_only: bool` flags (default `acoustic_only=true`, `crypto_isolated=false`; setting both `true` is rejected). Only `crypto_isolated=true` zones act as valid cryptographic booths.
+* Scene manifests expose optional `environment_cycle` (`default_mode`, `dusk_hour`, `midnight_hour`, `dawn_hour`, `weather_presets`) for client-side ambient lighting/weather progression.
+
+### 15.2 Booth Cryptographic Domains & Exact Case Preservation
+
+* **`BOOTH_KEY_AAD_PREFIX`:** `b"campfire-booth-key-v1|"`
+  * `aad = BOOTH_KEY_AAD_PREFIX + lower(channel_id) + "|" + booth_id + "|" + str(booth_epoch) + "|" + lower(sender_device_id) + "|" + lower(recipient_device_id)`
+  * **`booth_id` case is strictly preserved** (trimmed, never lowercased, and MUST NOT contain `|`).
+* **`BOOTH_KEY_SIG_DOMAIN`:** `b"campfire-booth-key-sig-v1|"`
+  * The booth leader's Hybrid `Ed25519 + ML-DSA-65` `sender_sig` (`3373` B) signs `aad + b"|" + kem_ciphertext + wrapped_booth_key`.
+* **`BOOTH_MEK_INFO_PREFIX`:** `b"campfire-booth-mek-v1|"`
+  * `MEK_booth = HKDF-SHA384(ikm=booth_secret, salt=b"", info=BOOTH_MEK_INFO_PREFIX + lower(channel_id) + "|" + booth_id + "|" + str(booth_epoch), len=32)` — preserving exact `booth_id` case and cryptographically isolating booth media from room-level `MEK`.
+
+### 15.3 Booth State Arbitration & Monotonic Epochs
+
+* `POST /api/v1/channels/{channel_id}/booths/{booth_id}/enter` (optional `{"position": [x, y, z]}` validated within `radius + 1.5m`) and `POST /api/v1/channels/{channel_id}/booths/leave` require active room membership/reservation on a `campfire` channel (plus active `FederatedGuestGrant` for guests) and reject bots (`403`) and kick-excluded users (`403`).
+* Entering a booth switches atomically out of any prior booth, updates LiveKit Participant Attribute `booth_id`, increments `booth_epoch`, purges prior-epoch envelopes, and broadcasts WS `booth_state_changed`.
+* **`booth_epoch` Monotonicity:** Within a server worker lifetime, `RoomStateManager` retains per-`(channel_id, booth_id)` monotonic epoch floors across `room_finished` webhooks and `prune_idle_rooms()` sweeps so a booth's epoch never resets back to `1`.
+* **Automatic Exit Broadcasts:** Leaving a room, kick, admin ban, account deletion, federation grant revocation, LiveKit `participant_left`, `room_finished`, and expired-reservation pruning all remove the occupant from their booth, bump `booth_epoch`, purge in-memory envelopes, and broadcast `booth_state_changed` (`action="leave"`) to remaining room members.
+
+### 15.4 Leader-Only Ephemeral Booth Envelope Relay
+
+* Ephemeral PQ-wrapped `booth_secret` envelopes are held **strictly in memory** (zero plaintext or DB persistence).
+* `POST /api/v1/channels/{channel_id}/booths/{booth_id}/envelopes`:
+  * Requires authenticated sender matching `sender_device_id`, active booth membership, and active `FederatedGuestGrant` for guests.
+  * **Leader-Only Enforcement:** `sender_user_id` MUST equal the booth's deterministic `key_leader_user_id` (`min(occupant_ids)`); non-leaders receive `403 not_booth_leader`.
+  * **Anti-Overwrite & Atomicity:** Rejects overwriting an existing `(booth_epoch, recipient_device_id)` entry with different bytes (`kem_ciphertext`, `wrapped_booth_key`, `sender_sig`, or `sender_device_id`) with `409 booth_envelope_already_exists` before mutating state; identical retries are idempotent (`201`).
+  * **Targeted Device WS Delivery:** Server pushes `booth_key_envelope` strictly via `send_to_user(recipient_user_id, ..., device_id=recipient_device_id)` — never broadcast to the room or to other devices of the same user.
+* `GET /api/v1/channels/{channel_id}/booths/{booth_id}/envelopes?epoch=<n>&device_id=<uuid>`:
+  * Requires active booth membership, active `FederatedGuestGrant` for guests, and ownership of an **active, unrevoked** (`revoked_at IS NULL`) `user_identity_keys` record matching `device_id`.
+
+### 15.5 Graduated Presence Postures
+
+* Valid postures: `"open"` (default), `"listening"`, `"heads_down"`.
+* **REST:** `PUT /api/v1/channels/{channel_id}/posture` (`{"posture": "<value>"}`, non-bot, `campfire` channels, active occupant/reservation). Updates LiveKit Participant Attribute `posture` and broadcasts WS `posture_updated`.
+* **WebSocket:** Control frame `{"type": "set_posture", "channel_id": "<uuid>", "posture": "<value>"}`. Fails closed if the DB session factory or channel is unavailable, enforces `channel.type == "campfire"`, private-channel membership, guest `scoped_channel_id` and active DB `FederatedGuestGrant`, drains any pruned booth exits (`booth_state_changed`), updates LiveKit attribute `posture`, and broadcasts `posture_updated`.
+
+---
+
+## 16. Phase 12 — Synchronized Bard Mode, Co-Watch Screenings & Ephemeral Activity Presence
+
+### 16.1 Capabilities & Zero-Persistence Invariant
+
+* `GET /api/v1/info` advertises `"bard_mode"`, `"cowatch_sync"`, and `"ephemeral_activity"` in `capabilities`.
+* **Zero PostgreSQL Persistence:** Bard Mode queues, Co-Watch presenter/transport state, and local Steam game activity presence live **strictly in RAM** (zero new tables, columns, or Alembic migrations). No plaintext local filenames or gameplay histories are ever stored on the server.
+* **Strict Local Media + E2EE Jukebox Only:** External streaming URLs (`http://`, `https://`, `rtsp://`, `rtmp://`, `file://`, `youtube`, `youtu.be`, `spotify`) are rejected with HTTP `422` server-side and refused client-side.
+
+### 16.2 Room Media Sync REST Endpoints (`/api/v1/channels/{channel_id}`)
+
+All request bodies use `extra="forbid"`. Bots are rejected (`403`).
+
+* `GET /media-sync`: Returns `{ "channel_id", "bard": BardState, "cowatch": CoWatchState }` (also hydrated inside `room_snapshot`).
+* `POST /bard/queue`: Enqueues either a verified server E2EE jukebox track (`source_kind="jukebox"`, `jukebox_track_id` required) or a local SFrame-streamed audio slot (`source_kind="local_stream"`, `jukebox_track_id=null`, optional opaque `title_ciphertext`, zero plaintext filenames). Rejects ASCII/C1 control chars and forbidden URL tokens. Hard cap: `50` items (`409`). Broadcasts WS `bard_state_updated`.
+* `DELETE /bard/queue/{item_id}`: Allowed for item owner, active Bard controller, or staff (`403`/`404`). Broadcasts WS `bard_state_updated`.
+* `PUT /bard/transport`: Actions `enable | disable | play | pause | seek | next | prev | clear | claim_aux` (`position_ms` clamped to track duration on `play`/`pause`/`seek`). `claim_aux` rejects hijacking an active occupant's controller role without `STAFF_ROLES`; guests are blocked from `claim_aux`, `disable`, and `clear`. Broadcasts WS `bard_state_updated`.
+* `PUT /cowatch/transport`: Actions `start | stop | play | pause | seek` with `surface_id` constrained to `^[A-Za-z0-9._-]+$` (no control chars), `playback_rate` (`0.25..2.0`), and `requested_bitrate_kbps` clamped server-side to `ServerSettings.max_stream_bitrate_kbps`. `play`/`pause`/`seek` require the active presenter; `stop` allows presenter or staff. Broadcasts WS `cowatch_state_updated`.
+* `POST /cowatch/handoff` ("Pass the Remote"): Actions `offer | accept | decline | cancel` (`target_user_id` must be an active non-bot occupant on `offer`). On `accept`, transfers `presenter_user_id`, clears `pending_handoff_to_user_id`, preserves `position_ms`, sets `playing=false`, and preserves the server bitrate cap. Broadcasts WS `cowatch_state_updated`.
+* Room leave, kick, ban, flip-to-private eviction, `room_finished`, and expired-reservation pruning automatically clear orphaned Bard controller (and pause), Co-Watch presenter, and `pending_handoff_to_user_id`, broadcasting updated state (plus `booth_state_changed` on flip-to-private eviction).
+
+### 16.3 LiveKit E2EE Reliable Media Sync Topic (`campfire-media`)
+
+* Clients exchange monotonic clock beacons over LiveKit reliable data channel topic `"campfire-media"` (SFrame-encrypted by the room `MEK`).
+* Maximum payload size: `1024` bytes UTF-8 JSON (`{"v": 1, "kind": "bard_beacon"|"cowatch_beacon", "seq", "item_id", "playing", "pos_ms", "sender_mono_ms", "rate"}`). Receivers enforce per-peer rate limiting **before** JSON decoding, never use `bytes_to_var`, fail closed when `controller_user_id`/`presenter_user_id` is empty, and anchor elapsed extrapolation to the receiver's local arrival monotonic clock (`< 50 ms` drift tolerance).
+
+### 16.4 Ephemeral Local Steam Game Activity Presence
+
+* **Strictly Opt-In (`OFF` by default):** Local client polling resolves running Steam games offline from OS state + `libraryfolders.vdf`/`appmanifest_<appid>.acf` (zero Steam Web API keys, zero OAuth, zero DLL injection).
+* **WS Client->Server Frame `set_activity`:**
+  * `{"type": "set_activity", "activity": {"title": str (1..128, ASCII/C1 control chars stripped), "app_id": int (1..2147483647), "started_at": iso_str | null} | null, "visibility": "friends_only" | "all_communities"}`
+  * Bots and guests are rejected.
+  * Rate-limited (`ws_control` + `ws_activity`); an explicit `{"type": "set_activity", "activity": null}` kill switch from a non-bot, non-guest user with active activity bypasses `ws_control` so clearing always succeeds immediately.
+* **WS Server->Client Event `activity_updated`:** `{"user_id": str, "activity": {"title", "app_id", "started_at"} | null}`.
+  * `friends_only`: strictly scoped to accepted local friends (excluding bidirectional `Friendship.status == "blocked"` and bots) — never sent to non-friend channel peers.
+  * `all_communities`: scoped to related/channel/room peers minus bidirectional blocks and bots (guests only if co-occupants).
+  * Visibility downgrades (`all_communities` -> `friends_only`), `block_user()`, last-tab WS disconnect, and forced `disconnect_user()` (kick/ban/delete/revoke) immediately send `activity: null` to peers who lost visibility and clear `_activity_audience`.
+* Hydrated on `GET /api/v1/friends` (accepted non-blocked friends) and `room_snapshot` occupants (explicitly setting `activity: null` when absent or not visible so stale badges clear).
+
+---
+
+## 17. Phase 13 — Capability-Safe Tabletop OS (`.cfcart` `WASM` Cartridges) & Tavern Table Games
+
+### 17.1 Capabilities, Zero Persistence & Canonical `cartridge_sha384`
+
+* `GET /api/v1/info` advertises `"tabletop_wasm"` in `capabilities`.
+* **Zero PostgreSQL Persistence:** Table sessions, PQ-signed state envelopes, and per-seat `ML-KEM-768` private slices live **strictly in RAM** (zero new tables, columns, or Alembic migrations).
+* Scene manifests (`tables[]`) declare optional `Table_<id>` markers (default `"Table_hearth_01"` on all 3 built-in scenes; `"Table_bar_01"` also on `medieval_tavern_2d_v1`). Custom rooms without `tables` remain backwards-compatible and allow `"Table_hearth_01"`.
+* **Canonical `cartridge_sha384`:** Lowercase 96-hex SHA-384 digest of the **`.cfcart` ZIP archive bytes** (`archive_sha384`).
+
+### 17.2 `.cfcart` Package Format & `"campfire"` WASM Host ABI
+
+* **Package Constraints:** ZIP archive `<= 2 MiB` (`2,097,152` B), strictly 3 unique entries (`manifest.json` `<= 16 KiB`, `cartridge.wasm` `<= 2 MiB`, `signature.json` `<= 16 KiB`), zero traversal/symlinks/encryption/ZIP64/multi-disk, CRC-32 verified. Loaders fail closed when `trusted_signer_fp_sha384` is empty unless an explicit untrusted-probe flag is set.
+* **Hybrid PQ Signature:** `signature.json` (`suite="mlkem768-mldsa65-aes256gcm-v1"`, `1984` B pubkey, `3373` B signature) verifies over:
+  * `CARTRIDGE_PACK_SIG_DOMAIN = b"campfire-cartridge-pack-sig-v1|"`
+  * `CARTRIDGE_PACK_SIG_DOMAIN + cartridge_id + "|" + version + "|" + lower(wasm_sha384) + "|" + lower(manifest_sha384)`
+* **Hard Sandbox Caps (Both Native `CampfireWasm` C++20 GDExtension & Web `WasmCartridgeHost`):**
+  * WebAssembly 1.0 MVP binary only: zero WASI/fs/net/clock/threads; `SEC_START` (`8`), `0xFC` bulk memory (`>= 8`), `0xFD` SIMD, and `0xFE` atomics rejected; `memory` max explicitly declared and `<= 256` pages (`16 MiB`).
+  * Per-tick fuel budget: `250,000` ops + `< 4 ms` wall-clock abort (`global.get`/`global.set` targeting reserved `__cf_fuel` rejected in Web instrumentor).
+  * Call stack `128`, operand stack `1024`, draw commands `2048`/tick, SFX cues `8`/tick (`0..5`), `emit_state <= 16,384` B, `draw_text <= 128` B (ASCII/C1 control chars stripped).
+  * Runtime `unload()` / reload securely zeroes and clears `private_slice`, `rng_seed`, and resets `local_seat = -1`.
+* **Exact 10 Host Imports (module `"campfire"` ONLY):** `clear`, `draw_rect`, `draw_circle`, `draw_line`, `draw_text`, `draw_pixel`, `play_sfx`, `emit_state`, `get_private_slice(seat_index, dst_ptr, max_len) -> i32` (returns `0` when `local_seat < 0` or `seat_index != local_seat`), `get_rng_u32(index) -> i32`.
+* **Required Exports:** `memory`, `cf_io_buf`, `cf_io_cap`, `cf_init`, `cf_on_input`, `cf_on_state_sync`, `cf_render`.
+* **First-Party Input Convention:** All 5 signed first-party cartridges (`deck_52`, `liars_dice`, `tavern_chess`, `hearth_battlemap`, `pixel_coaster`) accept `{"action": "click", "type": "click", "x", "y", "seat"}`.
+
+### 17.3 PQ Table Domains & Commit-Reveal RNG (`pqc_tabletop_v1_vectors.json`)
+
+Exact `table_id` case is preserved; UUIDs are lowercased; `|` and control chars are rejected.
+
+* `TABLE_STATE_AAD_PREFIX = b"campfire-table-state-v1|"`
+  * `aad = prefix + lower(channel_id) + "|" + table_id + "|" + cartridge_id + "|" + str(table_epoch) + "|" + str(seq) + "|" + lower(sender_device_id)`
+* `TABLE_STATE_SIG_DOMAIN = b"campfire-table-sig-v1|"` — signs `aad + b"|" + nonce + ciphertext`.
+* `TABLE_SLICE_AAD_PREFIX = b"campfire-table-slice-v1|"`
+  * `aad = prefix + lower(channel_id) + "|" + table_id + "|" + str(table_epoch) + "|" + str(seat_index) + "|" + lower(sender_device_id) + "|" + lower(recipient_device_id)`
+* `TABLE_SLICE_SIG_DOMAIN = b"campfire-table-slice-sig-v1|"` — signs `aad + b"|" + kem_ciphertext + wrapped_slice` (`wrapped_slice = nonce_12B || ciphertext_and_tag`).
+* **Commit-Reveal RNG (`HMAC-SHA384`):**
+  * `RNG_COMMIT_PREFIX = b"campfire-table-rng-commit-v1|"`
+    * `commit_i = HMAC-SHA384(key=salt_32b, msg=prefix + lower(channel_id) + "|" + table_id + "|" + str(round_id) + "|" + str(seat_index) + "|" + seed_32b)`
+  * `RNG_SEED_PREFIX = b"campfire-table-rng-seed-v1|"`
+    * `round_seed = HMAC-SHA384(key=prefix + lower(channel_id) + "|" + table_id + "|" + str(round_id), msg=concat(u8(seat_index) || seed_32b for seat_index asc))`
+  * `derive_rng_u32(round_seed, index)`: big-endian first 4 bytes of `SHA-384(round_seed || u32_be(index))`.
+
+### 17.4 Ephemeral Table Arbitration REST & WS (`/api/v1/channels/{channel_id}/tables`)
+
+All request bodies use `extra="forbid"`. Bots are rejected (`403`).
+
+* `GET /tables`: Returns `{ "channel_id", "tables": list[TableSummaryDict] }` (also hydrated inside `room_snapshot`).
+* `POST /tables/{table_id}/open`: Body `{ "cartridge_id", "cartridge_sha384", "max_seats" (1..8) }` -> seats opener at `0`, monotonic `table_epoch`, initial `seq = -1` (so first envelope uses `seq = 0`). Returns `{ "channel_id", "table" }`. Broadcasts WS `table_session_updated`.
+* `POST /tables/{table_id}/seat`: Body `{ "action": "join"|"leave", "seat_index": 0..7|null }`. Returns `{ "channel_id", "table" }`. On partial leave (table stays open), increments `table_epoch`, clears `latest_envelope` and `slices`, and updates monotonic epoch floor. Broadcasts WS `table_session_updated`.
+* `POST /tables/{table_id}/close`: Host/seated member/staff; purges RAM envelopes & slices. Returns `{ "channel_id", "table" }`. Broadcasts WS `table_session_updated`.
+* `POST /tables/{table_id}/envelope`: Body `{ "table_epoch", "seq", "envelope_kind": "state"|"rng_commit"|"rng_reveal", "nonce_b64" (12B), "ciphertext_b64" (<=32 KiB), "sender_device_id", "sender_sig_b64" (3373B) }`. Verifies active unrevoked device ownership + `TABLE_STATE_SIG_DOMAIN` signature + strict monotonic `seq > table.seq`. Broadcasts WS `table_state_updated`.
+* `POST /tables/{table_id}/slices`: Body `{ "table_epoch", "seat_index" (0..7), "sender_device_id", "envelopes": [{ "recipient_user_id", "recipient_device_id", "kem_ciphertext_b64" (1120B), "wrapped_slice_b64" (<=8 KiB), "sender_sig_b64" (3373B) }] }`. Verifies seated sender/recipient, active unrevoked recipient device, and `TABLE_SLICE_SIG_DOMAIN`. Delivers **strictly** to target `recipient_device_id` via WS `table_private_slice` (never broadcast).
+* `GET /tables/{table_id}/slices?epoch=<n>&device_id=<uuid>`: Returns strictly slices addressed to caller's own active unrevoked `device_id` and currently held seat.
+* Room leave, kick, ban, flip-to-private eviction, `room_finished`, and expired-reservation pruning unseat departed users (bumping `table_epoch` & purging slices if remaining seated, or closing & purging if empty) and broadcast `table_session_updated`.
+
+---
+
+## 18. Phase 14 — Diegetic Federation, Open Reachability & Party Travel
+
+### 18.1 Capabilities, Migration `0025` & PQ Domains
+
+* `GET /api/v1/info` advertises `"diegetic_portals"`, `"party_travel"`, `"open_reachability"`, and `"cek_visit"`.
+* **Alembic Head (Phase 14):** `0025_phase14_portals_reachability` (`portal_bindings`, `user_contact_cards` storing SHA-384 `intro_token_hash` only, `users.inbound_reachability` default `"peered_servers"`, `channels.federation_access` expanded to `local_only | federated_public | federated_allowlist | peered_only | open_guests`).
+* **Domains:**
+  * `PARTY_WHISPER_AAD_PREFIX = b"campfire-party-whisper-v1|"` (`prefix + lower(channel_id) + "|" + lower(party_id) + "|" + str(party_epoch) + "|" + lower(sender_device_id) + "|" + lower(recipient_device_id)`)
+  * `PARTY_WHISPER_SIG_DOMAIN = b"campfire-party-whisper-sig-v1|"`
+  * `VISIT_KEY_AAD_PREFIX = b"campfire-visit-key-v1|"` (`prefix + lower(channel_id) + "|" + str(visit_epoch) + "|" + lower(sender_device_id) + "|" + lower(recipient_device_id)`)
+  * `VISIT_KEY_SIG_DOMAIN = b"campfire-visit-key-sig-v1|"`
+  * `WELL_KNOWN_SIG_DOMAIN = b"campfire-well-known-sig-v1|"` (REQUIRED when apex `/.well-known/campfire-server` delegates `api_base_url` to a subdomain).
+* **Contact Card URI:** `campfire://contact/<user@domain>?fp=<96-hex-sha384>&intro=<urlsafe-token>` (strict parameter validation; no duplicates, extras, or `..`).
+
+### 18.2 Portals, Party Travel, Reachability & `CEK_visit`
+
+* **Portals (`portal_updated`):** `GET /api/v1/channels/{id}/portals`, `PUT`/`DELETE /api/v1/admin/channels/{id}/portals/{portal_id}` (exact `portal_id` case preserved; hydrated in `room_snapshot` as `"portals"` with live `warmth_status: "warm"|"full"|"offline"`, `occupant_count`, `max_occupants`, `open_seats`; unlisted remote rooms report `"offline"`).
+* **Party Travel (`party_updated`, `party_whisper_envelope`):** `POST /api/v1/channels/{id}/party/{gather,join,leave,depart,return-home}`, signed S2S `POST /api/v1/federation/party/reserve` (atomic all-or-nothing reservation reusing `can_guest_access_channel` + pending RAM reservation counting + `DEFAULT_OPEN_GUESTS_MAX_CONCURRENT = 6`), `POST`/`GET /api/v1/channels/{id}/party/whisper-envelopes` (`send_to_user(..., device_id=...)`). `return-home` requires staff or party membership (leader/staff for full revoke, self-only for non-leader) and advances `visit_epoch` only when grants are revoked.
+* **WebFinger & Delegation:** `GET /.well-known/webfinger?resource=acct:<user>@<domain>` (RFC 7033 JRD, bots excluded). Delegated subdomain `api_base_url` (`api_host.endswith("." + domain)`) accepted across Server, Nexus, SDKs, Godot, and Web.
+* **Reachability & Contact Cards:** `PUT /api/v1/users/me/reachability`, `GET`/`POST`/`DELETE /api/v1/users/me/contact-cards`. S2S friend `action="accept"` requires an existing `pending_out` edge; DM reachability fails closed.
+* **`open_guests` & `CEK_visit` (`visit_key_available`):** `PUT /api/v1/admin/channels/{id}/federation-access` (narrowing revokes unpeered guests), `POST`/`GET /api/v1/channels/{id}/visit-keys` (non-guest sender, channel-member/guest/occupant recipients only, epoch `floor` or `floor+1`).
+* **Hardening & Scale:** 15s local Server Card cache (invalidated on peer/channel changes; bypassed by `checkin_to_nexus`), `asyncio.Semaphore(16)` concurrent gossip, DNS-pinned SMTP SSRF guard (`resolve_dns=True` + `_PinnedSMTP`/`_PinnedSMTPSSL`), `Caddyfile` `trusted_proxies` notes, Nexus IPv6 `/64` daily quotas (`max_keys=65536`), and `limit <= 500` directory pagination.
+
+---
+
+## 19. Phase 14.5 — Post-Quantum Per-Message Forward Secrecy & Self-Healing DM Ratchets
+
+### 19.1 Capabilities & Migration `0026`
+
+* `GET /api/v1/info` advertises `"pq_megolm_ratchet"`, `"pqxdh_spqr_dm"`, and `"disappearing_messages"`.
+* **Alembic Head:** `0026_phase145_ratchet_prekeys_ttl` (`user_prekey_bundles`, `user_one_time_prekeys` unique `(device_id, opk_id)`, `messages.{chain_index, ratchet_header_json, expires_at}`, `{channels, dm_threads}.disappearing_ttl_seconds` `NULL` or `300..2592000`).
+
+### 19.2 Normative Ratchet Domains (`vectors/pqc_ratchet_v1_vectors.json`)
+
+* **PQ-Megolm Per-Sender Symmetric Hash Ratchet:**
+  * `SENDER_CHAIN_INIT_PREFIX = b"campfire-sender-chain-v1|"` -> `ChainKey_0 = HKDF-SHA384(ikm=cek, salt=b"", info=prefix + lower(channel_id) + "|" + str(epoch) + "|" + lower(sender_device_id), len=32)`.
+  * `MSG_RATCHET_STEP_INFO = b"campfire-msg-ratchet-v1"` -> `HKDF-SHA384(chain_key_n, "", info, 64)` = `(next_chain_key, message_key_n)`.
+  * `MSG_RATCHET_AAD_PREFIX = b"campfire-msg-ratchet-aad-v1|"` -> `prefix + lower(channel_id) + "|" + lower(obj_uuid) + "|" + lower(author_id) + "|" + str(epoch) + "|" + lower(sender_device_id) + "|" + str(chain_index) + "|" + lower(reply_to_id)`.
+  * `MAX_SKIPPED_CHAIN_KEYS = 256`; atomic post-AEAD commit; immediate `OPENSSL_cleanse` / `.fill(0)` wiping.
+* **`PQXDH` Prekeys & Sparse `ML-KEM-768` Double Ratchet (`SPQR`):**
+  * `PREKEY_SIG_DOMAIN = b"campfire-prekey-sig-v1|"` -> signs `lower(device_id) + "|" + str(signed_prekey_id) + "|" + spk_x25519_pub + spk_mlkem_pub`.
+  * `PQXDH_SALT = b"campfire-pqxdh-v1"` -> `SK = HKDF-SHA384(dh_ek_spk || dh_ik_spk || kem_ss_spk [|| dh_ek_opk || kem_ss_opk], salt, info=lower(dm_id) + "|" + lower(init_device_id) + "|" + lower(resp_device_id), 32)`.
+  * `SPQR_DH_RATCHET_INFO = b"campfire-dm-dh-ratchet-v1"`, `SPQR_PQ_RATCHET_INFO = b"campfire-dm-pq-ratchet-v1"` (every `SPQR_KEM_INTERVAL = 16` turns or manual Re-Key; retains 1 previous `local_pq_priv` for in-flight `pq_ct`), `SPQR_CHAIN_STEP_INFO = b"campfire-dm-chain-v1"`.
+  * Constant-time all-zero X25519 shared-secret rejection across C++, Python, TS, GDScript, and Web JS.
+
+### 19.3 Prekey, Retention & Disappearing Reaper Endpoints
+
+* `POST /api/v1/keys/prekeys` (upload SPK `1..2147483647` + up to 100 OPKs; rejects all-zero X25519 pubkeys; verifies `PREKEY_SIG_DOMAIN`).
+* `GET /api/v1/keys/prekeys/me/count`
+* `GET /api/v1/keys/prekeys/{user_id}` (non-guest, non-bot; atomically consumes at most 1 OPK per active device via `FOR UPDATE SKIP LOCKED` on PostgreSQL; excludes blocked users).
+* `GET /api/v1/federation/users/{handle}/prekeys?requester=<user@origin>` (signed S2S; mandatory `requester`, per-origin/per-target rate limits, block check).
+* `PUT /api/v1/channels/{id}/retention` & `PUT /api/v1/dms/{id}/retention` (`{"disappearing_ttl_seconds": int | null}` — `null` or `300..2592000`; broadcasts WS `retention_updated` with `{channel_id, disappearing_ttl_seconds, actor_user_id}`).
+* Channel & DM GET/LIST responses include `disappearing_ttl_seconds`. Inbound federated `dm_deliver` validates/persists `chain_index`, `ratchet_header_json`, and local `expires_at`. `edit_message()` rejects expired-but-unreaped rows (`404`).
+* Periodic `reap_expired_messages()` hard-deletes expired message/dependent rows, unlinks `.enc` blobs via `safe_unlink_upload() -> bool`, and broadcasts WS `messages_expired`. Clients shred expired decrypted rows from `CampfireLocalIndex` (`PRAGMA secure_delete = ON` + FTS5 `'optimize'`) and Web `EncryptedCache` + `VirtualMessageList.nodeCache`.
+
+---
+
+## 20. Phase 15 — Immortal Communities, Root Quorum & Hearth Keeper
+
+### 20.1 Capabilities, Migration `0027` & Canonical JSON
+
+* `GET /api/v1/info` advertises `"immortal_quorum_v1"` and `"hearth_keeper_v1"`, plus `community_id`, `quorum_threshold`, and `quorum_seq` once initialized. Signed Server Cards include `community_id`.
+* **Alembic Head:** `0027_phase15_immortal_hearth_keeper` (extends `server_settings` with `community_id`, `quorum_threshold`, `quorum_seq`, `quorum_stewards_json`, `latest_migration_cert_json`; extends `federated_peers` with `community_id`, `migration_seq`; adds `community_migration_certs`, `hearth_keepers` (`1 GiB..50 GiB` quota), and `replication_log_entries`).
+* **Canonical JSON:** All Phase 15 digests and signature preimages use compact UTF-8 JSON with sorted keys and no whitespace (`json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")`).
+
+### 20.2 Single-Prefix Post-Quantum Domains (`vectors/pqc_immortal_v1_vectors.json`)
+
+All signatures use Hybrid `Ed25519 + ML-DSA-65` (1984 B pubkey, 3373 B signature) with a **single** domain prefix passed to `sig_sign` / `sig_verify` (never double-prefixed):
+
+* `COMMUNITY_ROOT_DOMAIN = b"campfire-community-root-v1|"`
+  * `community_id = hex_lower(SHA-384(COMMUNITY_ROOT_DOMAIN || canonical_json({"steward_fingerprints": sorted(unique_fps), "threshold": M})))` where `1 <= M <= N <= 16` and each fingerprint is 96 lowercase hex chars (`SHA-384(steward_sig_pub)`).
+* `COMMUNITY_MIGRATION_SIG_DOMAIN = b"campfire-community-migration-v1|"`
+  * Signs `canonical_json(payload)` with exact keys `{community_id, issued_at, monotonic_seq, new_api_base_url, new_domain, new_server_sig_fp, new_server_sig_pub, old_domain, reason, threshold}`. Extra keys in the outer cert (beyond `payload ∪ {quorum_sigs}`), `len(quorum_sigs) > 16`, `len(reason) > 256`, duplicate/unknown signers, stale `monotonic_seq`, and non-UTC / future-skewed `issued_at` (`> 300s` ahead of UTC wall clock) are rejected.
+* `COMMUNITY_QUORUM_UPDATE_SIG_DOMAIN = b"campfire-community-quorum-update-v1|"`
+  * Signs `canonical_json({community_id, issued_at, new_stewards, new_threshold, quorum_seq})` where `new_stewards` is sorted by `steward_sig_fp`. Requires `>= old_threshold` distinct signatures from active stewards and strictly increasing `quorum_seq`. `community_id` remains immutable.
+* `REPLICATION_LOG_SIG_DOMAIN = b"campfire-replication-log-v1|"`
+  * `REPLICATION_GENESIS_PREV_HASH = "0" * 96`.
+  * `entry_hash = hex_lower(SHA-384(f"{prev_entry_hash}|{seq}|{entry_type}|{entity_id}|{canonical_json(payload_json)}"))` where `entry_type ∈ {"channel_state", "identity_key", "cek_envelope", "message_ciphertext", "message_tombstone", "blob_manifest", "poll_ciphertext", "trace_ciphertext"}`.
+  * Server signs ASCII `entry_hash` with `REPLICATION_LOG_SIG_DOMAIN`.
+
+### 20.3 Zero-Knowledge Guarantees
+
+* `replication_log_entries` stores strictly opaque ciphertexts, public keys, signed CEK epochs/envelopes, blob manifests (`blob_id`, `message_id`, `channel_id`, `uploader_id`, `ciphertext_byte_size`, `sha384`, `created_at` — **zero** filenames, MIME types, or disk paths), and deletion/expiration tombstones.
+* Private channels (`is_private = true`) and DMs (`type = "dm"`) **always** redact `name` to `private-<first8(channel_id)>` in `channel_state` snapshots, even when `name_ciphertext` is `NULL`.
+* Deleted or expired messages emit `message_tombstone` entries without ciphertext; expired Hearth Traces are omitted.
+* Non-admin Hearth Keepers receive `403 Forbidden` when requesting encrypted blobs from private channels or DMs where they are not a member; `owner`/`admin` keepers retain full encrypted mirroring for disaster recovery.
+
+### 20.4 REST Endpoints & Security Controls
+
+* `GET /api/v1/community/root` (public): Returns `community_id`, `quorum_threshold`, `quorum_seq`, `stewards`, and `latest_migration_cert`.
+* `PUT /api/v1/admin/community/quorum` (`owner`/`admin`, staff MFA): Initializes immutable `community_id` (`quorum_seq = 1`) or applies a quorum-signed steward/threshold update.
+* `POST /api/v1/admin/community/migration-cert` (`owner`/`admin`, staff MFA): Verifies M-of-N `DomainMigrationCertificate`, SSRF-validates `new_api_base_url` (no query string, host matches `new_domain`), records certificate, invalidates Server Card cache, and broadcasts WS `community_migration_announced`.
+* `POST /api/v1/federation/migration-notify` (public S2S, bounded `128 KiB`, `30/60s` rate limit): Verifies steward commitment to pinned `FederatedPeer.community_id`, validates strict steward schema (`400`), M-of-N cert, `cert.old_domain == peer.domain`, SSRF guard, and atomically migrates peer, `channel_federation_peers`, `portal_bindings`, `federated_guest_grants`, `federation_dm_outbox`, remote shadow `users.home_domain` (returning `409` on `uq_users_remote_identity` collision), and `friendships.{peer_handle, peer_domain}`.
+* `POST /api/v1/keeper/register` (`10/60s`), `GET /api/v1/keeper/status` (`60/60s`), `DELETE /api/v1/keeper/register` (`10/60s`): Manage non-guest/non-bot Hearth Keeper registration (`quota_bytes ∈ [1 GiB, 50 GiB]`).
+* `POST /api/v1/keeper/snapshot` (`2/60s`): Appends idempotent hash-chained entries for changed entities (querying only latest row per `(entry_type, entity_id)` and locking via `WeakKeyDictionary` per event loop + PostgreSQL `FOR UPDATE` on `server_settings`).
+* `GET /api/v1/keeper/log?since_seq=0&limit=500` (`60/60s`): Streams paginated replication entries to registered keepers and updates `last_synced_seq`.
+* `GET /api/v1/keeper/blobs/{blob_id}` (`120/60s`): Enforces private/DM membership for non-admin keepers and streams raw `.enc` bytes with `Content-Disposition: attachment; filename="<uuid>.enc"`, `X-Campfire-Blob-Sha384`, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'`, and `Cache-Control: private, no-store`.
+* `POST /api/v1/admin/community/repitch` (`owner`, staff MFA): Enforces entry cap (`100_000`) and aggregate decoded blob cap (`512 MiB`), verifies optional migration cert + full hash chain + source server PQ signatures, requires valid 96-hex `sha384` on every `blob_manifest` and every uploaded blob, checks `UserIdentityKey.{id, device_id}` collisions, refuses overwriting existing `<uuid>.enc` files, flushes DB + PostgreSQL `setval` first, stages blobs via `O_CREAT | O_EXCL | O_NOFOLLOW` (`0o600`), and atomically commits with `os.replace()` (unlinking temps/placed files on failure).
+
+---
+
+## 21. Phase 16 — Merkle-Batch Envelopes, PQ-TreeKEM v2 & Multi-Worker Scale
+
+### 21.1 Capabilities & Migration `0028`
+
+* `GET /api/v1/info` advertises `"merkle_batch_v1"` and `"treekem_v2"`.
+* **Alembic Head:** `0028_phase16_merkle_treekem_scale`
+  * Extends `channels` with `key_distribution_mode` (`'pairwise' | 'treekem_v2'`, default `'pairwise'`).
+  * Extends `channel_key_envelopes` with nullable `merkle_root` (`BYTEA`, 48 B), `merkle_proof_json` (`JSONB`), and `merkle_leaf_count` (`INTEGER`).
+  * Adds `channel_treekem_nodes`, `channel_treekem_commits`, `distributed_room_state`, `distributed_rate_limits`, and `ws_pubsub_overflow`.
+
+### 21.2 Single-Prefix PQ Domains (`vectors/pqc_scale_v2_vectors.json`)
+
+All Hybrid `Ed25519 + ML-DSA-65` signatures use a **single** domain prefix passed to `sig_sign` / `sig_verify` (never double-prefixed with `MSG_SIG_DOMAIN`):
+
+* `CEK_MERKLE_LEAF_DOMAIN = b"campfire-cek-merkle-leaf-v1|"` — `leaf_hash = SHA-384(domain || cek_envelope_sig_payload)`.
+* `CEK_MERKLE_NODE_DOMAIN = b"campfire-cek-merkle-node-v1|"` — `node_hash = SHA-384(domain || left_48B || right_48B)` (odd trailing nodes are promoted as-is, never duplicated).
+* `CEK_MERKLE_BATCH_SIG_DOMAIN = b"campfire-cek-merkle-batch-sig-v1|"` — signs exact 92-byte payload `channel_id_16B || epoch_be64 || sender_device_id_16B || merkle_root_48B || leaf_count_be32`.
+* `TREEKEM_COMMIT_SIG_DOMAIN = b"campfire-treekem-commit-sig-v2|"` — signs canonical compact UTF-8 JSON (`sort_keys=True, separators=(",", ":"), ensure_ascii=False`) over `{channel_id, copath_ciphertexts, epoch, leaf_count, removed_leaf_indices, sender_device_id, updated_nodes}` where:
+  * `updated_nodes[]` elements are strictly `{encrypted_node_priv_b64, node_idx, node_pub_b64}`, sorted by `node_idx`.
+  * `copath_ciphertexts[]` elements are strictly `{kem_ciphertext_b64, node_idx, target_node_idx, wrapped_path_secret_b64}`, sorted by `(node_idx, target_node_idx)`.
+  * `removed_leaf_indices` is deduplicated and sorted ascending.
+
+### 21.3 Merkle-Batch CEK Envelope Wire Contract
+
+* `POST /api/v1/channels/{channel_id}/keys/envelopes` (alias `POST /api/v1/channels/{channel_id}/envelopes`):
+  * `mode = "merkle_batch"` requires 48-byte base64 `merkle_root`, 3373-byte base64 `batch_sig`, `leaf_count == len(envelopes)`, and per-envelope `merkle_proof: [{"hash": "<96-char lowercase hex>", "side": "L"|"R"}]` (bounded to `MAX_MERKLE_PROOF_DEPTH = 32` and `<= (leaf_count - 1).bit_length()`).
+  * Each proof step must be an exact 2-key object `{"hash", "side"}`.
+  * Federated 1:1 DM outbox forwarding rejects `mode = "merkle_batch"` (`400 Bad Request`) because remote delivery carries per-envelope `sender_sig`; legacy mode remains supported.
+* `GET /api/v1/channels/{channel_id}/envelopes/me`: returns nullable `merkle_root` (base64 48 B), `merkle_proof`, and `merkle_leaf_count` so receivers can independently verify `batch_sig` and inclusion proofs.
+
+### 21.4 Hybrid PQ-TreeKEM v2 Endpoints & Blanking Rules
+
+* Suite version: `mlkem768-mldsa65-aes256gcm-treekem-v2`.
+* `GET /api/v1/channels/{channel_id}/keys/tree`: returns current `key_distribution_mode`, `current_key_epoch`, `leaf_count`, and active public nodes.
+* `POST /api/v1/channels/{channel_id}/keys/tree/commit`:
+  * **Authorization:** Non-DM channels require `auth.role in STAFF_ROLES`, staff MFA enrollment, and not being in `room_state.is_kicked_excluded`. Guests and revoked/non-matching `sender_device_id` are rejected.
+  * **Canonical Request Schema:**
+    * `epoch` (must strictly equal `current_key_epoch + 1`; atomic CAS prevents fork races), `sender_device_id`, `leaf_count >= 1`, `sender_sig_b64` (3373 B base64), `rotation_reason`.
+    * `updated_nodes[]`: `{node_idx, node_pub_b64 (1216 B exact), encrypted_node_priv_b64, device_id?}`. Non-null `device_id`s must belong to active, non-revoked, non-banned, non-guest, non-remote authorized channel members (with `BotChannelGrant` enforced for bots).
+    * `copath_ciphertexts[]`: `{node_idx, target_node_idx, kem_ciphertext_b64 (1120 B exact), wrapped_path_secret_b64}`.
+    * `removed_leaf_indices`: unique leaf indices in `[0, leaf_count - 1]`.
+  * **Tree Indexing & Blanking:** For `capacity = 1 if leaf_count <= 1 else 1 << (leaf_count - 1).bit_length()`, `max_node_idx = 2 * capacity - 2`, and each removed leaf `r` maps to heap node index `(capacity - 1) + r`. Before applying `updated_nodes`, the server blanks every removed leaf node **and** its ancestor chain up to root `0`. Any commit that re-inserts a removed leaf node index in `updated_nodes`, contains duplicate/out-of-range indices, or fails `sender_sig_b64` verification is rejected (`400`/`422`).
+  * Persists the full canonical commit payload (including `encrypted_node_priv_b64`) in `channel_treekem_commits.commit_json` and broadcasts WS `treekem_commit`.
+* `GET /api/v1/channels/{channel_id}/keys/tree/commits?since_epoch=1&limit=200`: returns persisted canonical commits and signatures.
+
+### 21.5 Pluggable Multi-Worker `scale_backend`
+
+* Configured via `CAMPFIRE_SCALE_BACKEND` (`"memory" | "postgres" | "redis"`, default `"memory"`), `CAMPFIRE_REDIS_URL` (`SecretStr | None`), and `CAMPFIRE_WORKER_ID`.
+* Default `"memory"` mode preserves single-process zero-overhead operation (no extra background loops or external dependencies).
+* `"postgres"` mode provides `PostgresWsFanout` (`LISTEN/NOTIFY` with `ws_pubsub_overflow` fallback for payloads `> 7500 B` and `origin_worker_id` echo suppression), `PostgresRoomBackend` (`pg_advisory_xact_lock` + version CAS + `claim_seat_atomic`), and `PostgresRateLimiter` (atomic shared-window CAS), with periodic lifespan cleanup for `distributed_rate_limits` and stale `ws_pubsub_overflow` rows.
+* `"redis"` mode provides optional lazy-imported `RedisWsFanout`, `RedisRoomBackend` (with atomic Lua `claim_seat_atomic`), and `RedisRateLimiter`.
+* Remote `disconnect_user` fanout deliveries suppress echo amplification on `activity_updated`, and fanout publish failures are logged as warnings without aborting local socket delivery.
+
+---
+
+## 22. Phase 16.5 — Signal-Grade 1:1 DM Privacy
+
+### 22.1 Capabilities & Migration `0029`
+
+* `GET /api/v1/info` advertises `"deniable_dm_v1"`, `"cf_pad_v1"`, and `"dm_delete_on_delivery"`.
+* **Alembic Head:** `0029_phase165_deniable_dm_queue`
+  * `messages`: alters `sender_sig` to `nullable=True`, adds `queue_expires_at` (`TIMESTAMPTZ NULL`, indexed `ix_messages_queue_expires_at`), and adds `remote_ack_pending` (`BOOLEAN NOT NULL DEFAULT false`).
+  * `dm_threads`: adds `retention_mode` (`VARCHAR(24) NOT NULL DEFAULT 'archive'`) with check constraints `retention_mode IN ('archive', 'disappearing', 'delete_on_delivery')` (`retention_mode_valid`) and `is_group = false OR retention_mode != 'delete_on_delivery'` (`group_no_delete_on_delivery`).
+  * Adds `dm_delivery_receipts(message_id PK FK messages.id CASCADE, device_id PK INDEX, user_id FK users.id CASCADE INDEX, created_at)`.
+
+### 22.2 `cf_pad_v1` — Client-Side Ciphertext Padding
+
+Normative cross-language vectors live in `campfire-sdk/vectors/pqc_privacy_v1_vectors.json`. `campfire-server` remains completely blind to padding and stores/relays opaque ciphertext bytes without inspection.
+
+* **Header (`CF_PAD_HEADER_LEN = 8` bytes):**
+  * Bytes `0..4`: ASCII magic `CFP1` (`0x43 0x46 0x50 0x31`).
+  * Bytes `4..8`: Big-endian unsigned 32-bit integer (`uint32`) unpadded plaintext byte length (`payload_len`).
+  * Bytes `8..8+payload_len`: Raw plaintext bytes.
+  * Bytes `8+payload_len..bucket_len`: Zero-fill (`0x00`) padding bytes.
+* **Message Buckets (`MESSAGE_PAD_BUCKETS`):** `[256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65520]` bytes. Maximum unpadded message plaintext is `65520 - 8 = 65512` bytes (so ciphertext including the 16-byte AES-256-GCM tag stays `<= 65536` bytes).
+* **Attachment Buckets:** Small buckets `[4096, 16384, 65536]` bytes, then exact `65536`-byte (`64 KiB`) multiples (`ceil(needed / 65536) * 65536`). **No clamping** is applied when `max_plaintext_bytes` is absent from metadata; uploaders MUST reject if the selected padded bucket exceeds `eff_max - 16` (16-byte AES-256-GCM tag).
+* **Constant-Time Verification & Fail-Closed Unpadding:**
+  * On decode, if the `CFP1` magic prefix is absent, legacy unpadded bytes pass through unchanged.
+  * If `CFP1` is present, decoders MUST fail closed on truncated headers, unknown/non-minimal bucket sizes, `8 + payload_len > bucket_len`, or any non-zero trailing byte. Trailing padding MUST be verified as all `0x00` without short-circuiting (bitwise OR accumulator over every trailing byte).
+* **Encrypted Metadata Keys:** Clients advertise padding on attachments and previews via `pad_v` and `preview_pad_v` (value `1` for `cf_pad_v1`) inside the E2EE attachment metadata envelope (never sent in plaintext to the server).
+
+### 22.3 `deniable_dm_v1` — Deniable 1:1 Direct Messages
+
+* `POST /api/v1/channels/{channel_id}/messages`, `PATCH /api/v1/channels/{channel_id}/messages/{message_id}`, and `POST /api/v1/federation/dm/deliver` accept `sender_sig: null` (or omitted on S2S `dm/deliver`) **strictly** when ALL hold:
+  1. Channel `type == "dm"` and its `DmThread` has `is_group == false` (1:1 DM only).
+  2. `message_type == "default"`.
+* Non-DM channels, Group DMs (`is_group == true`), polls, system messages, and `import-batch` reject `sender_sig: null` fail-closed with `422 Unprocessable Content`.
+* Whenever `sender_sig` is non-null, it MUST decode to exact `HYBRID_SIG_LEN` bytes and pass Hybrid `Ed25519 + ML-DSA-65` verification (`400 Bad Request` otherwise).
+* `MessagePublic`, WS `message_created` / `message_updated`, federated `dm/deliver` outbox payloads, and Hearth Keeper `message_ciphertext` snapshots preserve `sender_sig: str | null`.
+* `POST /api/v1/admin/community/repitch` accepts `sender_sig: null` strictly for restored 1:1 DM `default` messages (verified via existing `DmThread.is_group == false` or `channel_state.is_group == false`); all other null signatures fail closed with `422`.
+
+### 22.4 `dm_delete_on_delivery` — Ephemeral Queue & Multi-Device ACK Lifecycle
+
+* `DmThreadPublic` exposes `retention_mode` (`"archive" | "disappearing" | "delete_on_delivery"`).
+* `PUT /api/v1/dms/{dm_id}/retention` accepts `{ "disappearing_ttl_seconds": int | null, "retention_mode": "archive" | "disappearing" | "delete_on_delivery" | null }`:
+  * Omitting `retention_mode` preserves backwards compatibility (infers `"disappearing"` when TTL is non-null, else `"archive"`).
+  * `"delete_on_delivery"` is rejected on Group DMs (`422`), clears `disappearing_ttl_seconds` on both `dm_threads` and `channels`.
+  * Emits WS `retention_updated` with `{channel_id, disappearing_ttl_seconds, retention_mode, actor_user_id}`.
+* When sending into a 1:1 DM with `retention_mode == "delete_on_delivery"`, the server sets `queue_expires_at = now + 7 days`, leaves `expires_at = NULL`, and inserts `dm_delivery_receipts` for every active unrevoked local non-bot device across all DM participants except `sender_device_id`.
+  * For federated 1:1 DMs, the origin server sets `remote_ack_pending = true` and includes `"request_delivery_ack": true` in the S2S `dm/deliver` payload. On receipt, the remote server queues `queue_expires_at = now + 7 days` with `expires_at = NULL` and populates `dm_delivery_receipts` for the recipient's active local devices.
+  * `MessagePublic` and WS `message_created` payloads expose `requires_delivery_ack: bool` (`true` iff `queue_expires_at IS NOT NULL`), ensuring remote federated recipients always know to ACK even when their local `DmThread.retention_mode == "archive"`.
+  * `POST /api/v1/federation/dm/deliver` fails closed (`422`) on unknown `message_type` values instead of coercing them to `"default"`, and filters `User.is_bot == false` when inserting `dm_delivery_receipts`.
+* `POST /api/v1/dms/{dm_id}/acks` (`120/min/user`, non-guest, non-bot):
+  * Body: `{ "device_id": UUID, "message_ids": [UUID, ...] (1..100) }`.
+  * Verifies `payload.device_id == auth.device_id` (`403` otherwise so one device cannot ACK on behalf of another device of the same user), active caller-owned `device_id` (`403`), DM membership (`403`/`404`), and block status.
+  * Locks target `Message` rows in deterministic UUID order (`ORDER BY id ASC FOR UPDATE`) before deleting `dm_delivery_receipts` and checking remaining receipt counts (preventing READ COMMITTED write-skew).
+  * Deletes matching `dm_delivery_receipts` scoped to `(auth.user.id, device_id, dm_id)`.
+  * When remaining receipts drop to `0`:
+    * If the message is remote-authored, enqueues signed S2S `POST /api/v1/federation/dm/ack` to `author.home_domain`.
+    * If `remote_ack_pending` is `false`, atomically hard-deletes the `Message`, `Attachment`, `Poll`, `MessageReaction`, and receipt rows, unlinks `.enc`/`.preview.enc` blobs via `safe_unlink_upload()`, and emits WS `dm_server_purged` (`{channel_id, message_ids}`).
+* `POST /api/v1/federation/dm/ack` (signed S2S):
+  * Body: `{ "dm_id", "message_ids" (1..100), "from_username", "from_domain", "to_username" }`.
+  * Verifies S2S origin signature, domain policy, deterministic `dm_id`, active 1:1 DM membership, locks matching `Message` rows in deterministic UUID order (`FOR UPDATE`), and clears `remote_ack_pending = false` on matching messages authored by the local sender. Messages with zero remaining local receipts are hard-deleted, blobs unlinked, and WS `dm_server_purged` emitted.
+* **Device Revocation:** `POST /api/v1/keys/devices/{device_id}/revoke` and `DELETE /api/v1/keys/devices/{device_id}` invoke `clear_device_delivery_receipts()` (locking target `Message` rows with `FOR UPDATE` in deterministic UUID order), removing pending receipts for the revoked device, purging cleared messages (`dm_server_purged`), and enqueueing S2S ACKs for cleared remote-authored messages.
+* **Polls:** `POST /api/v1/channels/{channel_id}/polls` rejects creating a poll inside a `delete_on_delivery` 1:1 DM (`422`).
+* **Queue Expiry Reaper:** `reap_expired_messages()` runs a separate pass for `queue_expires_at <= now`, hard-deleting rows + blobs and emitting WS **`dm_server_purged`** (NEVER `messages_expired`), reported as `queue_messages_purged`.
+* **Hearth Keeper Exclusion:** `POST /api/v1/keeper/snapshot` omits all messages (and tombstones) belonging to `delete_on_delivery` DMs or with `queue_expires_at IS NOT NULL`, as well as their `Attachment` `blob_manifest` and `Poll` `poll_ciphertext` entries.
+* **Repitch Validation:** `POST /api/v1/admin/community/repitch` rejects non-null `sender_sig` values that are empty, non-string, invalid base64, or decode to any length other than `HYBRID_SIG_LEN` (`422`).
+
+---
+
+## 23. Phase 16.6 — Cutover Hardening, Indexes & Byte-Rate Limiting
+
+### 23.1 Alembic Head `0030_phase166_indexes_and_cutover`
+
+* Adds composite index `ix_replication_log_entry_entity_seq` on `replication_log_entries (entry_type, entity_id, seq DESC)`.
+* Adds composite FIFO claim index `ix_user_one_time_prekeys_device_created_opk` on `user_one_time_prekeys (device_id, created_at, opk_id)` and drops redundant `ix_user_one_time_prekeys_device_id`.
+* Adds standalone `expires_at` reaper indexes: `ix_federated_guest_grants_expires_at` and `ix_hearth_traces_expires_at`.
+* Converts `ix_messages_expires_at` and `ix_messages_queue_expires_at` to partial indexes (`WHERE expires_at IS NOT NULL` / `WHERE queue_expires_at IS NOT NULL` on both PostgreSQL and SQLite).
+
+### 23.2 Single-Roundtrip `PostgresRateLimiter`
+
+* On PostgreSQL, `PostgresRateLimiter.acheck()` executes a single atomic `INSERT ... ON CONFLICT (bucket_key) DO UPDATE ... RETURNING hit_count, expires_at` statement (avoiding multi-roundtrip SELECT+CAS contention and capping stored `hit_count` against flood overflow). SQLite test harnesses retain the optimistic CAS fallback.
+
+### 23.3 Per-User Message Ciphertext Byte-Rate Limit
+
+* `POST /api/v1/channels/{channel_id}/messages` and `PATCH /api/v1/channels/{channel_id}/messages/{message_id}` enforce a weighted sliding-window budget of **`1_048_576` bytes (`1 MiB`) per minute per authenticated user** (keyed strictly by `user_id` without IP) across decoded message ciphertexts, returning `429 Too Many Requests` with `Retry-After` to deter `64 KiB` `cf_pad_v1` bucket stuffing.
+
+### 23.4 Feature-Flag Rollout & Strict Ratchet Binding
+
+* `CAMPFIRE_ENABLE_TREEKEM_V2` (default `true`): gates both `"treekem_v2"` advertisement in `GET /api/v1/info` and `POST /api/v1/channels/{channel_id}/keys/tree/commit` (`403` when disabled).
+* `CAMPFIRE_ENABLE_DENIABLE_DM_V1` (default `true`): gates `"deniable_dm_v1"` advertisement in `GET /api/v1/info` and unsigned `sender_sig: null` acceptance on local POST/edit and federated S2S `dm/deliver` (`403` when disabled).
+* `CAMPFIRE_REQUIRE_RATCHET_FOR_DENIABLE_DM` (default `true`): when enabled, accepting `sender_sig: null` on a 1:1 DM `default` message (local POST, edit, S2S `dm/deliver`, or `repitch_community`) requires a non-empty `ratchet_header` (`422` otherwise) so deniable messages are always bound to an active `PQXDH + SPQR` ratchet session rather than static CEKs.
+
+

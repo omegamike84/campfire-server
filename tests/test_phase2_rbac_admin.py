@@ -788,8 +788,19 @@ def test_provision_user_claim_token_and_invites(env: Any) -> None:
     assert del_inv.status_code == 204
 
 
-def test_admin_settings_and_write_only_smtp_secrets(env: Any) -> None:
+def test_admin_settings_and_write_only_smtp_secrets(
+    env: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import socket
+
     client, _app, cfg, db, _lk = env
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
+        ],
+    )
     owner = _register_user(client, db, username="cfgowner", role="owner")
 
     initial = client.get("/api/v1/admin/settings", headers=owner["headers"])
@@ -814,6 +825,7 @@ def test_admin_settings_and_write_only_smtp_secrets(env: Any) -> None:
         assert u is not None
         u.mfa_enabled = True
         s.commit()
+    _app.state.auth_cache.clear()
 
     secret_smtp_pw = "SUPER_SECRET_SMTP_PASS_2026!"
     with client.websocket_connect("/api/v1/ws") as owner_ws:

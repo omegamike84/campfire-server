@@ -52,11 +52,28 @@ class MuteChannelRequest(BaseModel):
     muted: bool
 
 
-def _row_to_public(row: ChannelReadState) -> ReadStatePublic:
+def compute_unread_count(
+    channel_last_message_seq: int,
+    read_state: ChannelReadState | None,
+    *,
+    is_bot_or_guest: bool = False,
+) -> int:
+    """Compute unread message count in O(1) from channel sequence and user cursor."""
+    if is_bot_or_guest and read_state is None:
+        return 0
+    last_read_seq = int(read_state.last_read_seq) if read_state is not None else 0
+    return max(0, int(channel_last_message_seq) - last_read_seq)
+
+
+def _row_to_public(
+    row: ChannelReadState,
+    *,
+    channel_last_message_seq: int,
+) -> ReadStatePublic:
     return ReadStatePublic(
         channel_id=row.channel_id,
         last_read_message_id=row.last_read_message_id,
-        unread_count=row.unread_count,
+        unread_count=compute_unread_count(channel_last_message_seq, row),
         muted=row.muted,
         updated_at=row.updated_at,
     )
@@ -120,17 +137,23 @@ async def list_read_states(
     ).scalars().all()
     by_channel = {row.channel_id: row for row in existing_rows}
 
+    is_bot_or_guest = bool(auth.user.is_bot or auth.user.is_remote or auth.role == "guest")
     result: list[ReadStatePublic] = []
     for ch in channels:
         state = by_channel.get(ch.id)
+        seq = int(ch.last_message_seq)
         if state is not None:
-            result.append(_row_to_public(state))
+            result.append(_row_to_public(state, channel_last_message_seq=seq))
         else:
             result.append(
                 ReadStatePublic(
                     channel_id=ch.id,
                     last_read_message_id=None,
-                    unread_count=0,
+                    unread_count=compute_unread_count(
+                        seq,
+                        None,
+                        is_bot_or_guest=is_bot_or_guest,
+                    ),
                     muted=False,
                     updated_at=ch.created_at,
                 )
@@ -159,6 +182,7 @@ async def mark_channel_read(
             )
 
     now = datetime.now(UTC)
+    channel_seq = int(channel.last_message_seq)
     row = await db.get(ChannelReadState, (auth.user.id, channel.id))
     if row is None:
         row = ChannelReadState(
@@ -166,6 +190,7 @@ async def mark_channel_read(
             channel_id=channel.id,
             last_read_message_id=payload.last_read_message_id,
             unread_count=0,
+            last_read_seq=channel_seq,
             muted=payload.muted if payload.muted is not None else False,
             updated_at=now,
         )
@@ -173,13 +198,14 @@ async def mark_channel_read(
     else:
         row.last_read_message_id = payload.last_read_message_id
         row.unread_count = 0
+        row.last_read_seq = channel_seq
         if payload.muted is not None:
             row.muted = payload.muted
         row.updated_at = now
 
     await db.commit()
     await db.refresh(row)
-    public_state = _row_to_public(row)
+    public_state = _row_to_public(row, channel_last_message_seq=channel_seq)
     await db.close()
 
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
@@ -201,6 +227,7 @@ async def set_channel_mute(
         db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
     )
     now = datetime.now(UTC)
+    channel_seq = int(channel.last_message_seq)
     row = await db.get(ChannelReadState, (auth.user.id, channel.id))
     if row is None:
         row = ChannelReadState(
@@ -208,6 +235,7 @@ async def set_channel_mute(
             channel_id=channel.id,
             last_read_message_id=None,
             unread_count=0,
+            last_read_seq=0,
             muted=payload.muted,
             updated_at=now,
         )
@@ -218,7 +246,7 @@ async def set_channel_mute(
 
     await db.commit()
     await db.refresh(row)
-    public_state = _row_to_public(row)
+    public_state = _row_to_public(row, channel_last_message_seq=channel_seq)
     await db.close()
 
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)

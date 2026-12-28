@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
 import logging
 import platform
 import re
+import time
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Final
@@ -68,6 +70,8 @@ DISCOVERY_MAX_HOP_DISTANCE: Final[int] = 2
 DISCOVERY_MAX_CACHED_CARDS: Final[int] = 128
 DISCOVERY_MAX_PAYLOAD_BYTES: Final[int] = 512 * 1024  # 512 KiB
 DISCOVERY_MAX_CARDS_PER_PEER: Final[int] = 24
+LOCAL_SERVER_CARD_CACHE_TTL_SECONDS: Final[float] = 15.0
+GOSSIP_CONCURRENCY_LIMIT: Final[int] = 16
 TELEMETRY_SCHEMA_VERSION: Final[int] = 1
 TELEMETRY_MAX_RESPONSE_BYTES: Final[int] = 64 * 1024
 
@@ -78,7 +82,9 @@ _DOMAIN_RE: Final[re.Pattern[str]] = re.compile(
 DISCOVERY_TAG_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z0-9-]{1,24}$")
 _HEX_SHA384_LOWER_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{96}$")
 _ALLOWED_ROOM_TYPES: Final[frozenset[str]] = frozenset({"text", "video", "campfire"})
-_ALLOWED_FED_ACCESS: Final[frozenset[str]] = frozenset({"federated_public", "federated_allowlist"})
+_ALLOWED_FED_ACCESS: Final[frozenset[str]] = frozenset(
+    {"federated_public", "federated_allowlist", "peered_only", "open_guests"}
+)
 _REQUIRED_ROOM_KEYS: Final[frozenset[str]] = frozenset(
     {
         "channel_id",
@@ -233,21 +239,37 @@ def compute_telemetry_install_hash(server_sig_public_key: bytes) -> str:
     return hashlib.sha384(server_sig_public_key + b"campfire-telemetry-v1").hexdigest()[:32]
 
 
+def invalidate_local_server_card_cache(app_state: Any) -> None:
+    """Clear the 15-second in-RAM signed local Server Card cache."""
+    if hasattr(app_state, "_local_server_card_cache"):
+        app_state._local_server_card_cache = {}
+
+
 async def build_and_sign_server_card(
     app_state: Any,
     db: AsyncSession,
     *,
     ttl_seconds: int = SERVER_CARD_DEFAULT_TTL_SECONDS,
     now: datetime | None = None,
+    use_cache: bool = True,
 ) -> dict[str, Any]:
-    """Build and PQ-sign this server's canonical Server Card envelope."""
+    """Build and PQ-sign this server's canonical Server Card envelope (15s RAM cache)."""
+    bounded_ttl = max(1, min(int(ttl_seconds), SERVER_CARD_MAX_TTL_SECONDS))
+    cache_enabled = use_cache and now is None
+    if cache_enabled:
+        cache: dict[int, tuple[float, dict[str, Any]]] = getattr(
+            app_state, "_local_server_card_cache", {}
+        )
+        cached = cache.get(bounded_ttl)
+        if cached is not None and cached[0] > time.monotonic():
+            return cached[1]
+
     cfg: Settings = app_state.settings
     server_cfg = await db.get(ServerSettings, 1)
     if server_cfg is None:
         raise RuntimeError("server_settings singleton row missing")
 
     ref_now = (now or datetime.now(UTC)).astimezone(UTC)
-    bounded_ttl = max(1, min(int(ttl_seconds), SERVER_CARD_MAX_TTL_SECONDS))
     domain = cfg.home_domain.strip().lower()
     api_base_url = _public_api_base(cfg)
     room_state: RoomStateManager | None = getattr(app_state, "room_state", None)
@@ -345,6 +367,8 @@ async def build_and_sign_server_card(
         "issued_at": _format_utc_iso(ref_now),
         "expires_at": _format_utc_iso(ref_now + timedelta(seconds=bounded_ttl)),
     }
+    if server_cfg.community_id:
+        card["community_id"] = server_cfg.community_id.strip().lower()
 
     canonical_bytes = canonical_json_compact(card).encode("utf-8")
     sig_bytes = await sig_sign_async(
@@ -352,10 +376,17 @@ async def build_and_sign_server_card(
         canonical_bytes,
         domain_prefix=SERVER_CARD_SIG_DOMAIN,
     )
-    return {
+    envelope = {
         "card": card,
         "signature": b64_encode(sig_bytes),
     }
+    if cache_enabled:
+        cache = getattr(app_state, "_local_server_card_cache", None)
+        if cache is None:
+            cache = {}
+            app_state._local_server_card_cache = cache
+        cache[bounded_ttl] = (time.monotonic() + LOCAL_SERVER_CARD_CACHE_TTL_SECONDS, envelope)
+    return envelope
 
 
 def _validate_listed_rooms(raw_rooms: Any) -> None:
@@ -446,7 +477,7 @@ async def verify_server_card_envelope(
     if has_url_query(api_base_url, normalized_base):
         raise ServerCardValidationError("api_base_url must not contain a query string")
     base_host = _normalize_host(urlsplit(normalized_base).hostname or "")
-    if base_host != domain:
+    if base_host != domain and not base_host.endswith(f".{domain}"):
         raise ServerCardValidationError(
             f"api_base_url host {base_host!r} does not match domain {domain!r}"
         )
@@ -470,6 +501,12 @@ async def verify_server_card_envelope(
 
     _validate_listed_rooms(card.get("listed_rooms"))
     _validate_linked_portals(card.get("linked_portals"))
+
+    community_id = card.get("community_id")
+    if community_id is not None and (
+        not isinstance(community_id, str) or not _HEX_SHA384_LOWER_RE.fullmatch(community_id)
+    ):
+        raise ServerCardValidationError("community_id must be 96 lowercase hex chars")
 
     pub_b64 = card.get("server_sig_public_key")
     if not isinstance(pub_b64, str) or not pub_b64.strip():
@@ -728,130 +765,154 @@ async def sync_peer_directory_gossip(
         if hop < prev_hop or (hop == prev_hop and verified.issued_at >= prev_card.issued_at):
             candidates[verified.domain] = (hop, source_domain, verified)
 
-    for peer_domain, peer_base_url, peer_fp in peers:
-        # 1. Direct hop-1 card fetch.
-        try:
-            card_resp = await client.request(
-                "GET",
-                f"{peer_base_url}/api/v1/federation/card",
-                allowlist=allowlist,
-                max_bytes=DISCOVERY_MAX_PAYLOAD_BYTES,
-            )
-            if card_resp.status_code == 200:
-                if len(card_resp.content) > DISCOVERY_MAX_PAYLOAD_BYTES:
-                    cards_rejected += 1
-                    errors.append(f"{peer_domain}: card payload exceeded size cap")
-                else:
+    sem = asyncio.Semaphore(GOSSIP_CONCURRENCY_LIMIT)
+
+    async def _fetch_peer_gossip(
+        peer_domain: str,
+        peer_base_url: str,
+        peer_fp: str,
+    ) -> tuple[list[tuple[int, str, VerifiedServerCard]], int, int, list[str]]:
+        local_found: list[tuple[int, str, VerifiedServerCard]] = []
+        local_verified = 0
+        local_rejected = 0
+        local_errors: list[str] = []
+        async with sem:
+            # 1. Direct hop-1 card fetch.
+            try:
+                card_resp = await client.request(
+                    "GET",
+                    f"{peer_base_url}/api/v1/federation/card",
+                    allowlist=allowlist,
+                    max_bytes=DISCOVERY_MAX_PAYLOAD_BYTES,
+                )
+                if card_resp.status_code == 200:
+                    if len(card_resp.content) > DISCOVERY_MAX_PAYLOAD_BYTES:
+                        local_rejected += 1
+                        local_errors.append(f"{peer_domain}: card payload exceeded size cap")
+                    else:
+                        try:
+                            parsed_card = json.loads(card_resp.content.decode("utf-8"))
+                            verified = await verify_server_card_envelope(
+                                parsed_card,
+                                expected_domain=peer_domain,
+                                expected_fingerprint=peer_fp,
+                                allowlist=allowlist,
+                                now=ref_now,
+                            )
+                            local_verified += 1
+                            local_found.append((1, peer_domain, verified))
+                        except (ValueError, UnicodeDecodeError, ServerCardValidationError):
+                            local_rejected += 1
+                            local_errors.append(f"{peer_domain}: invalid direct server card")
+            except FederationTransportError as exc:
+                local_errors.append(f"{peer_domain}: card fetch failed ({type(exc).__name__})")
+
+            # 2. Signed hop-2 directory gossip fetch.
+            try:
+                dir_path = "/api/v1/federation/directory"
+                s2s_headers = await sign_s2s_request(
+                    server_sig_priv=app_state.server_identity.private_key,
+                    server_sig_fp_hex=app_state.server_sig_fingerprint_sha384,
+                    method="GET",
+                    path_with_query=dir_path,
+                    origin_domain=local_domain,
+                    target_domain=peer_domain,
+                    raw_body=b"",
+                )
+                dir_resp = await client.request(
+                    "GET",
+                    f"{peer_base_url}{dir_path}",
+                    headers=s2s_headers,
+                    allowlist=allowlist,
+                    max_bytes=DISCOVERY_MAX_PAYLOAD_BYTES,
+                )
+                if dir_resp.status_code != 200:
+                    return local_found, local_verified, local_rejected, local_errors
+                if len(dir_resp.content) > DISCOVERY_MAX_PAYLOAD_BYTES:
+                    local_rejected += 1
+                    local_errors.append(f"{peer_domain}: directory payload exceeded size cap")
+                    return local_found, local_verified, local_rejected, local_errors
+                try:
+                    dir_payload = json.loads(dir_resp.content.decode("utf-8"))
+                except (ValueError, UnicodeDecodeError):
+                    local_rejected += 1
+                    local_errors.append(f"{peer_domain}: directory payload invalid JSON")
+                    return local_found, local_verified, local_rejected, local_errors
+                if not isinstance(dir_payload, dict):
+                    local_rejected += 1
+                    return local_found, local_verified, local_rejected, local_errors
+
+                local_card_env = dir_payload.get("local_card")
+                if isinstance(local_card_env, dict):
                     try:
-                        parsed_card = json.loads(card_resp.content.decode("utf-8"))
                         verified = await verify_server_card_envelope(
-                            parsed_card,
+                            local_card_env,
                             expected_domain=peer_domain,
                             expected_fingerprint=peer_fp,
                             allowlist=allowlist,
                             now=ref_now,
                         )
-                        cards_verified += 1
-                        _record_candidate(1, peer_domain, verified)
-                    except (ValueError, UnicodeDecodeError, ServerCardValidationError):
-                        cards_rejected += 1
-                        errors.append(f"{peer_domain}: invalid direct server card")
-        except FederationTransportError as exc:
-            errors.append(f"{peer_domain}: card fetch failed ({type(exc).__name__})")
+                        local_verified += 1
+                        local_found.append((1, peer_domain, verified))
+                    except ServerCardValidationError:
+                        local_rejected += 1
 
-        # 2. Signed hop-2 directory gossip fetch.
-        try:
-            dir_path = "/api/v1/federation/directory"
-            s2s_headers = await sign_s2s_request(
-                server_sig_priv=app_state.server_identity.private_key,
-                server_sig_fp_hex=app_state.server_sig_fingerprint_sha384,
-                method="GET",
-                path_with_query=dir_path,
-                origin_domain=local_domain,
-                target_domain=peer_domain,
-                raw_body=b"",
-            )
-            dir_resp = await client.request(
-                "GET",
-                f"{peer_base_url}{dir_path}",
-                headers=s2s_headers,
-                allowlist=allowlist,
-                max_bytes=DISCOVERY_MAX_PAYLOAD_BYTES,
-            )
-            if dir_resp.status_code != 200:
-                continue
-            if len(dir_resp.content) > DISCOVERY_MAX_PAYLOAD_BYTES:
-                cards_rejected += 1
-                errors.append(f"{peer_domain}: directory payload exceeded size cap")
-                continue
-            try:
-                dir_payload = json.loads(dir_resp.content.decode("utf-8"))
-            except (ValueError, UnicodeDecodeError):
-                cards_rejected += 1
-                errors.append(f"{peer_domain}: directory payload invalid JSON")
-                continue
-            if not isinstance(dir_payload, dict):
-                cards_rejected += 1
-                continue
-
-            local_card_env = dir_payload.get("local_card")
-            if isinstance(local_card_env, dict):
-                try:
-                    verified = await verify_server_card_envelope(
-                        local_card_env,
-                        expected_domain=peer_domain,
-                        expected_fingerprint=peer_fp,
-                        allowlist=allowlist,
-                        now=ref_now,
+                remote_cards = dir_payload.get("cards")
+                if not isinstance(remote_cards, list):
+                    return local_found, local_verified, local_rejected, local_errors
+                for item in remote_cards[:DISCOVERY_MAX_CARDS_PER_PEER]:
+                    if not isinstance(item, dict):
+                        local_rejected += 1
+                        continue
+                    item_hop = item.get("hop_distance")
+                    if isinstance(item_hop, bool) or item_hop != 1:
+                        local_rejected += 1
+                        continue
+                    env_dict = {"card": item.get("card"), "signature": item.get("signature")}
+                    raw_card = item.get("card")
+                    raw_domain = (
+                        raw_card.get("domain")
+                        if isinstance(raw_card, dict) and isinstance(raw_card.get("domain"), str)
+                        else ""
                     )
-                    cards_verified += 1
-                    _record_candidate(1, peer_domain, verified)
-                except ServerCardValidationError:
-                    cards_rejected += 1
-
-            remote_cards = dir_payload.get("cards")
-            if not isinstance(remote_cards, list):
-                continue
-            for item in remote_cards[:DISCOVERY_MAX_CARDS_PER_PEER]:
-                if not isinstance(item, dict):
-                    cards_rejected += 1
-                    continue
-                item_hop = item.get("hop_distance")
-                if isinstance(item_hop, bool) or item_hop != 1:
-                    # Strictly enforce 2-hop max (peer's hop-1 card becomes our hop-2 card).
-                    cards_rejected += 1
-                    continue
-                env_dict = {"card": item.get("card"), "signature": item.get("signature")}
-                raw_card = item.get("card")
-                raw_domain = (
-                    raw_card.get("domain")
-                    if isinstance(raw_card, dict) and isinstance(raw_card.get("domain"), str)
-                    else ""
+                    norm_dom = raw_domain.strip().lower()
+                    if (
+                        not norm_dom
+                        or norm_dom == local_domain
+                        or norm_dom in blocked_domains
+                        or norm_dom in suspended_domains
+                    ):
+                        local_rejected += 1
+                        continue
+                    expected_fp = pinned_fps.get(norm_dom)
+                    try:
+                        verified = await verify_server_card_envelope(
+                            env_dict,
+                            expected_fingerprint=expected_fp,
+                            allowlist=allowlist,
+                            now=ref_now,
+                        )
+                        local_verified += 1
+                        new_hop = 1 if verified.domain == peer_domain else 2
+                        local_found.append((new_hop, peer_domain, verified))
+                    except ServerCardValidationError:
+                        local_rejected += 1
+            except FederationTransportError as exc:
+                local_errors.append(
+                    f"{peer_domain}: directory fetch failed ({type(exc).__name__})"
                 )
-                norm_dom = raw_domain.strip().lower()
-                if (
-                    not norm_dom
-                    or norm_dom == local_domain
-                    or norm_dom in blocked_domains
-                    or norm_dom in suspended_domains
-                ):
-                    cards_rejected += 1
-                    continue
-                expected_fp = pinned_fps.get(norm_dom)
-                try:
-                    verified = await verify_server_card_envelope(
-                        env_dict,
-                        expected_fingerprint=expected_fp,
-                        allowlist=allowlist,
-                        now=ref_now,
-                    )
-                    cards_verified += 1
-                    new_hop = 1 if verified.domain == peer_domain else 2
-                    _record_candidate(new_hop, peer_domain, verified)
-                except ServerCardValidationError:
-                    cards_rejected += 1
-        except FederationTransportError as exc:
-            errors.append(f"{peer_domain}: directory fetch failed ({type(exc).__name__})")
+        return local_found, local_verified, local_rejected, local_errors
+
+    if peers:
+        peer_results = await asyncio.gather(
+            *(_fetch_peer_gossip(dom, url, fp) for dom, url, fp in peers)
+        )
+        for found, p_ver, p_rej, p_errs in peer_results:
+            cards_verified += p_ver
+            cards_rejected += p_rej
+            errors.extend(p_errs)
+            for hop, src, vcard in found:
+                _record_candidate(hop, src, vcard)
 
     cards_upserted = 0
     cards_pruned = 0
@@ -971,7 +1032,7 @@ async def checkin_to_nexus(
 
         checkin_body: dict[str, Any] | None = None
         if want_listing:
-            envelope = await build_and_sign_server_card(app_state, db)
+            envelope = await build_and_sign_server_card(app_state, db, use_cache=False)
             checkin_body = {
                 "card": envelope["card"],
                 "signature": envelope["signature"],

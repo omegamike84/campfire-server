@@ -21,6 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from campfire_server.db.models import (
     ChannelKeyEpoch,
+    DmThread,
     Message,
     Poll,
     PollOption,
@@ -248,6 +249,17 @@ async def create_poll(
     channel = await ensure_channel_access(
         db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
     )
+    if channel.type == "dm":
+        dm_row = await db.get(DmThread, channel.id)
+        if (
+            dm_row is not None
+            and not dm_row.is_group
+            and dm_row.retention_mode == "delete_on_delivery"
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Polls are not supported in delete_on_delivery direct messages",
+            )
     await ensure_dm_not_blocked(db, channel, auth.user.id)
     room_state = getattr(request.app.state, "room_state", None)
     if room_state is not None and room_state.is_kicked_excluded(channel.id, auth.user.id):

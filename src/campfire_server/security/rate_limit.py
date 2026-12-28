@@ -37,6 +37,9 @@ class SlidingWindowRateLimiter:
         self._lock = Lock()
         # Maps key -> (timestamps_deque, bucket_window_seconds)
         self._buckets: OrderedDict[str, tuple[deque[float], float]] = OrderedDict()
+        self._weighted_buckets: OrderedDict[
+            str, tuple[deque[tuple[float, int]], int, float]
+        ] = OrderedDict()
         self._max_keys = max_keys
         self._last_evict_monotonic: float = 0.0
         if security_limiter is not None:
@@ -53,6 +56,7 @@ class SlidingWindowRateLimiter:
         """Clear all tracked rate-limit buckets (and paired security limiter, if any)."""
         with self._lock:
             self._buckets.clear()
+            self._weighted_buckets.clear()
             self._last_evict_monotonic = 0.0
         if self.security_limiter is not None:
             self.security_limiter.reset()
@@ -105,6 +109,48 @@ class SlidingWindowRateLimiter:
                     headers={"Retry-After": str(retry_after)},
                 )
             hits.append(now)
+
+    def check_weighted(
+        self,
+        key: str,
+        *,
+        weight: int,
+        limit: int,
+        window_seconds: float,
+    ) -> None:
+        """Consume ``weight`` units for ``key`` within ``window_seconds`` or raise 429."""
+        if weight <= 0 or limit <= 0 or window_seconds <= 0:
+            return
+        now = time.monotonic()
+        cutoff = now - window_seconds
+        with self._lock:
+            entry = self._weighted_buckets.get(key)
+            if entry is None:
+                while len(self._weighted_buckets) >= self._max_keys:
+                    self._weighted_buckets.popitem(last=False)
+                events: deque[tuple[float, int]] = deque()
+                total = 0
+                self._weighted_buckets[key] = (events, total, window_seconds)
+            else:
+                events, total, _ = entry
+                self._weighted_buckets.move_to_end(key)
+            while events and events[0][0] <= cutoff:
+                _, old_w = events.popleft()
+                total -= old_w
+            if total + weight > limit:
+                retry_after = (
+                    max(1, math.ceil(window_seconds - (now - events[0][0])))
+                    if events
+                    else max(1, math.ceil(window_seconds))
+                )
+                self._weighted_buckets[key] = (events, total, window_seconds)
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="Message byte rate limit exceeded; please retry shortly",
+                    headers={"Retry-After": str(retry_after)},
+                )
+            events.append((now, weight))
+            self._weighted_buckets[key] = (events, total + weight, window_seconds)
 
 
 _DEFAULT_LIMITER = SlidingWindowRateLimiter()
@@ -169,6 +215,57 @@ def check_rate_limit(
     ip = get_client_ip(request)
     key = f"{bucket}:{ip}" if extra_key is None else f"{bucket}:{ip}:{extra_key}"
     limiter.check(key, limit=limit, window_seconds=window_seconds)
+
+
+def check_weighted_rate_limit(
+    request: Request,
+    bucket: str,
+    *,
+    weight: int,
+    limit: int,
+    window_seconds: float,
+    extra_key: str | None = None,
+    include_ip: bool = False,
+) -> None:
+    """Apply weighted sliding-window rate limit (keyed strictly by ``extra_key`` when provided)."""
+    limiter: SlidingWindowRateLimiter = getattr(
+        request.app.state, "rate_limiter", _DEFAULT_LIMITER
+    )
+    if extra_key is not None and not include_ip:
+        key = f"{bucket}:{extra_key}"
+    else:
+        ip = get_client_ip(request)
+        key = f"{bucket}:{ip}" if extra_key is None else f"{bucket}:{ip}:{extra_key}"
+    limiter.check_weighted(
+        key,
+        weight=weight,
+        limit=limit,
+        window_seconds=window_seconds,
+    )
+
+
+async def acheck_rate_limit(
+    request: Request,
+    bucket: str,
+    *,
+    limit: int,
+    window_seconds: float,
+    extra_key: str | None = None,
+) -> None:
+    """Async rate-limit check using configured distributed backend when available."""
+    dist_limiter = getattr(request.app.state, "distributed_rate_limiter", None)
+    if dist_limiter is not None and not is_security_bucket(bucket):
+        ip = get_client_ip(request)
+        key = f"{bucket}:{ip}" if extra_key is None else f"{bucket}:{ip}:{extra_key}"
+        await dist_limiter.acheck(key, limit=limit, window_seconds=window_seconds)
+        return
+    check_rate_limit(
+        request,
+        bucket,
+        limit=limit,
+        window_seconds=window_seconds,
+        extra_key=extra_key,
+    )
 
 
 def reset_rate_limits(limiter: SlidingWindowRateLimiter | None = None) -> None:

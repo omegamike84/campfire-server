@@ -41,6 +41,30 @@
 		reverse_proxy api:8000
 	}
 
+	# Encrypted Hearth Trace media blob uploads (PUT).
+	@trace_blob_uploads {
+		method PUT
+		path /api/v1/channels/*/traces/*/blob
+	}
+	handle @trace_blob_uploads {
+		request_body {
+			max_size 6MB
+		}
+		reverse_proxy api:8000
+	}
+
+	# Owner/admin E2EE archive batch imports.
+	@archive_import_batch {
+		method POST
+		path /api/v1/channels/*/messages/import-batch
+	}
+	handle @archive_import_batch {
+		request_body {
+			max_size 10MB
+		}
+		reverse_proxy api:8000
+	}
+
 	@api_paths {
 		path /api/* /healthz /.well-known/campfire-server
 	}

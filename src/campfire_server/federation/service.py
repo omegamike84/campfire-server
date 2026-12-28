@@ -201,6 +201,8 @@ async def discover_and_verify_peer(
 
     api_base_url = candidate_base.rstrip("/")
     wk_fp: str | None = None
+    wk_delegated_sig_b64: str | None = None
+    wk_data_obj: dict[str, Any] | None = None
     if wk_resp.status_code == 200:
         try:
             wk_data = json.loads(wk_resp.content.decode("utf-8"))
@@ -214,6 +216,7 @@ async def discover_and_verify_peer(
                 status.HTTP_502_BAD_GATEWAY,
                 "Peer .well-known response must be a JSON object",
             )
+        wk_data_obj = wk_data
         if wk_data.get("federation_enabled") is False:
             raise _neg(
                 status.HTTP_403_FORBIDDEN,
@@ -241,7 +244,8 @@ async def discover_and_verify_peer(
                     f"Peer api_base_url rejected by SSRF guard: {exc}",
                 ) from exc
             api_host = (urlsplit(api_base_url).hostname or "").strip().lower().rstrip(".")
-            if api_host not in allowed_api_hosts:
+            is_subdomain_delegation = api_host.endswith(f".{norm_domain}")
+            if api_host not in allowed_api_hosts and not is_subdomain_delegation:
                 raise _neg(
                     status.HTTP_400_BAD_REQUEST,
                     "Peer .well-known api_base_url host mismatch",
@@ -249,6 +253,9 @@ async def discover_and_verify_peer(
         raw_wk_fp = wk_data.get("server_sig_fingerprint_sha384")
         if isinstance(raw_wk_fp, str) and raw_wk_fp.strip():
             wk_fp = raw_wk_fp.strip().lower()
+        raw_wk_sig = wk_data.get("signature")
+        if isinstance(raw_wk_sig, str) and raw_wk_sig.strip():
+            wk_delegated_sig_b64 = raw_wk_sig.strip()
     elif wk_resp.status_code != 404:
         raise _neg(
             status.HTTP_502_BAD_GATEWAY,
@@ -319,6 +326,41 @@ async def discover_and_verify_peer(
             status.HTTP_400_BAD_REQUEST,
             "Peer .well-known fingerprint does not match /api/v1/info key",
         )
+    api_host_final = (urlsplit(api_base_url).hostname or "").strip().lower().rstrip(".")
+    if api_host_final not in allowed_api_hosts and api_host_final.endswith(f".{norm_domain}"):
+        # Subdomain delegation requires pinning to the apex .well-known fingerprint
+        # AND verifying a Hybrid PQ signature under WELL_KNOWN_SIG_DOMAIN (fail closed).
+        if wk_fp is None:
+            raise _neg(
+                status.HTTP_400_BAD_REQUEST,
+                "Delegated .well-known api_base_url requires server_sig_fingerprint_sha384",
+            )
+        if wk_delegated_sig_b64 is None or wk_data_obj is None:
+            raise _neg(
+                status.HTTP_400_BAD_REQUEST,
+                "Delegated .well-known api_base_url requires a valid hybrid PQ signature",
+            )
+        from campfire_server.pqc import WELL_KNOWN_SIG_DOMAIN, canonical_json_compact
+
+        unsigned_wk = {k: v for k, v in wk_data_obj.items() if k != "signature"}
+        try:
+            sig_bytes = decode_b64_bytes(
+                wk_delegated_sig_b64,
+                field_name="signature",
+                exact_len=HYBRID_SIG_LEN,
+            )
+        except HTTPException as exc:
+            raise _neg(exc.status_code, str(exc.detail)) from exc
+        if not await sig_verify_async(
+            sig_pub,
+            canonical_json_compact(unsigned_wk).encode("utf-8"),
+            sig_bytes,
+            domain_prefix=WELL_KNOWN_SIG_DOMAIN,
+        ):
+            raise _neg(
+                status.HTTP_400_BAD_REQUEST,
+                "Invalid hybrid PQ signature on delegated .well-known record",
+            )
 
     community_name = str(info.get("community_name") or norm_domain).strip()[:120] or norm_domain
     discovered = DiscoveredPeerInfo(
@@ -769,6 +811,13 @@ async def can_guest_access_channel(
 
     peer_domain = user.home_domain.strip().lower()
     peer_row = peer if peer is not None else await db.get(FederatedPeer, peer_domain)
+    if peer_row is not None and peer_row.status == "suspended":
+        return False
+
+    if channel.federation_access == "open_guests":
+        block_rule = await db.get(FederatedDomainRule, peer_domain)
+        return not (block_rule is not None and block_rule.rule == "block")
+
     if peer_row is None or peer_row.status != "peered":
         return False
 
@@ -781,7 +830,7 @@ async def can_guest_access_channel(
         allow_row = await db.get(ChannelFederationPeer, (channel.id, peer_domain))
         if allow_row is None:
             return False
-    elif channel.federation_access != "federated_public":
+    elif channel.federation_access not in ("federated_public", "peered_only"):
         return False
 
     return True
@@ -797,7 +846,10 @@ async def list_guest_accessible_channels(
         return []
     peer_domain = user.home_domain.strip().lower()
     peer = await db.get(FederatedPeer, peer_domain)
-    if peer is None or peer.status != "peered":
+    if peer is not None and peer.status == "suspended":
+        return []
+    block_rule = await db.get(FederatedDomainRule, peer_domain)
+    if block_rule is not None and block_rule.rule == "block":
         return []
 
     rows = (
@@ -1309,11 +1361,19 @@ async def execute_guest_eviction_post_commit(
 ) -> None:
     """Execute LiveKit eviction, room_state cleanup, WS revocation & CEK rotation broadcast."""
     from campfire_server.rooms.livekit_service import build_room_name
+    from campfire_server.security.deps import invalidate_auth_cache
 
     room_state = getattr(app_state, "room_state", None)
     lk_service = getattr(app_state, "livekit_service", None)
     ws_hub = getattr(app_state, "ws_hub", None)
 
+    for uid in plan.revoked_user_ids:
+        invalidate_auth_cache(app_state, user_id=uid)
+
+    booth_exits_by_channel: dict[UUID, list[dict[str, Any]]] = {}
+    table_updates_by_channel: dict[UUID, list[dict[str, Any]]] = {}
+    bard_updates_by_channel: dict[UUID, dict[str, Any]] = {}
+    cowatch_updates_by_channel: dict[UUID, dict[str, Any]] = {}
     for ch_id, _ in plan.affected_channels:
         ch_users = plan.per_channel_users.get(ch_id, set())
         for uid in ch_users:
@@ -1326,7 +1386,17 @@ async def execute_guest_eviction_post_commit(
                         extra={"error": type(exc).__name__},
                     )
             if room_state is not None:
-                await room_state.mark_left(ch_id, uid)
+                leave_result = await room_state.mark_left(ch_id, uid)
+                if leave_result.exited_booth is not None:
+                    booth_exits_by_channel.setdefault(ch_id, []).append(leave_result.exited_booth)
+                if leave_result.tables_updated:
+                    table_updates_by_channel.setdefault(ch_id, []).extend(
+                        leave_result.tables_updated
+                    )
+                if leave_result.bard_updated is not None:
+                    bard_updates_by_channel[ch_id] = leave_result.bard_updated
+                if leave_result.cowatch_updated is not None:
+                    cowatch_updates_by_channel[ch_id] = leave_result.cowatch_updated
             if ws_hub is not None and not disconnect_users and disconnect_domain is None:
                 ws_hub.revoke_guest_channel(uid, ch_id)
 
@@ -1348,6 +1418,50 @@ async def execute_guest_eviction_post_commit(
                     None,
                     "peer_suspended",
                     {"channel_id": str(ch_id), "peer_domain": peer_suspended_event_domain},
+                )
+            for exited_booth in booth_exits_by_channel.get(ch_id, ()):
+                await ws_hub.broadcast_channel(
+                    ch_id,
+                    None,
+                    "booth_state_changed",
+                    exited_booth,
+                    exclude_user_id=excluded_user_id,
+                )
+            for table_summary in table_updates_by_channel.get(ch_id, ()):
+                await ws_hub.broadcast_channel(
+                    ch_id,
+                    None,
+                    "table_session_updated",
+                    {
+                        "channel_id": str(ch_id),
+                        "table": table_summary,
+                        "actor_user_id": str(excluded_user_id) if excluded_user_id else None,
+                    },
+                    exclude_user_id=excluded_user_id,
+                )
+            if ch_id in bard_updates_by_channel:
+                await ws_hub.broadcast_channel(
+                    ch_id,
+                    None,
+                    "bard_state_updated",
+                    {
+                        "channel_id": str(ch_id),
+                        "bard": bard_updates_by_channel[ch_id],
+                        "actor_user_id": str(excluded_user_id) if excluded_user_id else None,
+                    },
+                    exclude_user_id=excluded_user_id,
+                )
+            if ch_id in cowatch_updates_by_channel:
+                await ws_hub.broadcast_channel(
+                    ch_id,
+                    None,
+                    "cowatch_state_updated",
+                    {
+                        "channel_id": str(ch_id),
+                        "cowatch": cowatch_updates_by_channel[ch_id],
+                        "actor_user_id": str(excluded_user_id) if excluded_user_id else None,
+                    },
+                    exclude_user_id=excluded_user_id,
                 )
             await ws_hub.broadcast_channel(
                 ch_id,

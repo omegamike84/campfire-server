@@ -10,7 +10,13 @@ from pydantic import BaseModel, ConfigDict, Field
 
 RoleType = Literal["owner", "admin", "moderator", "member", "guest"]
 ChannelType = Literal["text", "video", "campfire"]
-FederationAccessType = Literal["local_only", "federated_public", "federated_allowlist"]
+FederationAccessType = Literal[
+    "local_only",
+    "federated_public",
+    "federated_allowlist",
+    "peered_only",
+    "open_guests",
+]
 MessageType = Literal["default", "poll", "system"]
 
 
@@ -22,6 +28,19 @@ class AiAgentBadgePublic(BaseModel):
     display_name: str
     provider_type: Literal["cloud", "local"]
     provider_label: str
+
+
+BridgeNetworkType = Literal["matrix", "xmpp", "discord", "irc"]
+
+
+class BridgeBadgePublic(BaseModel):
+    """Non-secret badge metadata identifying a sidecar bridge bot in UI surfaces."""
+
+    bot_user_id: UUID
+    username: str
+    display_name: str
+    network: BridgeNetworkType
+    network_label: str
 
 
 class UserPublic(BaseModel):

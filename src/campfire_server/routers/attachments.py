@@ -14,7 +14,7 @@ import os
 import uuid
 from collections import defaultdict
 from collections.abc import AsyncIterator, Iterator
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import BinaryIO, Final
 from uuid import UUID
@@ -27,7 +27,14 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from campfire_server.config import Settings
-from campfire_server.db.models import Attachment, CustomAvatarAsset, Message, ServerSettings, User
+from campfire_server.db.models import (
+    Attachment,
+    CustomAvatarAsset,
+    HearthTrace,
+    Message,
+    ServerSettings,
+    User,
+)
 from campfire_server.federation.service import (
     check_dm_domain_allowed,
     get_active_guest_grant,
@@ -118,21 +125,29 @@ def resolve_safe_upload_path(uploads_dir: Path, stored_path: str) -> Path | None
     return candidate
 
 
-def safe_unlink_upload(uploads_dir: Path, stored_path: str | None) -> None:
-    """Safely remove an encrypted upload file strictly inside ``uploads_dir``."""
+def safe_unlink_upload(uploads_dir: Path, stored_path: str | None) -> bool:
+    """Safely remove an encrypted upload file strictly inside ``uploads_dir``.
+
+    Returns ``True`` if a file existed and was unlinked, otherwise ``False``.
+    """
     if not stored_path:
-        return
+        return False
     candidate = resolve_safe_upload_path(uploads_dir, stored_path)
     if candidate is None:
-        return
+        return False
     try:
         if candidate.is_file():
-            candidate.unlink(missing_ok=True)
+            candidate.unlink()
+            return True
+        return False
+    except FileNotFoundError:
+        return False
     except OSError as exc:
         logger.warning(
             "failed to unlink encrypted attachment blob",
             extra={"error": type(exc).__name__},
         )
+        return False
 
 
 def _iter_file_chunks(path: Path) -> Iterator[bytes]:
@@ -225,8 +240,9 @@ async def get_user_used_bytes(
     user_id: UUID,
     *,
     exclude_avatar_asset_id: UUID | None = None,
+    exclude_trace_id: UUID | None = None,
 ) -> int:
-    """Return total stored ciphertext bytes across both attachments and custom avatar assets."""
+    """Return total stored & reserved ciphertext bytes across attachments, avatars, and traces."""
     att_total = (
         await db.execute(
             select(func.coalesce(func.sum(Attachment.ciphertext_byte_size), 0)).where(
@@ -240,7 +256,25 @@ async def get_user_used_bytes(
     if exclude_avatar_asset_id is not None:
         asset_stmt = asset_stmt.where(CustomAvatarAsset.id != exclude_avatar_asset_id)
     asset_total = (await db.execute(asset_stmt)).scalar_one()
-    return int(att_total or 0) + int(asset_total or 0)
+    trace_stmt = select(func.coalesce(func.sum(HearthTrace.ciphertext_byte_size), 0)).where(
+        HearthTrace.author_id == user_id
+    )
+    pending_trace_stmt = select(func.coalesce(func.sum(HearthTrace.expected_blob_bytes), 0)).where(
+        HearthTrace.author_id == user_id,
+        HearthTrace.blob_uploaded.is_(False),
+        HearthTrace.expires_at > datetime.now(UTC),
+    )
+    if exclude_trace_id is not None:
+        trace_stmt = trace_stmt.where(HearthTrace.id != exclude_trace_id)
+        pending_trace_stmt = pending_trace_stmt.where(HearthTrace.id != exclude_trace_id)
+    trace_total = (await db.execute(trace_stmt)).scalar_one()
+    pending_trace_total = (await db.execute(pending_trace_stmt)).scalar_one()
+    return (
+        int(att_total or 0)
+        + int(asset_total or 0)
+        + int(trace_total or 0)
+        + int(pending_trace_total or 0)
+    )
 
 
 async def _get_user_used_bytes(db: AsyncSession, user_id: UUID) -> int:

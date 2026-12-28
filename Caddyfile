@@ -9,6 +9,10 @@
 
 {
 	admin off
+	# If deploying behind an upstream reverse proxy or CDN (e.g. Cloudflare,
+	# nginx, HAProxy), configure `servers { trusted_proxies static <CIDRs> }`
+	# so Caddy forwards verified client IPs to FastAPI rate limiters instead
+	# of trusting spoofed X-Forwarded-For headers from arbitrary clients.
 }
 
 {$CAMPFIRE_DOMAIN} {
@@ -40,6 +44,30 @@
 	handle @attachment_uploads {
 		request_body {
 			max_size {$CAMPFIRE_MAX_UPLOAD_BODY:55MB}
+		}
+		reverse_proxy api:8000
+	}
+
+	# Encrypted Hearth Trace media blob uploads (PUT).
+	@trace_blob_uploads {
+		method PUT
+		path /api/v1/channels/*/traces/*/blob
+	}
+	handle @trace_blob_uploads {
+		request_body {
+			max_size 6MB
+		}
+		reverse_proxy api:8000
+	}
+
+	# Owner/admin E2EE archive batch imports.
+	@archive_import_batch {
+		method POST
+		path /api/v1/channels/*/messages/import-batch
+	}
+	handle @archive_import_batch {
+		request_body {
+			max_size 10MB
 		}
 		reverse_proxy api:8000
 	}

@@ -10,7 +10,7 @@ from typing import Annotated, Any
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlalchemy import delete, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -22,6 +22,7 @@ from campfire_server.db.models import (
     BotChannelGrant,
     BotCommand,
     BotToken,
+    BridgeBotConfig,
     Channel,
     ChannelMember,
     ModerationLog,
@@ -34,9 +35,14 @@ from campfire_server.routers.channels import (
     _channel_to_public,
     _load_channel_ai_agents_map,
     _load_channel_bots_map,
+    _load_channel_bridges_map,
     ensure_channel_access,
 )
-from campfire_server.routers.schemas import AiAgentBadgePublic
+from campfire_server.routers.schemas import (
+    AiAgentBadgePublic,
+    BridgeBadgePublic,
+    BridgeNetworkType,
+)
 from campfire_server.security.deps import (
     AuthContext,
     ensure_not_guest,
@@ -57,6 +63,12 @@ _MAX_COMMANDS_PER_SCOPE = 25
 _MAX_ARGS_SCHEMA_KEYS = 32
 _MAX_ARGS_SCHEMA_BYTES = 4096
 _MAX_ARGS_SCHEMA_DEPTH = 4
+_BRIDGE_DEFAULT_LABELS: dict[str, str] = {
+    "matrix": "Matrix",
+    "xmpp": "XMPP",
+    "discord": "Discord",
+    "irc": "IRC",
+}
 
 
 def _validate_json_depth(value: Any, max_depth: int, _depth: int = 1) -> None:
@@ -120,6 +132,7 @@ class BotListItem(BaseModel):
     granted_channel_ids: list[UUID] = Field(default_factory=list)
     commands: list[BotCommandPublic] = Field(default_factory=list)
     ai_agent: AiAgentBadgePublic | None = None
+    bridge: BridgeBadgePublic | None = None
 
 
 class CreateBotRequest(BaseModel):
@@ -129,6 +142,8 @@ class CreateBotRequest(BaseModel):
     display_name: Annotated[str, Field(min_length=1, max_length=64)]
     token_label: Annotated[str, Field(min_length=1, max_length=64)] = "default"  # noqa: S105
     expires_in_days: int | None = Field(default=None, ge=1, le=3650)
+    bridge_network: BridgeNetworkType | None = None
+    bridge_label: Annotated[str, Field(min_length=1, max_length=48)] | None = None
 
     @field_validator("username")
     @classmethod
@@ -148,6 +163,22 @@ class CreateBotRequest(BaseModel):
             raise ValueError("display_name cannot be empty")
         return cleaned
 
+    @field_validator("bridge_label")
+    @classmethod
+    def _validate_bridge_label(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("bridge_label cannot be empty")
+        return cleaned
+
+    @model_validator(mode="after")
+    def _validate_bridge_fields(self) -> CreateBotRequest:
+        if self.bridge_label is not None and self.bridge_network is None:
+            raise ValueError("bridge_label requires bridge_network")
+        return self
+
 
 class CreateBotResponse(BaseModel):
     bot: BotUserPublic
@@ -155,6 +186,24 @@ class CreateBotResponse(BaseModel):
     token_prefix: str
     token: str
     device_id: UUID
+    bridge: BridgeBadgePublic | None = None
+
+
+class UpsertBotBridgeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    network: BridgeNetworkType
+    network_label: Annotated[str, Field(min_length=1, max_length=48)] | None = None
+
+    @field_validator("network_label")
+    @classmethod
+    def _validate_network_label(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("network_label cannot be empty")
+        return cleaned
 
 
 class MintBotTokenRequest(BaseModel):
@@ -373,21 +422,42 @@ async def create_bot(
         ) from exc
 
     db.add(bot_token)
+    bridge_badge: BridgeBadgePublic | None = None
+    if payload.bridge_network is not None:
+        bridge_label = (
+            payload.bridge_label or _BRIDGE_DEFAULT_LABELS[payload.bridge_network]
+        )
+        db.add(
+            BridgeBotConfig(
+                bot_user_id=bot_user.id,
+                network=payload.bridge_network,
+                network_label=bridge_label,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        bridge_badge = BridgeBadgePublic(
+            bot_user_id=bot_user.id,
+            username=bot_user.username,
+            display_name=bot_user.display_name,
+            network=payload.bridge_network,
+            network_label=bridge_label,
+        )
+    log_note: dict[str, Any] = {
+        "bot_username": bot_user.username,
+        "device_id": str(device_id),
+        "token_id": str(bot_token.id),
+        "token_prefix": token_prefix,
+    }
+    if payload.bridge_network is not None:
+        log_note["bridge_network"] = payload.bridge_network
     db.add(
         ModerationLog(
             id=uuid4(),
             action="bot_created",
             actor_id=auth.user.id,
             target_user_id=bot_user.id,
-            notes_encrypted=encrypt_mod_log_note(
-                cfg.secret_key_bytes,
-                {
-                    "bot_username": bot_user.username,
-                    "device_id": str(device_id),
-                    "token_id": str(bot_token.id),
-                    "token_prefix": token_prefix,
-                },
-            ),
+            notes_encrypted=encrypt_mod_log_note(cfg.secret_key_bytes, log_note),
         )
     )
     await db.commit()
@@ -399,6 +469,7 @@ async def create_bot(
         token_prefix=token_prefix,
         token=raw_token,
         device_id=device_id,
+        bridge=bridge_badge,
     )
 
 
@@ -471,6 +542,11 @@ async def list_bots(
     ).scalars().all()
     ai_by_bot = {cfg.bot_user_id: cfg for cfg in ai_configs}
 
+    bridge_configs = (
+        await db.execute(select(BridgeBotConfig).where(BridgeBotConfig.bot_user_id.in_(bot_ids)))
+    ).scalars().all()
+    bridge_by_bot = {cfg.bot_user_id: cfg for cfg in bridge_configs}
+
     items: list[BotListItem] = []
     for bot in bots:
         active_key = active_key_by_bot.get(bot.id)
@@ -492,6 +568,18 @@ async def list_bots(
             if ai_cfg is not None
             else None
         )
+        bridge_cfg = bridge_by_bot.get(bot.id)
+        bridge_badge = (
+            BridgeBadgePublic(
+                bot_user_id=bot.id,
+                username=bot.username,
+                display_name=bot.display_name,
+                network=bridge_cfg.network,  # type: ignore[arg-type]
+                network_label=bridge_cfg.network_label,
+            )
+            if bridge_cfg is not None
+            else None
+        )
         items.append(
             BotListItem(
                 bot=_bot_user_to_public(bot),
@@ -503,9 +591,264 @@ async def list_bots(
                 granted_channel_ids=grants_by_bot.get(bot.id, []),
                 commands=[_cmd_to_public(c) for c in cmds_by_bot.get(bot.id, [])],
                 ai_agent=ai_badge,
+                bridge=bridge_badge,
             )
         )
     return items
+
+
+@router.put("/admin/bots/{bot_id}/bridge", response_model=BridgeBadgePublic)
+async def upsert_bot_bridge(
+    bot_id: UUID,
+    payload: UpsertBotBridgeRequest,
+    request: Request,
+    auth: AuthContext = Depends(require_role("owner", "admin")),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> BridgeBadgePublic:
+    """Create or update a bot's sidecar bridge badge and broadcast ``channel_updated``."""
+    bot = await db.get(User, bot_id)
+    if bot is None or not bot.is_bot or bot.status == "deleted":
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Bot not found",
+        )
+    now = datetime.now(UTC)
+    label = payload.network_label or _BRIDGE_DEFAULT_LABELS[payload.network]
+    existing = await db.get(BridgeBotConfig, bot.id)
+    if existing is None:
+        existing = BridgeBotConfig(
+            bot_user_id=bot.id,
+            network=payload.network,
+            network_label=label,
+            created_at=now,
+            updated_at=now,
+        )
+        db.add(existing)
+    else:
+        existing.network = payload.network
+        existing.network_label = label
+        existing.updated_at = now
+
+    cfg: Settings = request.app.state.settings
+    db.add(
+        ModerationLog(
+            id=uuid4(),
+            action="bot_bridge_updated",
+            actor_id=auth.user.id,
+            target_user_id=bot.id,
+            notes_encrypted=encrypt_mod_log_note(
+                cfg.secret_key_bytes,
+                {"network": payload.network, "network_label": label},
+            ),
+        )
+    )
+    await db.commit()
+
+    granted_channel_ids = list(
+        (
+            await db.execute(
+                select(BotChannelGrant.channel_id).where(BotChannelGrant.bot_user_id == bot.id)
+            )
+        ).scalars().all()
+    )
+    channel_broadcasts: list[
+        tuple[
+            Channel,
+            set[str] | None,
+            list[str],
+            list[AiAgentBadgePublic],
+            list[BridgeBadgePublic],
+        ]
+    ] = []
+    if granted_channel_ids:
+        channels = list(
+            (
+                await db.execute(select(Channel).where(Channel.id.in_(granted_channel_ids)))
+            ).scalars().all()
+        )
+        bots_map = await _load_channel_bots_map(db, granted_channel_ids)
+        ai_map = await _load_channel_ai_agents_map(db, granted_channel_ids)
+        bridges_map = await _load_channel_bridges_map(db, granted_channel_ids)
+        for ch in channels:
+            members = await _channel_target_members(db, ch)
+            channel_broadcasts.append(
+                (
+                    ch,
+                    members,
+                    bots_map.get(ch.id, []),
+                    ai_map.get(ch.id, []),
+                    bridges_map.get(ch.id, []),
+                )
+            )
+
+    badge = BridgeBadgePublic(
+        bot_user_id=bot.id,
+        username=bot.username,
+        display_name=bot.display_name,
+        network=payload.network,
+        network_label=label,
+    )
+    await db.close()
+
+    ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
+    room_state = getattr(request.app.state, "room_state", None)
+    if ws_hub is not None and channel_broadcasts:
+        for ch, target_members, bot_names, ai_badges, bridges in channel_broadcasts:
+            ch_public = _channel_to_public(
+                ch,
+                occupant_count=room_state.occupancy_count(ch.id) if room_state is not None else 0,
+                bot_names=bot_names,
+                ai_agents=ai_badges,
+                active_bridges=bridges,
+            )
+            await ws_hub.broadcast_channel(
+                ch.id,
+                target_members,
+                "channel_updated",
+                {"channel": ch_public.model_dump(mode="json")},
+            )
+    return badge
+
+
+@router.delete(
+    "/admin/bots/{bot_id}/bridge",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+async def delete_bot_bridge(
+    bot_id: UUID,
+    request: Request,
+    auth: AuthContext = Depends(require_role("owner", "admin")),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> Response:
+    """Remove a bot's sidecar bridge config, revoke all channel grants, and trigger CEK rotation."""
+    bot = await db.get(User, bot_id)
+    if bot is None or not bot.is_bot or bot.status == "deleted":
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Bot not found",
+        )
+    existing = await db.get(BridgeBotConfig, bot.id)
+    if existing is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Bridge config not found",
+        )
+    removed_network = existing.network
+    granted_channel_ids = list(
+        (
+            await db.execute(
+                select(BotChannelGrant.channel_id).where(BotChannelGrant.bot_user_id == bot.id)
+            )
+        ).scalars().all()
+    )
+    active_dev_id = (
+        await db.execute(
+            select(UserIdentityKey.device_id)
+            .where(UserIdentityKey.user_id == bot.id)
+            .order_by(UserIdentityKey.created_at.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+
+    affected_channels: list[Channel] = []
+    if granted_channel_ids:
+        affected_channels = list(
+            (
+                await db.execute(select(Channel).where(Channel.id.in_(granted_channel_ids)))
+            ).scalars().all()
+        )
+        await db.execute(
+            update(Channel)
+            .where(Channel.id.in_(granted_channel_ids))
+            .values(cek_rotation_pending=True)
+        )
+        await db.execute(
+            delete(BotCommand).where(
+                BotCommand.bot_user_id == bot.id,
+                BotCommand.channel_id.in_(granted_channel_ids),
+            )
+        )
+        await db.execute(delete(BotChannelGrant).where(BotChannelGrant.bot_user_id == bot.id))
+
+    await db.delete(existing)
+    cfg: Settings = request.app.state.settings
+    db.add(
+        ModerationLog(
+            id=uuid4(),
+            action="bot_bridge_removed",
+            actor_id=auth.user.id,
+            target_user_id=bot.id,
+            notes_encrypted=encrypt_mod_log_note(
+                cfg.secret_key_bytes,
+                {
+                    "network": removed_network,
+                    "revoked_channels": [str(cid) for cid in granted_channel_ids],
+                },
+            ),
+        )
+    )
+    await db.commit()
+
+    channel_broadcasts: list[
+        tuple[
+            Channel,
+            set[str] | None,
+            list[str],
+            list[AiAgentBadgePublic],
+            list[BridgeBadgePublic],
+        ]
+    ] = []
+    if granted_channel_ids:
+        bots_map = await _load_channel_bots_map(db, granted_channel_ids)
+        ai_map = await _load_channel_ai_agents_map(db, granted_channel_ids)
+        bridges_map = await _load_channel_bridges_map(db, granted_channel_ids)
+        for ch in affected_channels:
+            ch.cek_rotation_pending = True
+            members = await _channel_target_members(db, ch)
+            channel_broadcasts.append(
+                (
+                    ch,
+                    members,
+                    bots_map.get(ch.id, []),
+                    ai_map.get(ch.id, []),
+                    bridges_map.get(ch.id, []),
+                )
+            )
+    await db.close()
+
+    ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
+    room_state = getattr(request.app.state, "room_state", None)
+    if ws_hub is not None:
+        for ch_id in granted_channel_ids:
+            ws_hub.revoke_bot_channel(bot.id, ch_id)
+        for ch, target_members, bot_names, ai_badges, bridges in channel_broadcasts:
+            ch_public = _channel_to_public(
+                ch,
+                occupant_count=room_state.occupancy_count(ch.id) if room_state is not None else 0,
+                bot_names=bot_names,
+                ai_agents=ai_badges,
+                active_bridges=bridges,
+            )
+            await ws_hub.broadcast_channel(
+                ch.id,
+                target_members,
+                "cek_rotation_required",
+                {
+                    "channel_id": str(ch.id),
+                    "current_epoch": ch.current_key_epoch,
+                    "next_epoch": ch.current_key_epoch + 1,
+                    "reason": "bot_removed",
+                    "excluded_user_id": str(bot.id),
+                    "excluded_device_id": str(active_dev_id) if active_dev_id is not None else None,
+                },
+            )
+            await ws_hub.broadcast_channel(
+                ch.id,
+                target_members,
+                "channel_updated",
+                {"channel": ch_public.model_dump(mode="json")},
+            )
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.post(
@@ -738,12 +1081,14 @@ async def grant_bot_channel(
     target_members = await _channel_target_members(db, channel)
     bots_by_channel = await _load_channel_bots_map(db, [channel.id])
     ai_by_channel = await _load_channel_ai_agents_map(db, [channel.id])
+    bridges_by_channel = await _load_channel_bridges_map(db, [channel.id])
     room_state = getattr(request.app.state, "room_state", None)
     ch_public = _channel_to_public(
         channel,
         occupant_count=room_state.occupancy_count(channel.id) if room_state is not None else 0,
         bot_names=bots_by_channel.get(channel.id),
         ai_agents=ai_by_channel.get(channel.id),
+        active_bridges=bridges_by_channel.get(channel.id),
     )
     await db.close()
 
@@ -827,12 +1172,14 @@ async def revoke_bot_channel(
     target_members = await _channel_target_members(db, channel)
     bots_by_channel = await _load_channel_bots_map(db, [channel.id])
     ai_by_channel = await _load_channel_ai_agents_map(db, [channel.id])
+    bridges_by_channel = await _load_channel_bridges_map(db, [channel.id])
     room_state = getattr(request.app.state, "room_state", None)
     ch_public = _channel_to_public(
         channel,
         occupant_count=room_state.occupancy_count(channel.id) if room_state is not None else 0,
         bot_names=bots_by_channel.get(channel.id),
         ai_agents=ai_by_channel.get(channel.id),
+        active_bridges=bridges_by_channel.get(channel.id),
     )
     await db.close()
 
@@ -926,6 +1273,7 @@ async def delete_bot(
         .values(response_json=None)
     )
     await db.execute(delete(AiAgentConfig).where(AiAgentConfig.bot_user_id == bot.id))
+    await db.execute(delete(BridgeBotConfig).where(BridgeBotConfig.bot_user_id == bot.id))
 
     bot.status = "deleted"
     bot.is_banned = False
@@ -952,15 +1300,30 @@ async def delete_bot(
     await db.commit()
 
     channel_broadcasts: list[
-        tuple[Channel, set[str] | None, list[str], list[AiAgentBadgePublic]]
+        tuple[
+            Channel,
+            set[str] | None,
+            list[str],
+            list[AiAgentBadgePublic],
+            list[BridgeBadgePublic],
+        ]
     ] = []
     affected_ids = [ch.id for ch in affected_channels]
     bots_map = await _load_channel_bots_map(db, affected_ids)
     ai_map = await _load_channel_ai_agents_map(db, affected_ids)
+    bridges_map = await _load_channel_bridges_map(db, affected_ids)
     for ch in affected_channels:
         ch.cek_rotation_pending = True
         members = await _channel_target_members(db, ch)
-        channel_broadcasts.append((ch, members, bots_map.get(ch.id, []), ai_map.get(ch.id, [])))
+        channel_broadcasts.append(
+            (
+                ch,
+                members,
+                bots_map.get(ch.id, []),
+                ai_map.get(ch.id, []),
+                bridges_map.get(ch.id, []),
+            )
+        )
     await db.close()
 
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
@@ -968,12 +1331,13 @@ async def delete_bot(
     if ws_hub is not None:
         ws_hub.clear_bot_channels(bot_id)
         await ws_hub.disconnect_user(bot_id, code=4401, reason="bot_deleted")
-        for ch, target_members, bot_names, ai_badges in channel_broadcasts:
+        for ch, target_members, bot_names, ai_badges, bridges in channel_broadcasts:
             ch_public = _channel_to_public(
                 ch,
                 occupant_count=room_state.occupancy_count(ch.id) if room_state is not None else 0,
                 bot_names=bot_names,
                 ai_agents=ai_badges,
+                active_bridges=bridges,
             )
             await ws_hub.broadcast_channel(
                 ch.id,

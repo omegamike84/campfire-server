@@ -22,6 +22,7 @@ from campfire_server.config import Settings
 from campfire_server.db import (
     Attachment,
     Base,
+    Channel,
     ChannelReadState,
     Invite,
     Message,
@@ -792,11 +793,20 @@ def test_read_states_unread_increments_and_mute(tmp_path: Path) -> None:
             assert rs_mute_events[0][2] == {alice["user_id"].lower()}
             assert rs_mute_events[0][1]["muted"] is True
 
-            # Verify Bob still has unread_count=2 on public channel
+            # Verify Bob still has unread_count=2 on public channel (O(1) seq, no eager row)
             with db.sync_session() as s:
+                pub_row = s.get(Channel, UUID(pub_ch))
+                assert pub_row is not None
+                assert pub_row.last_message_seq == 2
                 bob_state = s.get(ChannelReadState, (UUID(bob["user_id"]), UUID(pub_ch)))
-                assert bob_state is not None
-                assert bob_state.unread_count == 2
+                assert bob_state is None
+            bob_rs_after = {
+                x["channel_id"]: x
+                for x in client.get(
+                    "/api/v1/read-states", headers=_bearer(bob["access_token"])
+                ).json()
+            }
+            assert bob_rs_after[pub_ch]["unread_count"] == 2
     finally:
         db.dispose()
 

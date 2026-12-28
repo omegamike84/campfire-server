@@ -6,7 +6,7 @@ import asyncio
 import logging
 import re
 from datetime import UTC, datetime
-from typing import Annotated
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
@@ -20,15 +20,21 @@ from campfire_server.db.models import (
     AiAgentConfig,
     Attachment,
     BotChannelGrant,
+    BridgeBotConfig,
     Channel,
     ChannelFederationPeer,
     ChannelKeyEnvelope,
     ChannelKeyEpoch,
     ChannelMember,
+    ChannelReadState,
+    ChannelTreeKemCommit,
+    ChannelTreeKemNode,
     CustomJukeboxTrack,
     DmParticipant,
     DmThread,
     FederatedGuestGrant,
+    FederatedPeer,
+    HearthTrace,
     ServerSettings,
     User,
     UserIdentityKey,
@@ -49,9 +55,20 @@ from campfire_server.pqc import (
     AES256GCM_TAG_LEN,
     CEK_ENVELOPE_SIG_DOMAIN,
     HYBRID_KEM_CT_LEN,
+    HYBRID_KEM_PUB_LEN,
     HYBRID_SIG_LEN,
-    build_cek_envelope_aad,
+    MAX_MERKLE_PROOF_DEPTH,
+    MERKLE_HASH_LEN,
+    PQC_TREEKEM_SUITE_VERSION,
+    build_cek_envelope_sig_payload,
+    compute_merkle_leaf_hash,
     sig_verify_async,
+    treekem_dirty_nodes_for_removals,
+    treekem_leaf_node_index,
+    treekem_max_node_index,
+    verify_merkle_batch_sig_async,
+    verify_merkle_proof,
+    verify_treekem_commit_sig_async,
 )
 from campfire_server.rooms.livekit_service import LiveKitServiceProtocol, build_room_name
 from campfire_server.rooms.manifests import RoomManifestRegistry
@@ -59,6 +76,7 @@ from campfire_server.rooms.state import RoomStateManager
 from campfire_server.routers.friends import ensure_dm_not_blocked
 from campfire_server.routers.schemas import (
     AiAgentBadgePublic,
+    BridgeBadgePublic,
     ChannelType,
     FederationAccessType,
     RoleType,
@@ -97,10 +115,12 @@ class ChannelPublic(BaseModel):
     type: ChannelType
     position: int
     is_private: bool
+    is_archived: bool = False
     is_listed: bool = False
     federation_access: FederationAccessType
     current_key_epoch: int
     cek_rotation_pending: bool = False
+    disappearing_ttl_seconds: int | None = None
     theme_tag: str | None = None
     scene_id: str | None = None
     scene_source: str = "builtin"
@@ -112,6 +132,9 @@ class ChannelPublic(BaseModel):
     bot_count: int = 0
     bot_names: list[str] = Field(default_factory=list)
     ai_agents: list[AiAgentBadgePublic] = Field(default_factory=list)
+    active_bridges: list[BridgeBadgePublic] = Field(default_factory=list)
+    ember_warmth: float = 0.0
+    ember_tier: str = "cold"
     created_at: datetime
 
 
@@ -123,6 +146,7 @@ class CreateChannelRequest(BaseModel):
     type: ChannelType
     position: int = Field(default=0, ge=0, le=10_000)
     is_private: bool = False
+    is_archived: bool = False
     is_listed: bool = False
     federation_access: FederationAccessType = "local_only"
     theme_tag: str | None = Field(default=None, max_length=64)
@@ -148,6 +172,7 @@ class UpdateChannelRequest(BaseModel):
     name_ciphertext: str | None = None
     position: int | None = Field(default=None, ge=0, le=10_000)
     is_private: bool | None = None
+    is_archived: bool | None = None
     is_listed: bool | None = None
     federation_access: FederationAccessType | None = None
     theme_tag: str | None = Field(default=None, max_length=64)
@@ -208,13 +233,23 @@ class CreateEpochRequest(BaseModel):
     rotation_reason: Annotated[str, Field(min_length=1, max_length=64)] = "manual"
 
 
+class MerkleProofStep(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    hash: Annotated[str, Field(pattern=r"^[0-9a-f]{96}$")]
+    side: Literal["L", "R"]
+
+
 class EnvelopeItemInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     recipient_device_id: UUID
     kem_ciphertext: str
     wrapped_cek: str
-    sender_sig: str
+    sender_sig: str | None = None
+    merkle_proof: list[MerkleProofStep] | None = Field(
+        default=None, max_length=MAX_MERKLE_PROOF_DEPTH
+    )
 
 
 class UploadEnvelopesRequest(BaseModel):
@@ -225,12 +260,18 @@ class UploadEnvelopesRequest(BaseModel):
     envelopes: Annotated[
         list[EnvelopeItemInput], Field(min_length=1, max_length=_MAX_ENVELOPE_BATCH)
     ]
+    mode: Literal["legacy", "merkle_batch"] = "legacy"
+    merkle_root: str | None = None
+    batch_sig: str | None = None
+    leaf_count: Annotated[int, Field(ge=1)] | None = None
 
 
 class UploadEnvelopesResponse(BaseModel):
     channel_id: UUID
     epoch: int
     stored_count: int
+    mode: Literal["legacy", "merkle_batch"] = "legacy"
+    merkle_root: str | None = None
 
 
 class EnvelopePublic(BaseModel):
@@ -243,7 +284,78 @@ class EnvelopePublic(BaseModel):
     kem_ciphertext: str
     wrapped_cek: str
     sender_sig: str
+    merkle_root: str | None = None
+    merkle_proof: list[MerkleProofStep] | None = None
+    merkle_leaf_count: int | None = None
     created_at: datetime
+
+
+class TreeKemNodeInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    node_idx: Annotated[int, Field(ge=0)]
+    node_pub_b64: str
+    encrypted_node_priv_b64: str
+    device_id: UUID | None = None
+
+
+class TreeKemCopathCiphertextInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    node_idx: Annotated[int, Field(ge=0)]
+    target_node_idx: Annotated[int, Field(ge=0)]
+    kem_ciphertext_b64: str
+    wrapped_path_secret_b64: str
+
+
+class TreeKemCommitRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    epoch: Annotated[int, Field(ge=1)]
+    sender_device_id: UUID
+    leaf_count: Annotated[int, Field(ge=1)]
+    updated_nodes: list[TreeKemNodeInput] = Field(default_factory=list, max_length=256)
+    copath_ciphertexts: list[TreeKemCopathCiphertextInput] = Field(
+        default_factory=list, max_length=512
+    )
+    removed_leaf_indices: list[Annotated[int, Field(ge=0)]] = Field(
+        default_factory=list, max_length=256
+    )
+    sender_sig_b64: str
+    rotation_reason: Annotated[str, Field(min_length=1, max_length=64)] = "treekem_commit"
+
+
+class TreeKemNodePublic(BaseModel):
+    node_index: int
+    device_id: UUID | None = None
+    kem_pub: str
+    generation_epoch: int
+    updated_at: datetime
+
+
+class TreeKemStateResponse(BaseModel):
+    channel_id: UUID
+    suite_version: str = PQC_TREEKEM_SUITE_VERSION
+    key_distribution_mode: str
+    current_key_epoch: int
+    leaf_count: int
+    nodes: list[TreeKemNodePublic]
+
+
+class TreeKemCommitPublic(BaseModel):
+    channel_id: UUID
+    epoch: int
+    sender_device_id: UUID
+    leaf_count: int
+    commit_json: dict[str, Any]
+    commit_sig: str
+    created_at: datetime
+
+
+class TreeKemCommitsResponse(BaseModel):
+    channel_id: UUID
+    suite_version: str = PQC_TREEKEM_SUITE_VERSION
+    commits: list[TreeKemCommitPublic]
 
 
 async def _load_channel_bots_map(
@@ -314,15 +426,66 @@ async def _load_channel_ai_agents_map(
     return mapping
 
 
+async def _load_channel_bridges_map(
+    db: AsyncSession,
+    channel_ids: list[UUID],
+) -> dict[UUID, list[BridgeBadgePublic]]:
+    """Return active, non-banned bridge bot badge metadata granted to each channel."""
+    if not channel_ids:
+        return {}
+    rows = (
+        await db.execute(
+            select(
+                BotChannelGrant.channel_id,
+                User.id,
+                User.username,
+                User.display_name,
+                BridgeBotConfig.network,
+                BridgeBotConfig.network_label,
+            )
+            .join(User, User.id == BotChannelGrant.bot_user_id)
+            .join(BridgeBotConfig, BridgeBotConfig.bot_user_id == User.id)
+            .where(
+                BotChannelGrant.channel_id.in_(channel_ids),
+                User.is_bot.is_(True),
+                User.status == "active",
+                User.is_banned.is_(False),
+            )
+            .order_by(User.display_name.asc(), User.username.asc())
+        )
+    ).all()
+    mapping: dict[UUID, list[BridgeBadgePublic]] = {}
+    for ch_id, bot_uid, username, display_name, network, network_label in rows:
+        mapping.setdefault(ch_id, []).append(
+            BridgeBadgePublic(
+                bot_user_id=bot_uid,
+                username=username,
+                display_name=display_name,
+                network=network,  # type: ignore[arg-type]
+                network_label=network_label,
+            )
+        )
+    return mapping
+
+
 def _channel_to_public(
     row: Channel,
     *,
     occupant_count: int = 0,
     bot_names: list[str] | None = None,
     ai_agents: list[AiAgentBadgePublic] | None = None,
+    active_bridges: list[BridgeBadgePublic] | None = None,
 ) -> ChannelPublic:
     names = list(bot_names) if bot_names else []
     badges = list(ai_agents) if ai_agents else []
+    bridges = list(active_bridges) if active_bridges else []
+    from campfire_server.routers.traces import compute_decayed_ember_warmth
+
+    warmth, tier = compute_decayed_ember_warmth(
+        float(row.ember_score or 0.0),
+        row.ember_updated_at,
+        datetime.now(UTC),
+    )
     return ChannelPublic(
         id=row.id,
         name=row.name,
@@ -330,10 +493,12 @@ def _channel_to_public(
         type=row.type,  # type: ignore[arg-type]
         position=row.position,
         is_private=row.is_private,
+        is_archived=bool(row.is_archived),
         is_listed=bool(row.is_listed),
         federation_access=row.federation_access,  # type: ignore[arg-type]
         current_key_epoch=row.current_key_epoch,
         cek_rotation_pending=row.cek_rotation_pending,
+        disappearing_ttl_seconds=row.disappearing_ttl_seconds,
         theme_tag=row.theme_tag,
         scene_id=row.scene_id,
         scene_source=row.scene_source or "builtin",
@@ -345,6 +510,9 @@ def _channel_to_public(
         bot_count=len(names),
         bot_names=names,
         ai_agents=badges,
+        active_bridges=bridges,
+        ember_warmth=warmth,
+        ember_tier=tier,
         created_at=row.created_at,
     )
 
@@ -466,6 +634,7 @@ async def list_channels(
     row_ids = [row.id for row in rows]
     bots_by_channel = await _load_channel_bots_map(db, row_ids)
     ai_agents_by_channel = await _load_channel_ai_agents_map(db, row_ids)
+    bridges_by_channel = await _load_channel_bridges_map(db, row_ids)
     room_state = getattr(request.app.state, "room_state", None)
     return [
         _channel_to_public(
@@ -473,6 +642,7 @@ async def list_channels(
             occupant_count=room_state.occupancy_count(row.id) if room_state is not None else 0,
             bot_names=bots_by_channel.get(row.id),
             ai_agents=ai_agents_by_channel.get(row.id),
+            active_bridges=bridges_by_channel.get(row.id),
         )
         for row in rows
     ]
@@ -509,12 +679,14 @@ async def get_channel(
     )
     bots_by_channel = await _load_channel_bots_map(db, [channel.id])
     ai_agents_by_channel = await _load_channel_ai_agents_map(db, [channel.id])
+    bridges_by_channel = await _load_channel_bridges_map(db, [channel.id])
     room_state = getattr(request.app.state, "room_state", None)
     return _channel_to_public(
         channel,
         occupant_count=room_state.occupancy_count(channel.id) if room_state is not None else 0,
         bot_names=bots_by_channel.get(channel.id),
         ai_agents=ai_agents_by_channel.get(channel.id),
+        active_bridges=bridges_by_channel.get(channel.id),
     )
 
 
@@ -598,12 +770,19 @@ async def create_channel(
             ),
         )
 
+    if payload.is_archived and payload.type == "dm":
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="DM channels cannot be archived",
+        )
+
     channel = Channel(
         name=payload.name.strip(),
         name_ciphertext=name_ct,
         type=payload.type,
         position=payload.position,
         is_private=payload.is_private,
+        is_archived=payload.is_archived,
         is_listed=payload.is_listed,
         federation_access=payload.federation_access,
         current_key_epoch=1,
@@ -634,6 +813,9 @@ async def create_channel(
 
     await db.commit()
     await db.refresh(channel)
+    from campfire_server.federation.discovery import invalidate_local_server_card_cache
+
+    invalidate_local_server_card_cache(request.app.state)
 
     ch_public = _channel_to_public(channel)
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
@@ -693,11 +875,14 @@ async def update_channel(
         "federation_access" in fields
         and payload.federation_access is not None
         and (
-            payload.federation_access == "local_only"
-            and was_fed_access != "local_only"
+            (payload.federation_access == "local_only" and was_fed_access != "local_only")
             or (
                 payload.federation_access == "federated_allowlist"
-                and was_fed_access == "federated_public"
+                and was_fed_access in ("federated_public", "open_guests", "peered_only")
+            )
+            or (
+                payload.federation_access == "peered_only"
+                and was_fed_access == "open_guests"
             )
         )
     )
@@ -733,6 +918,9 @@ async def update_channel(
             channel.scene_sha384 = None
             channel.workshop_id = None
         channel.scene_id = payload.scene_id
+
+    if "is_archived" in fields and payload.is_archived is not None:
+        channel.is_archived = payload.is_archived
 
     was_private = channel.is_private
     flipped_to_private = False
@@ -773,6 +961,18 @@ async def update_channel(
         fed_access_narrowed and channel.federation_access == "local_only"
     ):
         guest_eviction_plan = await revoke_guest_grants_matching(db, channel=channel)
+    elif fed_access_narrowed and channel.federation_access == "peered_only":
+        peered_stmt = select(FederatedPeer.domain).where(FederatedPeer.status == "peered")
+        if channel.type == "text":
+            peered_stmt = peered_stmt.where(FederatedPeer.allow_text_channels.is_(True))
+        elif channel.type in ("campfire", "video"):
+            peered_stmt = peered_stmt.where(FederatedPeer.allow_campfires.is_(True))
+        allowed_doms = set((await db.execute(peered_stmt)).scalars().all())
+        guest_eviction_plan = await revoke_guest_grants_matching(
+            db,
+            channel=channel,
+            exclude_peer_domains=allowed_doms,
+        )
     elif fed_access_narrowed and channel.federation_access == "federated_allowlist":
         allowed_doms = set(
             (
@@ -791,6 +991,9 @@ async def update_channel(
 
     await db.commit()
     await db.refresh(channel)
+    from campfire_server.federation.discovery import invalidate_local_server_card_cache
+
+    invalidate_local_server_card_cache(request.app.state)
 
     ch_id = channel.id
     ch_type = channel.type
@@ -811,11 +1014,13 @@ async def update_channel(
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
     bots_by_channel = await _load_channel_bots_map(db, [ch_id])
     ai_agents_by_channel = await _load_channel_ai_agents_map(db, [ch_id])
+    bridges_by_channel = await _load_channel_bridges_map(db, [ch_id])
     ch_public = _channel_to_public(
         channel,
         occupant_count=room_state.occupancy_count(ch_id) if room_state is not None else 0,
         bot_names=bots_by_channel.get(ch_id),
         ai_agents=ai_agents_by_channel.get(ch_id),
+        active_bridges=bridges_by_channel.get(ch_id),
     )
     # Release DB connection before LiveKit RPCs and WS broadcasts.
     await db.close()
@@ -895,6 +1100,50 @@ async def update_channel(
                             "channel_id": str(ch_id),
                             "seat_id": leave_result.released_seat_id,
                             "user_id": None,
+                        },
+                        exclude_user_id=occ_uid,
+                    )
+                if leave_result.exited_booth is not None:
+                    await ws_hub.broadcast_channel(
+                        ch_id,
+                        target_members,
+                        "booth_state_changed",
+                        leave_result.exited_booth,
+                        exclude_user_id=occ_uid,
+                    )
+                for table_summary in leave_result.tables_updated:
+                    await ws_hub.broadcast_channel(
+                        ch_id,
+                        target_members,
+                        "table_session_updated",
+                        {
+                            "channel_id": str(ch_id),
+                            "table": table_summary,
+                            "actor_user_id": occ_uid,
+                        },
+                        exclude_user_id=occ_uid,
+                    )
+                if leave_result.bard_updated is not None:
+                    await ws_hub.broadcast_channel(
+                        ch_id,
+                        target_members,
+                        "bard_state_updated",
+                        {
+                            "channel_id": str(ch_id),
+                            "bard": leave_result.bard_updated,
+                            "actor_user_id": occ_uid,
+                        },
+                        exclude_user_id=occ_uid,
+                    )
+                if leave_result.cowatch_updated is not None:
+                    await ws_hub.broadcast_channel(
+                        ch_id,
+                        target_members,
+                        "cowatch_state_updated",
+                        {
+                            "channel_id": str(ch_id),
+                            "cowatch": leave_result.cowatch_updated,
+                            "actor_user_id": occ_uid,
                         },
                         exclude_user_id=occ_uid,
                     )
@@ -998,9 +1247,24 @@ async def delete_channel(
         if jb_path:
             files_to_unlink.append(jb_path)
 
+    trace_paths = (
+        await db.execute(
+            select(HearthTrace.storage_uuid_path).where(
+                HearthTrace.channel_id == channel.id,
+                HearthTrace.storage_uuid_path.is_not(None),
+            )
+        )
+    ).scalars().all()
+    for tr_path in trace_paths:
+        if tr_path:
+            files_to_unlink.append(tr_path)
+
     cfg: Settings = request.app.state.settings
     await db.delete(channel)
     await db.commit()
+    from campfire_server.federation.discovery import invalidate_local_server_card_cache
+
+    invalidate_local_server_card_cache(request.app.state)
     # Release DB connection before disk cleanup, room cleanup, LiveKit RPCs, and WS broadcasts.
     await db.close()
 
@@ -1053,6 +1317,39 @@ async def delete_channel(
                         "released_surface_id": finished.stopped_stream_releases.get(
                             stream_user_id
                         ),
+                    },
+                )
+            if finished.bard_updated is not None:
+                await ws_hub.broadcast_channel(
+                    channel_id,
+                    target_members,
+                    "bard_state_updated",
+                    {
+                        "channel_id": str(channel_id),
+                        "bard": finished.bard_updated,
+                        "actor_user_id": None,
+                    },
+                )
+            if finished.cowatch_updated is not None:
+                await ws_hub.broadcast_channel(
+                    channel_id,
+                    target_members,
+                    "cowatch_state_updated",
+                    {
+                        "channel_id": str(channel_id),
+                        "cowatch": finished.cowatch_updated,
+                        "actor_user_id": None,
+                    },
+                )
+            for table_summary in finished.tables_updated:
+                await ws_hub.broadcast_channel(
+                    channel_id,
+                    target_members,
+                    "table_session_updated",
+                    {
+                        "channel_id": str(channel_id),
+                        "table": table_summary,
+                        "actor_user_id": None,
                     },
                 )
 
@@ -1212,6 +1509,28 @@ async def add_channel_member(
 
     membership = ChannelMember(channel_id=channel.id, user_id=target.id)
     db.add(membership)
+    if int(channel.last_message_seq) > 0 and not target.is_bot:
+        bind = db.get_bind()
+        if bind.dialect.name == "sqlite":
+            from sqlalchemy.dialects.sqlite import insert as dialect_insert
+        else:
+            from sqlalchemy.dialects.postgresql import insert as dialect_insert
+        rs_stmt = (
+            dialect_insert(ChannelReadState)
+            .values(
+                user_id=target.id,
+                channel_id=channel.id,
+                last_read_message_id=None,
+                unread_count=0,
+                last_read_seq=int(channel.last_message_seq),
+                muted=False,
+                updated_at=datetime.now(UTC),
+            )
+            .on_conflict_do_nothing(
+                index_elements=[ChannelReadState.user_id, ChannelReadState.channel_id]
+            )
+        )
+        await db.execute(rs_stmt)
     await db.commit()
     await db.refresh(membership)
 
@@ -1377,6 +1696,51 @@ async def remove_channel_member(
                     },
                     exclude_user_id=user_id,
                 )
+            if leave_result is not None and leave_result.exited_booth is not None:
+                await ws_hub.broadcast_channel(
+                    ch_id,
+                    remaining_members,
+                    "booth_state_changed",
+                    leave_result.exited_booth,
+                    exclude_user_id=user_id,
+                )
+            if leave_result is not None:
+                for table_summary in leave_result.tables_updated:
+                    await ws_hub.broadcast_channel(
+                        ch_id,
+                        remaining_members,
+                        "table_session_updated",
+                        {
+                            "channel_id": str(ch_id),
+                            "table": table_summary,
+                            "actor_user_id": str(user_id),
+                        },
+                        exclude_user_id=user_id,
+                    )
+            if leave_result is not None and leave_result.bard_updated is not None:
+                await ws_hub.broadcast_channel(
+                    ch_id,
+                    remaining_members,
+                    "bard_state_updated",
+                    {
+                        "channel_id": str(ch_id),
+                        "bard": leave_result.bard_updated,
+                        "actor_user_id": str(user_id),
+                    },
+                    exclude_user_id=user_id,
+                )
+            if leave_result is not None and leave_result.cowatch_updated is not None:
+                await ws_hub.broadcast_channel(
+                    ch_id,
+                    remaining_members,
+                    "cowatch_state_updated",
+                    {
+                        "channel_id": str(ch_id),
+                        "cowatch": leave_result.cowatch_updated,
+                        "actor_user_id": str(user_id),
+                    },
+                    exclude_user_id=user_id,
+                )
             if leave_result is not None and leave_result.released_toast:
                 await ws_hub.broadcast_channel(
                     ch_id,
@@ -1404,6 +1768,7 @@ async def remove_channel_member(
                 )
 
     if ws_hub is not None:
+        ws_hub.clear_channel_subscription(user_id, ch_id)
         await ws_hub.broadcast_channel(
             ch_id,
             remaining_members,
@@ -1577,6 +1942,11 @@ async def create_channel_epoch(
 
 
 @router.post(
+    "/{channel_id}/keys/envelopes",
+    response_model=UploadEnvelopesResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+@router.post(
     "/{channel_id}/envelopes",
     response_model=UploadEnvelopesResponse,
     status_code=status.HTTP_201_CREATED,
@@ -1641,8 +2011,36 @@ async def upload_cek_envelopes(
             detail="Only the device that created this epoch may upload its envelopes",
         )
 
+    is_merkle_batch = payload.mode == "merkle_batch"
+    merkle_root_bytes: bytes | None = None
+    batch_sig_bytes: bytes | None = None
+    if is_merkle_batch:
+        if payload.merkle_root is None or payload.batch_sig is None or payload.leaf_count is None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="merkle_batch mode requires merkle_root, batch_sig, and leaf_count",
+            )
+        if payload.leaf_count != len(payload.envelopes):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"leaf_count ({payload.leaf_count}) does not match "
+                    f"envelope batch size ({len(payload.envelopes)})"
+                ),
+            )
+        merkle_root_bytes = decode_b64_bytes(
+            payload.merkle_root,
+            field_name="merkle_root",
+            exact_len=MERKLE_HASH_LEN,
+        )
+        batch_sig_bytes = decode_b64_bytes(
+            payload.batch_sig,
+            field_name="batch_sig",
+            exact_len=HYBRID_SIG_LEN,
+        )
+
     seen_recipients: set[UUID] = set()
-    decoded_items: list[tuple[UUID, bytes, bytes, bytes, bytes]] = []
+    decoded_items: list[tuple[UUID, bytes, bytes, bytes, bytes, list[dict[str, str]] | None]] = []
 
     for item in payload.envelopes:
         if item.recipient_device_id in seen_recipients:
@@ -1663,20 +2061,47 @@ async def upload_cek_envelopes(
             min_len=_MIN_WRAPPED_CEK_BYTES,
             max_len=_MAX_WRAPPED_CEK_BYTES,
         )
-        sender_sig = decode_b64_bytes(
-            item.sender_sig,
-            field_name="sender_sig",
-            exact_len=HYBRID_SIG_LEN,
-        )
-        aad = build_cek_envelope_aad(
+        sig_payload = build_cek_envelope_sig_payload(
             str(channel.id),
             payload.epoch,
             str(payload.sender_device_id),
             str(item.recipient_device_id),
+            kem_ct,
+            wrapped_cek,
         )
-        sig_payload = aad + b"|" + kem_ct + wrapped_cek
+
+        if is_merkle_batch:
+            if item.merkle_proof is None:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail=(
+                        "merkle_proof is required for each envelope in merkle_batch mode "
+                        f"(missing for {item.recipient_device_id})"
+                    ),
+                )
+            proof_dicts: list[dict[str, str]] | None = [
+                {"hash": step.hash, "side": step.side}
+                for step in item.merkle_proof
+            ]
+            assert batch_sig_bytes is not None
+            sender_sig = batch_sig_bytes
+        else:
+            if item.sender_sig is None:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    detail=(
+                        f"sender_sig is required for recipient device {item.recipient_device_id}"
+                    ),
+                )
+            sender_sig = decode_b64_bytes(
+                item.sender_sig,
+                field_name="sender_sig",
+                exact_len=HYBRID_SIG_LEN,
+            )
+            proof_dicts = None
+
         decoded_items.append(
-            (item.recipient_device_id, kem_ct, wrapped_cek, sender_sig, sig_payload)
+            (item.recipient_device_id, kem_ct, wrapped_cek, sender_sig, sig_payload, proof_dicts)
         )
 
     recipient_device_ids = [rec_id for rec_id, *_ in decoded_items]
@@ -1831,30 +2256,61 @@ async def upload_cek_envelopes(
             ),
         )
 
-    # Verify Hybrid Ed25519+ML-DSA-65 signatures concurrently with bounded parallelism.
-    sem = asyncio.Semaphore(_ENVELOPE_SIG_VERIFY_CONCURRENCY)
-
-    async def _verify_one(sig_payload: bytes, sender_sig: bytes) -> bool:
-        async with sem:
-            return await sig_verify_async(
-                sender_key.ik_sig_pub,
-                sig_payload,
-                sender_sig,
-                domain_prefix=CEK_ENVELOPE_SIG_DOMAIN,
-            )
-
-    verify_results = await asyncio.gather(
-        *(
-            _verify_one(sig_payload, sender_sig)
-            for _, _, _, sender_sig, sig_payload in decoded_items
+    if is_merkle_batch:
+        assert merkle_root_bytes is not None
+        assert batch_sig_bytes is not None
+        assert payload.leaf_count is not None
+        batch_valid = await verify_merkle_batch_sig_async(
+            sender_key.ik_sig_pub,
+            channel.id,
+            payload.epoch,
+            payload.sender_device_id,
+            merkle_root_bytes,
+            payload.leaf_count,
+            batch_sig_bytes,
         )
-    )
-    for (rec_id, _, _, _, _), is_valid in zip(decoded_items, verify_results, strict=True):
-        if not is_valid:
+        if not batch_valid:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail=f"Invalid sender_sig for recipient device {rec_id}",
+                detail="Invalid batch_sig for Merkle-batch CEK envelope upload",
             )
+        for rec_id, _, _, _, sig_payload, proof_dicts in decoded_items:
+            leaf_hash = compute_merkle_leaf_hash(sig_payload)
+            if proof_dicts is None or not verify_merkle_proof(
+                leaf_hash,
+                proof_dicts,
+                merkle_root_bytes,
+                leaf_count=payload.leaf_count,
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Invalid merkle_proof for recipient device {rec_id}",
+                )
+    else:
+        # Verify Hybrid Ed25519+ML-DSA-65 signatures concurrently with bounded parallelism.
+        sem = asyncio.Semaphore(_ENVELOPE_SIG_VERIFY_CONCURRENCY)
+
+        async def _verify_one(sig_payload: bytes, sender_sig: bytes) -> bool:
+            async with sem:
+                return await sig_verify_async(
+                    sender_key.ik_sig_pub,
+                    sig_payload,
+                    sender_sig,
+                    domain_prefix=CEK_ENVELOPE_SIG_DOMAIN,
+                )
+
+        verify_results = await asyncio.gather(
+            *(
+                _verify_one(sig_payload, sender_sig)
+                for _, _, _, sender_sig, sig_payload, _ in decoded_items
+            )
+        )
+        for (rec_id, _, _, _, _, _), is_valid in zip(decoded_items, verify_results, strict=True):
+            if not is_valid:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Invalid sender_sig for recipient device {rec_id}",
+                )
 
     to_insert = [
         ChannelKeyEnvelope(
@@ -1865,12 +2321,15 @@ async def upload_cek_envelopes(
             kem_ciphertext=kem_ct,
             wrapped_cek=wrapped_cek,
             sender_sig=sender_sig,
+            merkle_root=merkle_root_bytes,
+            merkle_proof_json=proof_dicts,
+            merkle_leaf_count=payload.leaf_count if is_merkle_batch else None,
         )
-        for rec_id, kem_ct, wrapped_cek, sender_sig, _ in decoded_items
+        for rec_id, kem_ct, wrapped_cek, sender_sig, _, proof_dicts in decoded_items
     ]
 
-    db.add_all(to_insert)
     fed_outbox_ids: set[UUID] = set()
+    remote_peer: User | None = None
     if channel.type == "dm":
         remote_peer = (
             await db.execute(
@@ -1885,52 +2344,62 @@ async def upload_cek_envelopes(
                 )
             )
         ).scalar_one_or_none()
-        if remote_peer is not None:
-            caller_keys = (
-                await db.execute(
-                    select(UserIdentityKey).where(
-                        UserIdentityKey.user_id == auth.user.id,
-                        UserIdentityKey.revoked_at.is_(None),
-                    )
+        if remote_peer is not None and is_merkle_batch:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    "merkle_batch mode is not supported for federated 1:1 DM outbox "
+                    "forwarding; use legacy mode with per-envelope sender_sig"
+                ),
+            )
+
+    db.add_all(to_insert)
+    if remote_peer is not None:
+        caller_keys = (
+            await db.execute(
+                select(UserIdentityKey).where(
+                    UserIdentityKey.user_id == auth.user.id,
+                    UserIdentityKey.revoked_at.is_(None),
                 )
-            ).scalars().all()
-            devices_payload = [
-                {
-                    "device_id": str(k.device_id),
-                    "ik_sig_pub": b64_encode(k.ik_sig_pub),
-                    "dk_kem_pub": b64_encode(k.dk_kem_pub),
-                    "device_self_sig": b64_encode(k.device_self_sig),
-                    "fingerprint_sha384": k.fingerprint_sha384,
-                }
-                for k in caller_keys
-            ]
-            for rec_id, kem_ct, wrapped_cek, sender_sig, _ in decoded_items:
-                if recipient_keys_by_device[rec_id].user_id != remote_peer.id:
-                    continue
-                ob_row = await enqueue_federation_outbox(
-                    db,
-                    target_domain=remote_peer.home_domain.lower(),
-                    endpoint_path="/api/v1/federation/dm/deliver",
-                    payload={
-                        "kind": "cek_envelope",
-                        "dm_id": str(channel.id),
-                        "epoch": int(payload.epoch),
-                        "from_user_id": str(auth.user.id),
-                        "from_username": auth.user.username.lower(),
-                        "from_domain": auth.user.home_domain.lower(),
-                        "from_display_name": auth.user.display_name,
-                        "avatar_sha256": auth.user.avatar_sha256,
-                        "to_username": effective_username(remote_peer).lower(),
-                        "sender_device_id": str(payload.sender_device_id),
-                        "recipient_device_id": str(rec_id),
-                        "kem_ciphertext": b64_encode(kem_ct),
-                        "wrapped_cek": b64_encode(wrapped_cek),
-                        "sender_sig": b64_encode(sender_sig),
-                        "rotation_reason": epoch_row.rotation_reason,
-                        "devices": devices_payload,
-                    },
-                )
-                fed_outbox_ids.add(ob_row.id)
+            )
+        ).scalars().all()
+        devices_payload = [
+            {
+                "device_id": str(k.device_id),
+                "ik_sig_pub": b64_encode(k.ik_sig_pub),
+                "dk_kem_pub": b64_encode(k.dk_kem_pub),
+                "device_self_sig": b64_encode(k.device_self_sig),
+                "fingerprint_sha384": k.fingerprint_sha384,
+            }
+            for k in caller_keys
+        ]
+        for rec_id, kem_ct, wrapped_cek, sender_sig, _, _ in decoded_items:
+            if recipient_keys_by_device[rec_id].user_id != remote_peer.id:
+                continue
+            ob_row = await enqueue_federation_outbox(
+                db,
+                target_domain=remote_peer.home_domain.lower(),
+                endpoint_path="/api/v1/federation/dm/deliver",
+                payload={
+                    "kind": "cek_envelope",
+                    "dm_id": str(channel.id),
+                    "epoch": int(payload.epoch),
+                    "from_user_id": str(auth.user.id),
+                    "from_username": auth.user.username.lower(),
+                    "from_domain": auth.user.home_domain.lower(),
+                    "from_display_name": auth.user.display_name,
+                    "avatar_sha256": auth.user.avatar_sha256,
+                    "to_username": effective_username(remote_peer).lower(),
+                    "sender_device_id": str(payload.sender_device_id),
+                    "recipient_device_id": str(rec_id),
+                    "kem_ciphertext": b64_encode(kem_ct),
+                    "wrapped_cek": b64_encode(wrapped_cek),
+                    "sender_sig": b64_encode(sender_sig),
+                    "rotation_reason": epoch_row.rotation_reason,
+                    "devices": devices_payload,
+                },
+            )
+            fed_outbox_ids.add(ob_row.id)
     # Build post-commit recipient wake-up list (for non-DM envelopes & waiting guests).
     recipient_user_info: list[tuple[UUID, str]] = []
     if channel.type != "dm":
@@ -1995,6 +2464,8 @@ async def upload_cek_envelopes(
         channel_id=ch_id,
         epoch=env_epoch,
         stored_count=len(to_insert),
+        mode=payload.mode,
+        merkle_root=b64_encode(merkle_root_bytes) if merkle_root_bytes is not None else None,
     )
 
 
@@ -2077,7 +2548,531 @@ async def get_my_envelopes(
             kem_ciphertext=b64_encode(env.kem_ciphertext),
             wrapped_cek=b64_encode(env.wrapped_cek),
             sender_sig=b64_encode(env.sender_sig),
+            merkle_root=b64_encode(env.merkle_root) if env.merkle_root is not None else None,
+            merkle_proof=(
+                [MerkleProofStep(**step) for step in env.merkle_proof_json]
+                if env.merkle_proof_json is not None
+                else None
+            ),
+            merkle_leaf_count=env.merkle_leaf_count,
             created_at=env.created_at,
         )
         for env, sender_ik_pub, sender_user_id in rows
     ]
+
+
+# ---------------------------------------------------------------------------
+# Phase 16: Hybrid PQ-TreeKEM (O(log D)) Public Tree & Signed Commit Endpoints
+# ---------------------------------------------------------------------------
+
+
+@router.get("/{channel_id}/keys/tree", response_model=TreeKemStateResponse)
+async def get_channel_treekem_state(
+    channel_id: UUID,
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> TreeKemStateResponse:
+    channel = await ensure_channel_access(
+        db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
+    node_rows = (
+        await db.execute(
+            select(ChannelTreeKemNode)
+            .where(ChannelTreeKemNode.channel_id == channel.id)
+            .order_by(ChannelTreeKemNode.node_index.asc())
+        )
+    ).scalars().all()
+    latest_commit = (
+        await db.execute(
+            select(ChannelTreeKemCommit)
+            .where(ChannelTreeKemCommit.channel_id == channel.id)
+            .order_by(ChannelTreeKemCommit.epoch.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    return TreeKemStateResponse(
+        channel_id=channel.id,
+        key_distribution_mode=channel.key_distribution_mode,
+        current_key_epoch=channel.current_key_epoch,
+        leaf_count=int(latest_commit.leaf_count) if latest_commit is not None else 0,
+        nodes=[
+            TreeKemNodePublic(
+                node_index=row.node_index,
+                device_id=row.device_id,
+                kem_pub=b64_encode(row.kem_pub),
+                generation_epoch=row.generation_epoch,
+                updated_at=row.updated_at,
+            )
+            for row in node_rows
+        ],
+    )
+
+
+@router.post(
+    "/{channel_id}/keys/tree/commit",
+    response_model=TreeKemCommitPublic,
+    status_code=status.HTTP_201_CREATED,
+)
+async def post_channel_treekem_commit(
+    channel_id: UUID,
+    payload: TreeKemCommitRequest,
+    request: Request,
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> TreeKemCommitPublic:
+    cfg: Settings = request.app.state.settings
+    if not getattr(cfg, "enable_treekem_v2", False):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="treekem_v2 is disabled until all clients support live treekem_commit sync",
+        )
+    check_rate_limit(
+        request,
+        "treekem_commit",
+        limit=30,
+        window_seconds=60,
+        extra_key=f"{auth.user.id}:{channel_id}",
+    )
+    if payload.sender_device_id != auth.device_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="sender_device_id must match the authenticated device",
+        )
+    ensure_not_guest(auth, "Guests cannot commit TreeKEM epochs")
+    channel = await ensure_channel_access(
+        db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
+    if channel.type == "dm":
+        await ensure_dm_not_blocked(db, channel, auth.user.id)
+    else:
+        if auth.role not in STAFF_ROLES:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Insufficient permissions for this action",
+            )
+        await ensure_staff_mfa_enrolled(db, auth)
+    room_state = getattr(request.app.state, "room_state", None)
+    if room_state is not None and room_state.is_kicked_excluded(channel.id, auth.user.id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                "You were recently kicked from this channel and cannot commit "
+                "TreeKEM epochs yet"
+            ),
+        )
+    sender_key = await require_active_device(db, auth.user.id, payload.sender_device_id)
+
+    expected_next = channel.current_key_epoch + 1
+    if payload.epoch != expected_next:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"TreeKEM commit epoch must advance strictly to {expected_next}",
+        )
+
+    commit_sig_bytes = decode_b64_bytes(
+        payload.sender_sig_b64,
+        field_name="sender_sig_b64",
+        exact_len=HYBRID_SIG_LEN,
+    )
+
+    max_node_idx = treekem_max_node_index(payload.leaf_count)
+
+    # Validate removed_leaf_indices: strict bounds, no duplicates.
+    seen_removed: set[int] = set()
+    for r_leaf in payload.removed_leaf_indices:
+        if r_leaf in seen_removed:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Duplicate leaf index in removed_leaf_indices: {r_leaf}",
+            )
+        if r_leaf < 0 or r_leaf >= payload.leaf_count:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=(
+                    f"removed_leaf_indices entry {r_leaf} out of range "
+                    f"[0, {payload.leaf_count - 1}]"
+                ),
+            )
+        seen_removed.add(r_leaf)
+
+    removed_indices = sorted(seen_removed)
+    removed_leaf_node_indices = {
+        treekem_leaf_node_index(r_leaf, payload.leaf_count) for r_leaf in removed_indices
+    }
+    dirty_nodes = treekem_dirty_nodes_for_removals(removed_indices, payload.leaf_count)
+
+    seen_node_indices: set[int] = set()
+    decoded_nodes: list[tuple[int, UUID | None, bytes]] = []
+    updated_nodes_payload: list[dict[str, Any]] = []
+    node_device_ids: set[UUID] = set()
+    for node in payload.updated_nodes:
+        if node.node_idx in seen_node_indices:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Duplicate node_idx in updated_nodes: {node.node_idx}",
+            )
+        if node.node_idx < 0 or node.node_idx > max_node_idx:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=(
+                    f"updated_nodes node_idx {node.node_idx} out of range [0, {max_node_idx}]"
+                ),
+            )
+        if node.node_idx in removed_leaf_node_indices:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Cannot re-insert removed leaf node_idx {node.node_idx} in updated_nodes",
+            )
+        seen_node_indices.add(node.node_idx)
+        kem_pub_bytes = decode_b64_bytes(
+            node.node_pub_b64,
+            field_name="node_pub_b64",
+            exact_len=HYBRID_KEM_PUB_LEN,
+        )
+        decode_b64_bytes(
+            node.encrypted_node_priv_b64,
+            field_name="encrypted_node_priv_b64",
+            min_len=AES256GCM_NONCE_LEN + AES256GCM_TAG_LEN,
+            max_len=4096,
+        )
+        if node.device_id is not None:
+            node_device_ids.add(node.device_id)
+        decoded_nodes.append((node.node_idx, node.device_id, kem_pub_bytes))
+        updated_nodes_payload.append(
+            {
+                "node_idx": node.node_idx,
+                "node_pub_b64": node.node_pub_b64,
+                "encrypted_node_priv_b64": node.encrypted_node_priv_b64,
+            }
+        )
+
+    # Validate non-null device_ids belong to active authorized channel members
+    # (not revoked, banned, guests, or remote users).
+    if node_device_ids:
+        dev_rows = (
+            await db.execute(
+                select(UserIdentityKey, User)
+                .join(User, User.id == UserIdentityKey.user_id)
+                .where(
+                    UserIdentityKey.device_id.in_(node_device_ids),
+                    UserIdentityKey.revoked_at.is_(None),
+                )
+            )
+        ).all()
+        dev_users_by_id = {key_row.device_id: user_row for key_row, user_row in dev_rows}
+        for dev_id in node_device_ids:
+            u_row = dev_users_by_id.get(dev_id)
+            if u_row is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Active device not found for TreeKEM node: {dev_id}",
+                )
+            if (
+                u_row.status != "active"
+                or u_row.is_banned
+                or u_row.role == "guest"
+                or u_row.is_remote
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=f"Device {dev_id} is not authorized for TreeKEM membership",
+                )
+        member_uids = {u_row.id for u_row in dev_users_by_id.values()}
+        if channel.is_private:
+            allowed_uids = set(
+                (
+                    await db.execute(
+                        select(ChannelMember.user_id).where(
+                            ChannelMember.channel_id == channel.id,
+                            ChannelMember.user_id.in_(member_uids),
+                        )
+                    )
+                ).scalars().all()
+            )
+            if channel.type != "dm":
+                granted_bot_uids = set(
+                    (
+                        await db.execute(
+                            select(BotChannelGrant.bot_user_id)
+                            .join(User, User.id == BotChannelGrant.bot_user_id)
+                            .where(
+                                BotChannelGrant.channel_id == channel.id,
+                                BotChannelGrant.bot_user_id.in_(member_uids),
+                                User.is_bot.is_(True),
+                                User.status == "active",
+                                User.is_banned.is_(False),
+                            )
+                        )
+                    ).scalars().all()
+                )
+                allowed_uids.update(granted_bot_uids)
+            for dev_id, u_row in dev_users_by_id.items():
+                if u_row.id not in allowed_uids:
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail=(
+                            f"Device {dev_id} does not belong to an authorized member "
+                            "of this private channel"
+                        ),
+                    )
+        else:
+            bot_uids = {u_row.id for u_row in dev_users_by_id.values() if u_row.is_bot}
+            if bot_uids:
+                granted_bot_uids = set(
+                    (
+                        await db.execute(
+                            select(BotChannelGrant.bot_user_id)
+                            .join(User, User.id == BotChannelGrant.bot_user_id)
+                            .where(
+                                BotChannelGrant.channel_id == channel.id,
+                                BotChannelGrant.bot_user_id.in_(bot_uids),
+                                User.is_bot.is_(True),
+                                User.status == "active",
+                                User.is_banned.is_(False),
+                            )
+                        )
+                    ).scalars().all()
+                )
+                for dev_id, u_row in dev_users_by_id.items():
+                    if u_row.is_bot and u_row.id not in granted_bot_uids:
+                        raise HTTPException(
+                            status_code=status.HTTP_403_FORBIDDEN,
+                            detail=f"Bot device {dev_id} is not granted access to this channel",
+                        )
+
+    seen_copath_pairs: set[tuple[int, int]] = set()
+    copath_payload: list[dict[str, Any]] = []
+    for item in payload.copath_ciphertexts:
+        if item.node_idx < 0 or item.node_idx > max_node_idx:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=(
+                    f"copath_ciphertexts node_idx {item.node_idx} out of range [0, {max_node_idx}]"
+                ),
+            )
+        if item.target_node_idx < 0 or item.target_node_idx > max_node_idx:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=(
+                    f"copath_ciphertexts target_node_idx {item.target_node_idx} "
+                    f"out of range [0, {max_node_idx}]"
+                ),
+            )
+        pair = (item.node_idx, item.target_node_idx)
+        if pair in seen_copath_pairs:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Duplicate copath_ciphertexts entry for (node_idx, target_node_idx)={pair}",
+            )
+        seen_copath_pairs.add(pair)
+        decode_b64_bytes(
+            item.kem_ciphertext_b64,
+            field_name="kem_ciphertext_b64",
+            exact_len=HYBRID_KEM_CT_LEN,
+        )
+        decode_b64_bytes(
+            item.wrapped_path_secret_b64,
+            field_name="wrapped_path_secret_b64",
+            min_len=_MIN_WRAPPED_CEK_BYTES,
+            max_len=_MAX_WRAPPED_CEK_BYTES,
+        )
+        copath_payload.append(
+            {
+                "node_idx": item.node_idx,
+                "target_node_idx": item.target_node_idx,
+                "kem_ciphertext_b64": item.kem_ciphertext_b64,
+                "wrapped_path_secret_b64": item.wrapped_path_secret_b64,
+            }
+        )
+
+    sig_valid = await verify_treekem_commit_sig_async(
+        sender_key.ik_sig_pub,
+        channel_id=channel.id,
+        epoch=payload.epoch,
+        sender_device_id=payload.sender_device_id,
+        leaf_count=payload.leaf_count,
+        updated_nodes=updated_nodes_payload,
+        copath_ciphertexts=copath_payload,
+        removed_leaf_indices=removed_indices,
+        signature=commit_sig_bytes,
+    )
+    if not sig_valid:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid sender_sig_b64 for TreeKEM commit",
+        )
+
+    # Atomic epoch compare-and-swap prevents concurrent commit forks.
+    cas = await db.execute(
+        update(Channel)
+        .where(
+            Channel.id == channel.id,
+            Channel.current_key_epoch == channel.current_key_epoch,
+        )
+        .values(
+            current_key_epoch=payload.epoch,
+            key_distribution_mode="treekem_v2",
+            cek_rotation_pending=False,
+        )
+    )
+    if cas.rowcount != 1:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Concurrent epoch rotation detected; refresh and retry",
+        )
+
+    now = datetime.now(UTC)
+    if dirty_nodes:
+        await db.execute(
+            delete(ChannelTreeKemNode).where(
+                ChannelTreeKemNode.channel_id == channel.id,
+                ChannelTreeKemNode.node_index.in_(dirty_nodes),
+            )
+        )
+
+    if decoded_nodes:
+        node_indices = [n_idx for n_idx, _, _ in decoded_nodes]
+        existing_nodes = {
+            row.node_index: row
+            for row in (
+                await db.execute(
+                    select(ChannelTreeKemNode).where(
+                        ChannelTreeKemNode.channel_id == channel.id,
+                        ChannelTreeKemNode.node_index.in_(node_indices),
+                    )
+                )
+            ).scalars().all()
+        }
+        for n_idx, dev_id, kem_pub_bytes in decoded_nodes:
+            existing = existing_nodes.get(n_idx)
+            if existing is not None:
+                existing.device_id = dev_id
+                existing.kem_pub = kem_pub_bytes
+                existing.generation_epoch = payload.epoch
+                existing.updated_at = now
+            else:
+                db.add(
+                    ChannelTreeKemNode(
+                        channel_id=channel.id,
+                        node_index=n_idx,
+                        device_id=dev_id,
+                        kem_pub=kem_pub_bytes,
+                        generation_epoch=payload.epoch,
+                        updated_at=now,
+                    )
+                )
+
+    db.add(
+        ChannelKeyEpoch(
+            channel_id=channel.id,
+            epoch=payload.epoch,
+            created_by_device_id=payload.sender_device_id,
+            rotation_reason=payload.rotation_reason,
+        )
+    )
+
+    commit_json = {
+        "channel_id": str(channel.id).lower(),
+        "copath_ciphertexts": sorted(
+            copath_payload,
+            key=lambda c: (int(c["node_idx"]), int(c["target_node_idx"])),
+        ),
+        "epoch": payload.epoch,
+        "leaf_count": payload.leaf_count,
+        "removed_leaf_indices": removed_indices,
+        "sender_device_id": str(payload.sender_device_id).lower(),
+        "updated_nodes": sorted(updated_nodes_payload, key=lambda n: int(n["node_idx"])),
+    }
+    commit_row = ChannelTreeKemCommit(
+        channel_id=channel.id,
+        epoch=payload.epoch,
+        sender_device_id=payload.sender_device_id,
+        leaf_count=payload.leaf_count,
+        commit_json=commit_json,
+        commit_sig=commit_sig_bytes,
+        created_at=now,
+    )
+    db.add(commit_row)
+
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="TreeKEM commit already exists for this epoch",
+        ) from exc
+
+    await db.refresh(commit_row)
+
+    ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
+    if ws_hub is not None:
+        target_members: set[str] | None = None
+        if channel.is_private:
+            m_rows = (
+                await db.execute(
+                    select(ChannelMember.user_id).where(ChannelMember.channel_id == channel.id)
+                )
+            ).scalars().all()
+            target_members = {str(uid).lower() for uid in m_rows}
+        await ws_hub.broadcast_channel(
+            channel.id,
+            target_members,
+            "treekem_commit",
+            {
+                "channel_id": str(channel.id),
+                "epoch": commit_row.epoch,
+                "leaf_count": commit_row.leaf_count,
+                "sender_device_id": str(commit_row.sender_device_id),
+            },
+        )
+
+    return TreeKemCommitPublic(
+        channel_id=commit_row.channel_id,
+        epoch=commit_row.epoch,
+        sender_device_id=commit_row.sender_device_id,
+        leaf_count=commit_row.leaf_count,
+        commit_json=dict(commit_row.commit_json),
+        commit_sig=b64_encode(commit_row.commit_sig),
+        created_at=commit_row.created_at,
+    )
+
+
+@router.get("/{channel_id}/keys/tree/commits", response_model=TreeKemCommitsResponse)
+async def list_channel_treekem_commits(
+    channel_id: UUID,
+    since_epoch: int = Query(default=1, ge=1),
+    limit: int = Query(default=200, ge=1, le=500),
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> TreeKemCommitsResponse:
+    channel = await ensure_channel_access(
+        db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
+    )
+    rows = (
+        await db.execute(
+            select(ChannelTreeKemCommit)
+            .where(
+                ChannelTreeKemCommit.channel_id == channel.id,
+                ChannelTreeKemCommit.epoch >= since_epoch,
+            )
+            .order_by(ChannelTreeKemCommit.epoch.asc())
+            .limit(limit)
+        )
+    ).scalars().all()
+    return TreeKemCommitsResponse(
+        channel_id=channel.id,
+        commits=[
+            TreeKemCommitPublic(
+                channel_id=row.channel_id,
+                epoch=row.epoch,
+                sender_device_id=row.sender_device_id,
+                leaf_count=row.leaf_count,
+                commit_json=dict(row.commit_json),
+                commit_sig=b64_encode(row.commit_sig),
+                created_at=row.created_at,
+            )
+            for row in rows
+        ],
+    )
