@@ -41,6 +41,7 @@ from campfire_server.db.models import (
     ChannelKeyEpoch,
     ChannelMember,
     CommunityMigrationCert,
+    DmThread,
     FederatedGuestGrant,
     FederatedPeer,
     FederationDmOutbox,
@@ -1203,6 +1204,14 @@ async def create_keeper_snapshot(
         candidates: list[tuple[str, str, dict[str, Any]]] = []
 
         # 1. Channels (ALWAYS redact private/DM plaintext names to opaque labels).
+        dm_threads_by_id = {
+            d.id: d for d in (await db.execute(select(DmThread))).scalars().all()
+        }
+        dod_dm_ids = {
+            cid
+            for cid, d in dm_threads_by_id.items()
+            if d.retention_mode == "delete_on_delivery"
+        }
         channels = (
             await db.execute(select(Channel).order_by(Channel.created_at.asc(), Channel.id.asc()))
         ).scalars().all()
@@ -1212,32 +1221,29 @@ async def create_keeper_snapshot(
                 if ch.is_private or ch.type == "dm"
                 else ch.name
             )
-            candidates.append(
-                (
-                    "channel_state",
-                    str(ch.id),
-                    {
-                        "id": str(ch.id),
-                        "name": safe_name,
-                        "name_ciphertext": b64_encode(ch.name_ciphertext)
-                        if ch.name_ciphertext is not None
-                        else None,
-                        "type": ch.type,
-                        "position": int(ch.position),
-                        "is_private": bool(ch.is_private),
-                        "is_archived": bool(ch.is_archived),
-                        "is_listed": bool(ch.is_listed),
-                        "federation_access": ch.federation_access,
-                        "current_key_epoch": int(ch.current_key_epoch),
-                        "theme_tag": ch.theme_tag,
-                        "scene_id": ch.scene_id,
-                        "scene_source": ch.scene_source,
-                        "scene_sha384": ch.scene_sha384,
-                        "max_occupants": int(ch.max_occupants),
-                        "disappearing_ttl_seconds": ch.disappearing_ttl_seconds,
-                    },
-                )
-            )
+            ch_payload: dict[str, Any] = {
+                "id": str(ch.id),
+                "name": safe_name,
+                "name_ciphertext": b64_encode(ch.name_ciphertext)
+                if ch.name_ciphertext is not None
+                else None,
+                "type": ch.type,
+                "position": int(ch.position),
+                "is_private": bool(ch.is_private),
+                "is_archived": bool(ch.is_archived),
+                "is_listed": bool(ch.is_listed),
+                "federation_access": ch.federation_access,
+                "current_key_epoch": int(ch.current_key_epoch),
+                "theme_tag": ch.theme_tag,
+                "scene_id": ch.scene_id,
+                "scene_source": ch.scene_source,
+                "scene_sha384": ch.scene_sha384,
+                "max_occupants": int(ch.max_occupants),
+                "disappearing_ttl_seconds": ch.disappearing_ttl_seconds,
+            }
+            if ch.type == "dm" and ch.id in dm_threads_by_id:
+                ch_payload["is_group"] = bool(dm_threads_by_id[ch.id].is_group)
+            candidates.append(("channel_state", str(ch.id), ch_payload))
 
         # 2. Active identity keys (public PQ keys + ciphertext device labels only).
         id_keys = (
@@ -1303,10 +1309,15 @@ async def create_keeper_snapshot(
             )
 
         # 4. Messages: ciphertext-only for active rows, tombstones for deleted/expired rows.
+        # Strictly exclude delete_on_delivery / queued messages from Hearth Keeper snapshots.
+        excluded_msg_ids: set[UUID] = set()
         messages = (
             await db.execute(select(Message).order_by(Message.created_at.asc(), Message.id.asc()))
         ).scalars().all()
         for msg in messages:
+            if msg.channel_id in dod_dm_ids or msg.queue_expires_at is not None:
+                excluded_msg_ids.add(msg.id)
+                continue
             is_expired = msg.expires_at is not None and ensure_utc(msg.expires_at) <= now
             if msg.deleted_at is not None or is_expired:
                 candidates.append(
@@ -1338,7 +1349,9 @@ async def create_keeper_snapshot(
                             "message_type": msg.message_type,
                             "nonce": b64_encode(msg.nonce),
                             "ciphertext": b64_encode(msg.ciphertext),
-                            "sender_sig": b64_encode(msg.sender_sig),
+                            "sender_sig": b64_encode(msg.sender_sig)
+                            if msg.sender_sig is not None
+                            else None,
                             "chain_index": msg.chain_index,
                             "ratchet_header_json": msg.ratchet_header_json,
                             "expires_at": _iso_or_none(msg.expires_at),
@@ -1355,6 +1368,10 @@ async def create_keeper_snapshot(
             )
         ).scalars().all()
         for att in attachments:
+            if att.channel_id in dod_dm_ids or (
+                att.message_id is not None and att.message_id in excluded_msg_ids
+            ):
+                continue
             blob_sha384: str | None = None
             safe_path = resolve_safe_upload_path(cfg.uploads_dir, att.storage_uuid_path)
             if safe_path is not None and safe_path.is_file():
@@ -1385,6 +1402,8 @@ async def create_keeper_snapshot(
         ).scalars().all():
             options_by_poll.setdefault(opt.poll_id, []).append(opt)
         for poll in polls:
+            if poll.channel_id in dod_dm_ids or poll.message_id in excluded_msg_ids:
+                continue
             opts_payload = [
                 {
                     "id": str(opt.id),
@@ -1862,8 +1881,11 @@ async def repitch_community(
             latest_by_type.setdefault(entry.entry_type, {})[entry.entity_id] = entry.payload_json
 
         # Channels first.
+        restored_channel_is_group: dict[UUID, bool] = {}
         for pjson in latest_by_type.get("channel_state", {}).values():
             cid = UUID(str(pjson["id"]))
+            if isinstance(pjson.get("is_group"), bool):
+                restored_channel_is_group[cid] = pjson["is_group"]
             if await db.get(Channel, cid) is not None:
                 continue
             name_ct_raw = pjson.get("name_ciphertext")
@@ -1978,8 +2000,48 @@ async def repitch_community(
             if await db.get(Message, mid) is not None:
                 continue
             ch_id = UUID(str(pjson["channel_id"]))
-            if await db.get(Channel, ch_id) is None:
+            ch_row = await db.get(Channel, ch_id)
+            if ch_row is None:
                 continue
+            msg_type = str(pjson.get("message_type", "default"))
+            raw_sig = pjson.get("sender_sig")
+            if raw_sig is None:
+                dm_row = await db.get(DmThread, ch_id)
+                is_one_to_one_dm = (
+                    ch_row.type == "dm"
+                    and msg_type == "default"
+                    and (
+                        (dm_row is not None and dm_row.is_group is False)
+                        or (
+                            dm_row is None
+                            and restored_channel_is_group.get(ch_id) is False
+                        )
+                    )
+                )
+                if not is_one_to_one_dm:
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                        detail="sender_sig is required outside 1:1 direct messages",
+                    )
+                restored_sig: bytes | None = None
+            else:
+                if not isinstance(raw_sig, str) or not raw_sig.strip():
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                        detail="sender_sig must be a valid non-empty base64 hybrid signature",
+                    )
+                try:
+                    restored_sig = base64.b64decode(raw_sig, validate=True)
+                except ValueError as exc:
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                        detail="Invalid base64 encoding for sender_sig",
+                    ) from exc
+                if len(restored_sig) != HYBRID_SIG_LEN:
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                        detail=f"sender_sig must decode to exactly {HYBRID_SIG_LEN} bytes",
+                    )
             author_id = UUID(str(pjson["author_id"]))
             await _ensure_restored_stub_user(db, author_id, home_domain)
             reply_raw = pjson.get("reply_to_id")
@@ -1991,10 +2053,10 @@ async def repitch_community(
                     sender_device_id=UUID(str(pjson["sender_device_id"])),
                     epoch=int(pjson["epoch"]),
                     reply_to_id=UUID(str(reply_raw)) if reply_raw else None,
-                    message_type=str(pjson.get("message_type", "default")),
+                    message_type=msg_type,
                     nonce=base64.b64decode(pjson["nonce"], validate=True),
                     ciphertext=base64.b64decode(pjson["ciphertext"], validate=True),
-                    sender_sig=base64.b64decode(pjson["sender_sig"], validate=True),
+                    sender_sig=restored_sig,
                     chain_index=pjson.get("chain_index"),
                     ratchet_header_json=pjson.get("ratchet_header_json"),
                     expires_at=exp_dt,

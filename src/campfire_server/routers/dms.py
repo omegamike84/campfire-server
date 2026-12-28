@@ -132,6 +132,7 @@ class DmThreadPublic(BaseModel):
     participants: list[DmPeerSummary] = Field(default_factory=list)
     current_key_epoch: int
     disappearing_ttl_seconds: int | None = None
+    retention_mode: str = "archive"
     unread_count: int = 0
     muted: bool = False
     last_message_at: datetime | None = None
@@ -297,6 +298,7 @@ async def _load_dm_summaries_for_users(
         if channel.disappearing_ttl_seconds is not None
         else dm_thread.disappearing_ttl_seconds
     )
+    retention_mode = dm_thread.retention_mode or "archive"
     is_group = bool(dm_thread.is_group)
     owner_id = dm_thread.owner_id
     name_ct_b64 = (
@@ -332,6 +334,7 @@ async def _load_dm_summaries_for_users(
             participants=participants,
             current_key_epoch=current_epoch,
             disappearing_ttl_seconds=disappearing_ttl_seconds,
+            retention_mode=retention_mode,
             unread_count=compute_unread_count(channel_seq, rs),
             muted=rs.muted if rs is not None else False,
             last_message_at=last_msg_at,
@@ -371,6 +374,7 @@ async def list_dms(
                 Channel.created_at,
                 Channel.disappearing_ttl_seconds,
                 DmThread.disappearing_ttl_seconds,
+                DmThread.retention_mode,
             )
             .join(DmParticipant, DmParticipant.dm_thread_id == DmThread.id)
             .join(Channel, Channel.id == DmThread.id)
@@ -439,6 +443,7 @@ async def list_dms(
             created_at,
             ch_ttl,
             dm_ttl,
+            dm_retention_mode,
         ) = meta_by_dm[dm_id]
         member_users = members_by_dm.get(dm_id, [])
         other_users = [u for u in member_users if u.id != auth.user.id]
@@ -467,6 +472,7 @@ async def list_dms(
             participants=participants,
             current_key_epoch=int(epoch),
             disappearing_ttl_seconds=ch_ttl if ch_ttl is not None else dm_ttl,
+            retention_mode=dm_retention_mode or "archive",
             unread_count=compute_unread_count(int(last_seq), rs),
             muted=rs.muted if rs is not None else False,
             last_message_at=last_msg_at,

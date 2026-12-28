@@ -17,7 +17,7 @@ import logging
 from collections import defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated, Any, Final
+from typing import Annotated, Any, Final, Literal
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
@@ -28,6 +28,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from campfire_server.db.models import (
     Attachment,
     Channel,
+    DmDeliveryReceipt,
     DmParticipant,
     DmThread,
     Friendship,
@@ -38,9 +39,14 @@ from campfire_server.db.models import (
     UserIdentityKey,
     UserOneTimePrekey,
     UserPrekeyBundle,
+    effective_username,
 )
 from campfire_server.federation.crypto import verify_s2s_request
-from campfire_server.federation.service import check_dm_domain_allowed
+from campfire_server.federation.service import (
+    check_dm_domain_allowed,
+    enqueue_federation_outbox,
+    flush_federation_outbox,
+)
 from campfire_server.pqc import (
     HYBRID_SIG_LEN,
     MLKEM768_PUB_LEN,
@@ -151,8 +157,11 @@ class PrekeyBundlesResponse(BaseModel):
     bundles: list[DevicePrekeyBundlePublic]
 
 
+RetentionMode = Literal["archive", "disappearing", "delete_on_delivery"]
+
+
 class RetentionUpdateRequest(BaseModel):
-    """Update disappearing message TTL (``None`` disables, or ``300..2592000`` seconds)."""
+    """Update disappearing TTL or DM retention mode (archive/disappearing/delete_on_delivery)."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -162,7 +171,8 @@ class RetentionUpdateRequest(BaseModel):
             Field(ge=MIN_DISAPPEARING_TTL_SECONDS, le=MAX_DISAPPEARING_TTL_SECONDS),
         ]
         | None
-    )
+    ) = None
+    retention_mode: RetentionMode | None = None
 
 
 class RetentionUpdateResponse(BaseModel):
@@ -170,6 +180,24 @@ class RetentionUpdateResponse(BaseModel):
 
     channel_id: str
     disappearing_ttl_seconds: int | None
+    retention_mode: RetentionMode = "archive"
+
+
+class DmAckRequest(BaseModel):
+    """Acknowledge receipt of ``delete_on_delivery`` messages on a caller device."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    device_id: UUID
+    message_ids: Annotated[list[UUID], Field(min_length=1, max_length=100)]
+
+
+class DmAckResponse(BaseModel):
+    """Summary returned after acknowledging queued DM messages."""
+
+    dm_id: str
+    acked_count: int
+    purged_message_ids: list[str]
 
 
 def _get_dialect_name(db: AsyncSession) -> str:
@@ -672,7 +700,27 @@ async def update_channel_retention(
             detail="Use /api/v1/dms/{dm_id}/retention for direct messages",
         )
 
-    channel.disappearing_ttl_seconds = payload.disappearing_ttl_seconds
+    if payload.retention_mode == "delete_on_delivery":
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="delete_on_delivery retention mode is only supported for 1:1 DMs",
+        )
+    effective_mode: RetentionMode = (
+        payload.retention_mode
+        if payload.retention_mode is not None
+        else ("disappearing" if payload.disappearing_ttl_seconds is not None else "archive")
+    )
+    if effective_mode == "disappearing":
+        if payload.disappearing_ttl_seconds is None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="disappearing_ttl_seconds is required when retention_mode is 'disappearing'",
+            )
+        new_ttl: int | None = payload.disappearing_ttl_seconds
+    else:
+        new_ttl = None
+
+    channel.disappearing_ttl_seconds = new_ttl
     member_ids = await get_channel_member_ids(db, channel)
     await db.commit()
     await db.close()
@@ -685,13 +733,15 @@ async def update_channel_retention(
             "retention_updated",
             {
                 "channel_id": str(channel_id),
-                "disappearing_ttl_seconds": payload.disappearing_ttl_seconds,
+                "disappearing_ttl_seconds": new_ttl,
+                "retention_mode": effective_mode,
                 "actor_user_id": str(auth.user.id),
             },
         )
     return RetentionUpdateResponse(
         channel_id=str(channel_id),
-        disappearing_ttl_seconds=payload.disappearing_ttl_seconds,
+        disappearing_ttl_seconds=new_ttl,
+        retention_mode=effective_mode,
     )
 
 
@@ -724,8 +774,31 @@ async def update_dm_retention(
         )
     await ensure_dm_not_blocked(db, channel, auth.user.id)
 
-    dm_thread.disappearing_ttl_seconds = payload.disappearing_ttl_seconds
-    channel.disappearing_ttl_seconds = payload.disappearing_ttl_seconds
+    effective_mode: RetentionMode = (
+        payload.retention_mode
+        if payload.retention_mode is not None
+        else ("disappearing" if payload.disappearing_ttl_seconds is not None else "archive")
+    )
+    if effective_mode == "delete_on_delivery":
+        if dm_thread.is_group:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="Group DMs do not support delete_on_delivery retention mode",
+            )
+        new_ttl = None
+    elif effective_mode == "disappearing":
+        if payload.disappearing_ttl_seconds is None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="disappearing_ttl_seconds is required when retention_mode is 'disappearing'",
+            )
+        new_ttl = payload.disappearing_ttl_seconds
+    else:
+        new_ttl = None
+
+    dm_thread.retention_mode = effective_mode
+    dm_thread.disappearing_ttl_seconds = new_ttl
+    channel.disappearing_ttl_seconds = new_ttl
     member_ids = set(
         (
             await db.execute(
@@ -746,13 +819,369 @@ async def update_dm_retention(
             "retention_updated",
             {
                 "channel_id": str(dm_id),
-                "disappearing_ttl_seconds": payload.disappearing_ttl_seconds,
+                "disappearing_ttl_seconds": new_ttl,
+                "retention_mode": effective_mode,
                 "actor_user_id": str(auth.user.id),
             },
         )
     return RetentionUpdateResponse(
         channel_id=str(dm_id),
-        disappearing_ttl_seconds=payload.disappearing_ttl_seconds,
+        disappearing_ttl_seconds=new_ttl,
+        retention_mode=effective_mode,
+    )
+
+
+async def purge_messages_hard(
+    db: AsyncSession,
+    msg_ids: list[UUID],
+) -> tuple[list[str], dict[UUID, list[UUID]]]:
+    """Hard-delete ``msg_ids`` plus dependents; return blob paths and per-channel IDs."""
+    if not msg_ids:
+        return [], {}
+
+    msg_rows = (
+        await db.execute(select(Message.id, Message.channel_id).where(Message.id.in_(msg_ids)))
+    ).all()
+    if not msg_rows:
+        return [], {}
+    existing_ids = [row[0] for row in msg_rows]
+    per_channel_msgs: dict[UUID, list[UUID]] = defaultdict(list)
+    for mid, ch_id in msg_rows:
+        per_channel_msgs[ch_id].append(mid)
+
+    paths_to_unlink: list[str] = []
+    att_rows = (
+        await db.execute(
+            select(
+                Attachment.id,
+                Attachment.storage_uuid_path,
+                Attachment.preview_uuid_path,
+            ).where(Attachment.message_id.in_(existing_ids))
+        )
+    ).all()
+    for _att_id, storage_path, preview_path in att_rows:
+        if storage_path:
+            paths_to_unlink.append(storage_path)
+        if preview_path:
+            paths_to_unlink.append(preview_path)
+    if att_rows:
+        await db.execute(delete(Attachment).where(Attachment.message_id.in_(existing_ids)))
+
+    await db.execute(delete(Poll).where(Poll.message_id.in_(existing_ids)))
+    await db.execute(delete(MessageReaction).where(MessageReaction.message_id.in_(existing_ids)))
+    await db.execute(
+        delete(DmDeliveryReceipt).where(DmDeliveryReceipt.message_id.in_(existing_ids))
+    )
+    await db.execute(delete(Message).where(Message.id.in_(existing_ids)))
+    return paths_to_unlink, dict(per_channel_msgs)
+
+
+async def enqueue_remote_dm_acks(
+    db: AsyncSession,
+    *,
+    acking_user: User,
+    acks_by_channel_author: dict[tuple[UUID, UUID], list[UUID]],
+) -> list[UUID]:
+    """Enqueue signed S2S ``/api/v1/federation/dm/ack`` payloads for cleared remote DMs."""
+    if not acks_by_channel_author:
+        return []
+    author_ids = {author_id for _, author_id in acks_by_channel_author}
+    authors = (
+        await db.execute(select(User).where(User.id.in_(author_ids)))
+    ).scalars().all()
+    authors_by_id = {u.id: u for u in authors}
+
+    outbox_ids: list[UUID] = []
+    for (dm_id, author_id), msg_ids in acks_by_channel_author.items():
+        author = authors_by_id.get(author_id)
+        if author is None or not author.is_remote:
+            continue
+        ack_payload = {
+            "dm_id": str(dm_id),
+            "message_ids": [str(mid) for mid in msg_ids],
+            "from_username": acking_user.username.lower(),
+            "from_domain": acking_user.home_domain.lower(),
+            "to_username": effective_username(author).lower(),
+        }
+        outbox_row = await enqueue_federation_outbox(
+            db,
+            target_domain=author.home_domain.lower(),
+            endpoint_path="/api/v1/federation/dm/ack",
+            payload=ack_payload,
+        )
+        outbox_ids.append(outbox_row.id)
+    return outbox_ids
+
+
+async def clear_device_delivery_receipts(
+    db: AsyncSession,
+    app_state: Any,
+    device_id: UUID,
+    *,
+    revoking_user: User | None = None,
+) -> tuple[list[str], dict[UUID, list[UUID]], dict[UUID, set[UUID] | None], list[UUID]]:
+    """Remove pending ``DmDeliveryReceipt`` rows for ``device_id`` and purge cleared messages.
+
+    Must be called inside an open DB transaction before ``commit()``. The caller is
+    responsible for unlinking ``paths_to_unlink``, flushing ``outbox_ids``, and
+    broadcasting WS ``dm_server_purged`` events post-commit.
+    """
+    affected_rows = (
+        await db.execute(
+            select(DmDeliveryReceipt.message_id, DmDeliveryReceipt.user_id).where(
+                DmDeliveryReceipt.device_id == device_id
+            )
+        )
+    ).all()
+    if not affected_rows:
+        return [], {}, {}, []
+
+    affected_msg_ids = sorted({row[0] for row in affected_rows})
+    # Lock target Message rows in deterministic UUID order BEFORE deleting receipts
+    # to prevent PostgreSQL READ COMMITTED write-skew leaving orphaned 0-receipt rows.
+    queued_msgs = (
+        await db.execute(
+            select(Message)
+            .where(
+                Message.id.in_(affected_msg_ids),
+                Message.queue_expires_at.is_not(None),
+            )
+            .order_by(Message.id.asc())
+            .with_for_update()
+        )
+    ).scalars().all()
+
+    await db.execute(delete(DmDeliveryReceipt).where(DmDeliveryReceipt.device_id == device_id))
+    await db.flush()
+
+    if not queued_msgs:
+        return [], {}, {}, []
+
+    remaining_rows = (
+        await db.execute(
+            select(DmDeliveryReceipt.message_id, func.count())
+            .where(DmDeliveryReceipt.message_id.in_([m.id for m in queued_msgs]))
+            .group_by(DmDeliveryReceipt.message_id)
+        )
+    ).all()
+    remaining_by_msg = {mid: int(cnt) for mid, cnt in remaining_rows}
+
+    author_ids = {m.author_id for m in queued_msgs}
+    authors_by_id = {
+        u.id: u
+        for u in (await db.execute(select(User).where(User.id.in_(author_ids)))).scalars().all()
+    }
+
+    to_purge_ids: list[UUID] = []
+    remote_acks: dict[tuple[UUID, UUID], list[UUID]] = defaultdict(list)
+    for msg in queued_msgs:
+        if remaining_by_msg.get(msg.id, 0) > 0:
+            continue
+        author = authors_by_id.get(msg.author_id)
+        if (
+            revoking_user is not None
+            and msg.author_id != revoking_user.id
+            and author is not None
+            and author.is_remote
+        ):
+            remote_acks[(msg.channel_id, msg.author_id)].append(msg.id)
+        if not msg.remote_ack_pending:
+            to_purge_ids.append(msg.id)
+
+    outbox_ids: list[UUID] = []
+    if revoking_user is not None and remote_acks:
+        outbox_ids = await enqueue_remote_dm_acks(
+            db,
+            acking_user=revoking_user,
+            acks_by_channel_author=remote_acks,
+        )
+
+    channel_members_map: dict[UUID, set[UUID] | None] = {}
+    paths_to_unlink: list[str] = []
+    per_channel_purged: dict[UUID, list[UUID]] = {}
+    if to_purge_ids:
+        ws_hub: AppWsHub | None = getattr(app_state, "ws_hub", None)
+        if ws_hub is not None:
+            ch_ids = {m.channel_id for m in queued_msgs if m.id in set(to_purge_ids)}
+            for ch_id in ch_ids:
+                ch_row = await db.get(Channel, ch_id)
+                if ch_row is not None:
+                    channel_members_map[ch_id] = await get_channel_member_ids(db, ch_row)
+        paths_to_unlink, per_channel_purged = await purge_messages_hard(db, to_purge_ids)
+
+    return paths_to_unlink, per_channel_purged, channel_members_map, outbox_ids
+
+
+@router.post(
+    "/api/v1/dms/{dm_id}/acks",
+    response_model=DmAckResponse,
+)
+async def ack_dm_messages(
+    dm_id: UUID,
+    payload: DmAckRequest,
+    request: Request,
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> DmAckResponse:
+    """Acknowledge receipt of queued 1:1 DM messages on the caller's active device."""
+    check_rate_limit(
+        request,
+        "dm_ack",
+        limit=120,
+        window_seconds=60,
+        extra_key=str(auth.user.id),
+    )
+    ensure_not_guest(auth)
+    ensure_not_bot(auth)
+
+    if payload.device_id != auth.device_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="device_id must match the authenticated device",
+        )
+
+    await require_active_device(db, auth.user.id, payload.device_id)
+    dm_thread = await db.get(DmThread, dm_id)
+    channel = await db.get(Channel, dm_id)
+    if dm_thread is None or channel is None or channel.type != "dm":
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="DM thread not found",
+        )
+    participant = await db.get(DmParticipant, (dm_id, auth.user.id))
+    if participant is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Not a participant in this DM thread",
+        )
+    await ensure_dm_not_blocked(db, channel, auth.user.id)
+
+    unique_msg_ids = sorted(set(payload.message_ids))
+    # Lock Message rows in deterministic UUID order BEFORE deleting receipts
+    # to prevent PostgreSQL READ COMMITTED write-skew leaving orphaned 0-receipt rows.
+    channel_msg_rows = (
+        await db.execute(
+            select(Message)
+            .where(
+                Message.channel_id == dm_id,
+                Message.id.in_(unique_msg_ids),
+            )
+            .order_by(Message.id.asc())
+            .with_for_update()
+        )
+    ).scalars().all()
+    valid_msg_ids = [m.id for m in channel_msg_rows]
+
+    acked_count = 0
+    purged_ids: list[UUID] = []
+    paths_to_unlink: list[str] = []
+    outbox_ids: list[UUID] = []
+    member_ids: set[UUID] = set()
+
+    if valid_msg_ids:
+        del_res = await db.execute(
+            delete(DmDeliveryReceipt).where(
+                DmDeliveryReceipt.user_id == auth.user.id,
+                DmDeliveryReceipt.device_id == payload.device_id,
+                DmDeliveryReceipt.message_id.in_(valid_msg_ids),
+            )
+        )
+        acked_count = int(del_res.rowcount or 0)
+        await db.flush()
+
+        queued_msgs = [m for m in channel_msg_rows if m.queue_expires_at is not None]
+        if queued_msgs:
+            queued_ids = [m.id for m in queued_msgs]
+            remaining_rows = (
+                await db.execute(
+                    select(DmDeliveryReceipt.message_id, func.count())
+                    .where(DmDeliveryReceipt.message_id.in_(queued_ids))
+                    .group_by(DmDeliveryReceipt.message_id)
+                )
+            ).all()
+            remaining_by_msg = {mid: int(cnt) for mid, cnt in remaining_rows}
+
+            author_ids = {m.author_id for m in queued_msgs}
+            authors_by_id = {
+                u.id: u
+                for u in (
+                    await db.execute(select(User).where(User.id.in_(author_ids)))
+                ).scalars().all()
+            }
+
+            remote_acks: dict[tuple[UUID, UUID], list[UUID]] = defaultdict(list)
+            for msg in queued_msgs:
+                if remaining_by_msg.get(msg.id, 0) > 0:
+                    continue
+                author = authors_by_id.get(msg.author_id)
+                if (
+                    msg.author_id != auth.user.id
+                    and author is not None
+                    and author.is_remote
+                ):
+                    remote_acks[(dm_id, msg.author_id)].append(msg.id)
+                if not msg.remote_ack_pending:
+                    purged_ids.append(msg.id)
+
+            if remote_acks:
+                outbox_ids = await enqueue_remote_dm_acks(
+                    db,
+                    acking_user=auth.user,
+                    acks_by_channel_author=remote_acks,
+                )
+
+            if purged_ids:
+                member_ids = set(
+                    (
+                        await db.execute(
+                            select(DmParticipant.user_id).where(
+                                DmParticipant.dm_thread_id == dm_id
+                            )
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                paths_to_unlink, _ = await purge_messages_hard(db, purged_ids)
+
+    await db.commit()
+    await db.close()
+
+    cfg = getattr(request.app.state, "settings", None)
+    uploads_dir: Path | None = getattr(cfg, "uploads_dir", None)
+    if uploads_dir is not None:
+        for stored_path in paths_to_unlink:
+            await asyncio.to_thread(safe_unlink_upload, uploads_dir, stored_path)
+
+    if outbox_ids and getattr(request.app.state, "db_session_factory", None):
+        try:
+            await flush_federation_outbox(
+                request.app.state,
+                request.app.state.db_session_factory,
+                only_ids=set(outbox_ids),
+            )
+        except Exception as exc:
+            logger.debug(
+                "best-effort federated DM ACK flush deferred to retry sweep",
+                extra={"error": type(exc).__name__},
+            )
+
+    ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
+    if ws_hub is not None and purged_ids:
+        await ws_hub.broadcast_channel(
+            dm_id,
+            member_ids,
+            "dm_server_purged",
+            {
+                "channel_id": str(dm_id),
+                "message_ids": [str(mid) for mid in purged_ids],
+            },
+        )
+
+    return DmAckResponse(
+        dm_id=str(dm_id),
+        acked_count=acked_count,
+        purged_message_ids=[str(mid) for mid in purged_ids],
     )
 
 
@@ -764,7 +1193,12 @@ async def reap_expired_messages(
 ) -> dict[str, int]:
     """Hard-delete expired disappearing messages, unlink `.enc` blobs & notify WS."""
     if db_session_factory is None:
-        return {"messages_expired": 0, "channels_affected": 0, "blobs_unlinked": 0}
+        return {
+            "messages_expired": 0,
+            "queue_messages_purged": 0,
+            "channels_affected": 0,
+            "blobs_unlinked": 0,
+        }
 
     now = datetime.now(UTC)
     cfg = getattr(app_state, "settings", None)
@@ -772,9 +1206,11 @@ async def reap_expired_messages(
     ws_hub: AppWsHub | None = getattr(app_state, "ws_hub", None)
 
     total_expired = 0
+    total_queue_purged = 0
     total_blobs_unlinked = 0
     affected_channel_ids: set[UUID] = set()
 
+    # Pass 1: Disappearing messages (emits WS 'messages_expired').
     while True:
         paths_to_unlink: list[str] = []
         per_channel_msgs: dict[UUID, list[UUID]] = defaultdict(list)
@@ -798,33 +1234,13 @@ async def reap_expired_messages(
             for mid, ch_id in expired_rows:
                 per_channel_msgs[ch_id].append(mid)
 
-            # Resolve channel member lists before commit/broadcast.
             if ws_hub is not None:
                 for ch_id in per_channel_msgs:
                     ch_row = await db.get(Channel, ch_id)
                     if ch_row is not None:
                         channel_members_map[ch_id] = await get_channel_member_ids(db, ch_row)
 
-            att_rows = (
-                await db.execute(
-                    select(
-                        Attachment.id,
-                        Attachment.storage_uuid_path,
-                        Attachment.preview_uuid_path,
-                    ).where(Attachment.message_id.in_(msg_ids))
-                )
-            ).all()
-            for _att_id, storage_path, preview_path in att_rows:
-                if storage_path:
-                    paths_to_unlink.append(storage_path)
-                if preview_path:
-                    paths_to_unlink.append(preview_path)
-            if att_rows:
-                await db.execute(delete(Attachment).where(Attachment.message_id.in_(msg_ids)))
-
-            await db.execute(delete(Poll).where(Poll.message_id.in_(msg_ids)))
-            await db.execute(delete(MessageReaction).where(MessageReaction.message_id.in_(msg_ids)))
-            await db.execute(delete(Message).where(Message.id.in_(msg_ids)))
+            paths_to_unlink, _ = await purge_messages_hard(db, msg_ids)
             await db.commit()
 
         if uploads_dir is not None:
@@ -851,8 +1267,66 @@ async def reap_expired_messages(
         if len(expired_rows) < batch_size:
             break
 
+    # Pass 2: Expired delete-on-delivery queue rows (emits 'dm_server_purged', never expired).
+    while True:
+        paths_to_unlink = []
+        per_channel_msgs = defaultdict(list)
+        channel_members_map = {}
+
+        async with db_session_factory() as db:
+            queued_rows = (
+                await db.execute(
+                    select(Message.id, Message.channel_id)
+                    .where(
+                        Message.queue_expires_at.is_not(None),
+                        Message.queue_expires_at <= now,
+                    )
+                    .limit(batch_size)
+                )
+            ).all()
+            if not queued_rows:
+                break
+
+            q_msg_ids = [row[0] for row in queued_rows]
+            for mid, ch_id in queued_rows:
+                per_channel_msgs[ch_id].append(mid)
+
+            if ws_hub is not None:
+                for ch_id in per_channel_msgs:
+                    ch_row = await db.get(Channel, ch_id)
+                    if ch_row is not None:
+                        channel_members_map[ch_id] = await get_channel_member_ids(db, ch_row)
+
+            paths_to_unlink, _ = await purge_messages_hard(db, q_msg_ids)
+            await db.commit()
+
+        if uploads_dir is not None:
+            for stored_path in paths_to_unlink:
+                if await asyncio.to_thread(safe_unlink_upload, uploads_dir, stored_path):
+                    total_blobs_unlinked += 1
+
+        if ws_hub is not None:
+            for ch_id, mids in per_channel_msgs.items():
+                if ch_id not in channel_members_map:
+                    continue
+                await ws_hub.broadcast_channel(
+                    ch_id,
+                    channel_members_map[ch_id],
+                    "dm_server_purged",
+                    {
+                        "channel_id": str(ch_id),
+                        "message_ids": [str(mid) for mid in mids],
+                    },
+                )
+
+        total_queue_purged += len(q_msg_ids)
+        affected_channel_ids.update(per_channel_msgs.keys())
+        if len(queued_rows) < batch_size:
+            break
+
     return {
         "messages_expired": total_expired,
+        "queue_messages_purged": total_queue_purged,
         "channels_affected": len(affected_channel_ids),
         "blobs_unlinked": total_blobs_unlinked,
     }

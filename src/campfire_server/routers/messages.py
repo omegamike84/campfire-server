@@ -25,6 +25,7 @@ from campfire_server.db.models import (
     Channel,
     ChannelKeyEpoch,
     ChannelReadState,
+    DmDeliveryReceipt,
     DmParticipant,
     DmThread,
     Message,
@@ -140,7 +141,7 @@ class CreateMessageRequest(BaseModel):
     message_type: MessageType = "default"
     nonce: str
     ciphertext: str
-    sender_sig: str
+    sender_sig: str | None = None
     attachment_ids: list[UUID] = Field(
         default_factory=list,
         max_length=MAX_ATTACHMENTS_PER_MESSAGE,
@@ -158,7 +159,7 @@ class EditMessageRequest(BaseModel):
     epoch: Annotated[int, Field(ge=1)]
     nonce: str
     ciphertext: str
-    sender_sig: str
+    sender_sig: str | None = None
 
 
 class MessagePublic(BaseModel):
@@ -173,13 +174,14 @@ class MessagePublic(BaseModel):
     message_type: MessageType
     nonce: str
     ciphertext: str
-    sender_sig: str
+    sender_sig: str | None = None
     edited_at: datetime | None = None
     deleted_at: datetime | None = None
     created_at: datetime
     chain_index: int | None = None
     ratchet_header: dict[str, Any] | None = None
     expires_at: datetime | None = None
+    requires_delivery_ack: bool = False
     reactions: list[ReactionSummary] = Field(default_factory=list)
     poll: PollSummary | None = None
     attachments: list[AttachmentSummary] = Field(default_factory=list)
@@ -219,13 +221,14 @@ def _message_to_public(
         message_type=row.message_type,  # type: ignore[arg-type]
         nonce=b64_encode(row.nonce),
         ciphertext=b64_encode(row.ciphertext),
-        sender_sig=b64_encode(row.sender_sig),
+        sender_sig=b64_encode(row.sender_sig) if row.sender_sig is not None else None,
         edited_at=row.edited_at,
         deleted_at=row.deleted_at,
         created_at=row.created_at,
         chain_index=row.chain_index,
         ratchet_header=parsed_ratchet_header,
         expires_at=row.expires_at,
+        requires_delivery_ack=bool(row.queue_expires_at is not None),
         reactions=reactions if reactions is not None else [],
         poll=poll,
         attachments=attachments if attachments is not None else [],
@@ -396,6 +399,9 @@ async def post_message(
                 detail="reply_to_id does not reference a message in this channel",
             )
 
+    is_dm_channel = channel.type == "dm"
+    dm_row: DmThread | None = await db.get(DmThread, channel.id) if is_dm_channel else None
+
     nonce = decode_b64_bytes(
         payload.nonce, field_name="nonce", exact_len=AES256GCM_NONCE_LEN
     )
@@ -404,9 +410,6 @@ async def post_message(
         field_name="ciphertext",
         min_len=AES256GCM_TAG_LEN,
         max_len=_MAX_CIPHERTEXT_BYTES,
-    )
-    sender_sig = decode_b64_bytes(
-        payload.sender_sig, field_name="sender_sig", exact_len=HYBRID_SIG_LEN
     )
 
     ratchet_header_json: str | None = None
@@ -418,24 +421,40 @@ async def post_message(
                 detail="ratchet_header exceeds maximum serialized size (4096 bytes)",
             )
 
-    aad = build_message_aad(
-        str(channel.id),
-        str(payload.id),
-        str(auth.user.id),
-        payload.epoch,
-        str(payload.reply_to_id) if payload.reply_to_id is not None else None,
-    )
-    sig_payload = aad + b"|" + nonce + ciphertext
-    if not await sig_verify_async(
-        sender_key.ik_sig_pub,
-        sig_payload,
-        sender_sig,
-        domain_prefix=MSG_SIG_DOMAIN,
-    ):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid hybrid sender_sig signature over message envelope",
+    sender_sig: bytes | None = None
+    if payload.sender_sig is None:
+        if not (
+            is_dm_channel
+            and dm_row is not None
+            and dm_row.is_group is False
+            and payload.message_type == "default"
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="sender_sig is required outside 1:1 direct messages",
+            )
+    else:
+        sender_sig = decode_b64_bytes(
+            payload.sender_sig, field_name="sender_sig", exact_len=HYBRID_SIG_LEN
         )
+        aad = build_message_aad(
+            str(channel.id),
+            str(payload.id),
+            str(auth.user.id),
+            payload.epoch,
+            str(payload.reply_to_id) if payload.reply_to_id is not None else None,
+        )
+        sig_payload = aad + b"|" + nonce + ciphertext
+        if not await sig_verify_async(
+            sender_key.ik_sig_pub,
+            sig_payload,
+            sender_sig,
+            domain_prefix=MSG_SIG_DOMAIN,
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid hybrid sender_sig signature over message envelope",
+            )
 
     existing = await db.get(Message, payload.id)
     if existing is not None:
@@ -486,14 +505,23 @@ async def post_message(
             )
 
     now = datetime.now(UTC)
-    ttl_seconds = channel.disappearing_ttl_seconds
-    if ttl_seconds is None and channel.type == "dm":
-        dm_row = await db.get(DmThread, channel.id)
-        if dm_row is not None:
-            ttl_seconds = dm_row.disappearing_ttl_seconds
-    expires_at = (
-        now + timedelta(seconds=int(ttl_seconds)) if ttl_seconds is not None else None
+    is_delete_on_delivery = (
+        is_dm_channel
+        and dm_row is not None
+        and dm_row.is_group is False
+        and dm_row.retention_mode == "delete_on_delivery"
     )
+    if is_delete_on_delivery:
+        expires_at = None
+        queue_expires_at: datetime | None = now + timedelta(days=7)
+    else:
+        ttl_seconds = channel.disappearing_ttl_seconds
+        if ttl_seconds is None and dm_row is not None:
+            ttl_seconds = dm_row.disappearing_ttl_seconds
+        expires_at = (
+            now + timedelta(seconds=int(ttl_seconds)) if ttl_seconds is not None else None
+        )
+        queue_expires_at = None
     member_ids = await get_channel_member_ids(db, channel)
     excluded_ids = (
         room_state.excluded_user_ids(channel.id)
@@ -514,10 +542,12 @@ async def post_message(
         chain_index=payload.chain_index,
         ratchet_header_json=ratchet_header_json,
         expires_at=expires_at,
+        queue_expires_at=queue_expires_at,
+        remote_ack_pending=False,
         created_at=now,
     )
     db.add(msg)
-    if payload.attachment_ids:
+    if payload.attachment_ids or is_delete_on_delivery:
         try:
             await db.flush()
         except IntegrityError as exc:
@@ -526,6 +556,7 @@ async def post_message(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="Message ID already exists",
             ) from exc
+    if payload.attachment_ids:
         link_result = await db.execute(
             update(Attachment)
             .where(
@@ -542,6 +573,32 @@ async def post_message(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="One or more attachments are already linked to a message",
             )
+    if is_delete_on_delivery:
+        pending_device_rows = (
+            await db.execute(
+                select(UserIdentityKey.device_id, UserIdentityKey.user_id)
+                .join(User, User.id == UserIdentityKey.user_id)
+                .join(DmParticipant, DmParticipant.user_id == User.id)
+                .where(
+                    DmParticipant.dm_thread_id == channel.id,
+                    User.is_remote.is_(False),
+                    User.is_bot.is_(False),
+                    User.is_banned.is_(False),
+                    User.status == "active",
+                    UserIdentityKey.revoked_at.is_(None),
+                    UserIdentityKey.device_id != payload.sender_device_id,
+                )
+            )
+        ).all()
+        for dev_id, uid in pending_device_rows:
+            db.add(
+                DmDeliveryReceipt(
+                    message_id=msg.id,
+                    device_id=dev_id,
+                    user_id=uid,
+                    created_at=now,
+                )
+            )
     await _increment_unread_counts(
         db,
         channel,
@@ -550,7 +607,6 @@ async def post_message(
         now=now,
     )
     fed_outbox_id: UUID | None = None
-    is_dm_channel = channel.type == "dm"
     dm_push_target_ids: list[UUID] = []
     if is_dm_channel:
         dm_local_rows = (
@@ -604,7 +660,7 @@ async def post_message(
                 "message_type": msg.message_type,
                 "nonce": b64_encode(nonce),
                 "ciphertext": b64_encode(ciphertext),
-                "sender_sig": b64_encode(sender_sig),
+                "sender_sig": b64_encode(sender_sig) if sender_sig is not None else None,
                 "attachments": [
                     {
                         "attachment_id": str(a.attachment_id),
@@ -624,6 +680,9 @@ async def post_message(
                     for k in caller_keys
                 ],
             }
+            if is_delete_on_delivery:
+                msg.remote_ack_pending = True
+                fed_payload["request_delivery_ack"] = True
             if msg.chain_index is not None:
                 fed_payload["chain_index"] = msg.chain_index
             if payload.ratchet_header is not None:
@@ -682,6 +741,7 @@ async def post_message(
             "ciphertext": public_msg.ciphertext,
             "sender_sig": public_msg.sender_sig,
             "created_at": public_msg.created_at.isoformat(),
+            "requires_delivery_ack": public_msg.requires_delivery_ack,
             "attachments": [
                 {
                     "attachment_id": str(att.attachment_id),
@@ -1122,27 +1182,42 @@ async def edit_message(
         min_len=AES256GCM_TAG_LEN,
         max_len=_MAX_CIPHERTEXT_BYTES,
     )
-    sender_sig = decode_b64_bytes(
-        payload.sender_sig, field_name="sender_sig", exact_len=HYBRID_SIG_LEN
-    )
-
-    aad = build_message_edit_aad(
-        str(channel.id),
-        str(msg.id),
-        str(auth.user.id),
-        payload.epoch,
-    )
-    sig_payload = aad + b"|" + nonce + ciphertext
-    if not await sig_verify_async(
-        sender_key.ik_sig_pub,
-        sig_payload,
-        sender_sig,
-        domain_prefix=MSG_EDIT_SIG_DOMAIN,
-    ):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid hybrid sender_sig signature over message edit envelope",
+    sender_sig: bytes | None = None
+    if payload.sender_sig is None:
+        edit_dm_row = (
+            await db.get(DmThread, channel.id) if channel.type == "dm" else None
         )
+        if not (
+            channel.type == "dm"
+            and edit_dm_row is not None
+            and edit_dm_row.is_group is False
+            and msg.message_type == "default"
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="sender_sig is required outside 1:1 direct messages",
+            )
+    else:
+        sender_sig = decode_b64_bytes(
+            payload.sender_sig, field_name="sender_sig", exact_len=HYBRID_SIG_LEN
+        )
+        aad = build_message_edit_aad(
+            str(channel.id),
+            str(msg.id),
+            str(auth.user.id),
+            payload.epoch,
+        )
+        sig_payload = aad + b"|" + nonce + ciphertext
+        if not await sig_verify_async(
+            sender_key.ik_sig_pub,
+            sig_payload,
+            sender_sig,
+            domain_prefix=MSG_EDIT_SIG_DOMAIN,
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid hybrid sender_sig signature over message edit envelope",
+            )
 
     member_ids = await get_channel_member_ids(db, channel)
     msg.sender_device_id = payload.sender_device_id

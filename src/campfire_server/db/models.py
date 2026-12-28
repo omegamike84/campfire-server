@@ -613,6 +613,7 @@ class Message(Base):
             sqlite_where=text("deleted_at IS NULL"),
         ),
         Index("ix_messages_expires_at", "expires_at"),
+        Index("ix_messages_queue_expires_at", "queue_expires_at"),
     )
 
     id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
@@ -630,10 +631,16 @@ class Message(Base):
     )
     nonce: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
     ciphertext: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
-    sender_sig: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    sender_sig: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
     chain_index: Mapped[int | None] = mapped_column(Integer, nullable=True)
     ratchet_header_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    queue_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    remote_ack_pending: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
     edited_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
@@ -962,6 +969,14 @@ class DmThread(Base):
             "OR disappearing_ttl_seconds BETWEEN 300 AND 2592000",
             name="disappearing_ttl_seconds_bounds",
         ),
+        CheckConstraint(
+            "retention_mode IN ('archive', 'disappearing', 'delete_on_delivery')",
+            name="retention_mode_valid",
+        ),
+        CheckConstraint(
+            "is_group = false OR retention_mode != 'delete_on_delivery'",
+            name="group_no_delete_on_delivery",
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(
@@ -977,6 +992,9 @@ class DmThread(Base):
     name_ciphertext: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
     name_nonce: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
     disappearing_ttl_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    retention_mode: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="archive", server_default=text("'archive'")
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
     )
@@ -996,6 +1014,27 @@ class DmParticipant(Base):
     )
     peer_handle: Mapped[str | None] = mapped_column(String(320), nullable=True)
     joined_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+
+
+class DmDeliveryReceipt(Base):
+    """Per-device delivery tracking row for ``delete_on_delivery`` 1:1 DMs (Phase 16.5)."""
+
+    __tablename__ = "dm_delivery_receipts"
+    __table_args__ = (
+        Index("ix_dm_delivery_receipts_device_id", "device_id"),
+        Index("ix_dm_delivery_receipts_user_id", "user_id"),
+    )
+
+    message_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("messages.id", ondelete="CASCADE"), primary_key=True
+    )
+    device_id: Mapped[UUID] = mapped_column(_UUID, primary_key=True)
+    user_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
     )
 

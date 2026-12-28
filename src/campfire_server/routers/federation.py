@@ -10,11 +10,13 @@ Exposes:
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import json
 import logging
 import secrets
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
@@ -22,7 +24,7 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -34,6 +36,7 @@ from campfire_server.db.models import (
     ChannelKeyEnvelope,
     ChannelKeyEpoch,
     ChannelMember,
+    DmDeliveryReceipt,
     DmParticipant,
     DmThread,
     FederatedDomainRule,
@@ -1067,10 +1070,16 @@ async def s2s_deliver_dm(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Invalid UUID for reply_to_id",
             ) from exc
-    message_type: MessageType = (
-        body.get("message_type") if body.get("message_type") in ("default", "poll", "system")
-        else "default"
-    )
+    raw_msg_type = body.get("message_type")
+    if raw_msg_type is None:
+        message_type: MessageType = "default"
+    elif raw_msg_type in ("default", "poll", "system"):
+        message_type = raw_msg_type
+    else:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Invalid message_type; must be 'default', 'poll', or 'system'",
+        )
     nonce = decode_b64_bytes(
         _parse_required_str(body, "nonce"), field_name="nonce", exact_len=AES256GCM_NONCE_LEN
     )
@@ -1080,9 +1089,30 @@ async def s2s_deliver_dm(
         min_len=AES256GCM_TAG_LEN,
         max_len=_MAX_CIPHERTEXT_BYTES,
     )
-    sender_sig = decode_b64_bytes(
-        _parse_required_str(body, "sender_sig"), field_name="sender_sig", exact_len=HYBRID_SIG_LEN
-    )
+    raw_sender_sig = body.get("sender_sig")
+    sender_sig: bytes | None = None
+    if raw_sender_sig is None:
+        if message_type != "default":
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="sender_sig is required outside 1:1 default direct messages",
+            )
+    else:
+        if not isinstance(raw_sender_sig, str) or not raw_sender_sig.strip():
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid string for field 'sender_sig'",
+            )
+        sender_sig = decode_b64_bytes(
+            raw_sender_sig, field_name="sender_sig", exact_len=HYBRID_SIG_LEN
+        )
+
+    raw_req_ack = body.get("request_delivery_ack", False)
+    if not isinstance(raw_req_ack, bool):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="request_delivery_ack must be a boolean",
+        )
 
     chain_index: int | None = None
     if body.get("chain_index") is not None:
@@ -1147,23 +1177,24 @@ async def s2s_deliver_dm(
             detail="Unknown or revoked remote sender device",
         )
 
-    aad = build_message_aad(
-        str(expected_dm_id),
-        str(msg_id),
-        str(author.id),
-        epoch,
-        str(reply_to_id) if reply_to_id is not None else None,
-    )
-    if not await sig_verify_async(
-        sender_key.ik_sig_pub,
-        aad + b"|" + nonce + ciphertext,
-        sender_sig,
-        domain_prefix=MSG_SIG_DOMAIN,
-    ):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid hybrid sender_sig over federated DM message",
+    if sender_sig is not None:
+        aad = build_message_aad(
+            str(expected_dm_id),
+            str(msg_id),
+            str(author.id),
+            epoch,
+            str(reply_to_id) if reply_to_id is not None else None,
         )
+        if not await sig_verify_async(
+            sender_key.ik_sig_pub,
+            aad + b"|" + nonce + ciphertext,
+            sender_sig,
+            domain_prefix=MSG_SIG_DOMAIN,
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid hybrid sender_sig over federated DM message",
+            )
 
     # Validate optional federated attachment metadata (zero filename, MIME, or file keys).
     raw_attachments = body.get("attachments")
@@ -1209,6 +1240,12 @@ async def s2s_deliver_dm(
             validated_attachments.append((att_id, att_size, has_preview))
 
     channel, newly_created_dm = await _ensure_dm_channel()
+    dm_row = await db.get(DmThread, channel.id)
+    if sender_sig is None and (dm_row is None or dm_row.is_group):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="sender_sig is required outside 1:1 direct messages",
+        )
     if epoch > channel.current_key_epoch:
         channel.current_key_epoch = epoch
     if await db.get(ChannelKeyEpoch, (expected_dm_id, epoch)) is None:
@@ -1223,14 +1260,22 @@ async def s2s_deliver_dm(
         await db.flush()
 
     now = datetime.now(UTC)
-    ttl_seconds = channel.disappearing_ttl_seconds
-    if ttl_seconds is None:
-        dm_row = await db.get(DmThread, channel.id)
-        if dm_row is not None:
-            ttl_seconds = dm_row.disappearing_ttl_seconds
-    expires_at = (
-        now + timedelta(seconds=int(ttl_seconds)) if ttl_seconds is not None else None
+    is_queue_delivery = raw_req_ack is True or (
+        dm_row is not None
+        and not dm_row.is_group
+        and dm_row.retention_mode == "delete_on_delivery"
     )
+    if is_queue_delivery:
+        expires_at = None
+        queue_expires_at: datetime | None = now + timedelta(days=7)
+    else:
+        ttl_seconds = channel.disappearing_ttl_seconds
+        if ttl_seconds is None and dm_row is not None:
+            ttl_seconds = dm_row.disappearing_ttl_seconds
+        expires_at = (
+            now + timedelta(seconds=int(ttl_seconds)) if ttl_seconds is not None else None
+        )
+        queue_expires_at = None
 
     msg = Message(
         id=msg_id,
@@ -1246,6 +1291,8 @@ async def s2s_deliver_dm(
         chain_index=chain_index,
         ratchet_header_json=ratchet_header_json,
         expires_at=expires_at,
+        queue_expires_at=queue_expires_at,
+        remote_ack_pending=False,
         created_at=now,
     )
     db.add(msg)
@@ -1254,6 +1301,28 @@ async def s2s_deliver_dm(
     except IntegrityError:
         await db.rollback()
         return {"ok": True, "duplicate": True, "id": str(msg_id)}
+
+    if is_queue_delivery:
+        recipient_dev_ids = (
+            await db.execute(
+                select(UserIdentityKey.device_id)
+                .join(User, User.id == UserIdentityKey.user_id)
+                .where(
+                    UserIdentityKey.user_id == recipient.id,
+                    UserIdentityKey.revoked_at.is_(None),
+                    User.is_bot.is_(False),
+                )
+            )
+        ).scalars().all()
+        for dev_id in recipient_dev_ids:
+            db.add(
+                DmDeliveryReceipt(
+                    message_id=msg.id,
+                    device_id=dev_id,
+                    user_id=recipient.id,
+                    created_at=now,
+                )
+            )
 
     ws_attachments: list[dict[str, Any]] = []
     for att_id, att_size, has_preview in validated_attachments:
@@ -1310,8 +1379,9 @@ async def s2s_deliver_dm(
         "message_type": msg.message_type,
         "nonce": b64_encode(msg.nonce),
         "ciphertext": b64_encode(msg.ciphertext),
-        "sender_sig": b64_encode(msg.sender_sig),
+        "sender_sig": b64_encode(msg.sender_sig) if msg.sender_sig is not None else None,
         "created_at": msg.created_at.isoformat(),
+        "requires_delivery_ack": bool(msg.queue_expires_at is not None),
         "attachments": ws_attachments,
     }
     if msg.chain_index is not None:
@@ -1338,6 +1408,187 @@ async def s2s_deliver_dm(
         await ws_hub.send_to_user(recipient_id, "message_created", ws_payload)
 
     return {"ok": True, "duplicate": False, "id": str(msg_id), "dm_id": str(expected_dm_id)}
+
+
+@router.post("/api/v1/federation/dm/ack")
+async def s2s_ack_dm(
+    request: Request,
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> dict[str, Any]:
+    """Receive a signed S2S delivery ACK for ``delete_on_delivery`` 1:1 DM messages."""
+    from campfire_server.routers.attachments import safe_unlink_upload
+    from campfire_server.routers.ratchet_prekeys import purge_messages_hard
+
+    verified = await verify_s2s_request(request, db, require_peered=False)
+    try:
+        body = json.loads(verified.raw_body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid JSON payload",
+        ) from exc
+    if not isinstance(body, dict):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Payload must be a JSON object",
+        )
+
+    dm_id = _parse_required_uuid(body, "dm_id")
+    from_username = _parse_required_str(body, "from_username").strip().lower()
+    from_domain = _parse_required_str(body, "from_domain").strip().lower()
+    to_username = _parse_required_str(body, "to_username").strip().lower()
+    raw_msg_ids = body.get("message_ids")
+    if not isinstance(raw_msg_ids, list) or not (1 <= len(raw_msg_ids) <= 100):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="message_ids must be a non-empty list of at most 100 UUIDs",
+        )
+    unique_msg_ids: list[UUID] = []
+    seen_ids: set[UUID] = set()
+    for raw_id in raw_msg_ids:
+        if not isinstance(raw_id, str):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Each entry in message_ids must be a UUID string",
+            )
+        try:
+            parsed_id = UUID(raw_id)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid UUID in message_ids",
+            ) from exc
+        if parsed_id not in seen_ids:
+            seen_ids.add(parsed_id)
+            unique_msg_ids.append(parsed_id)
+
+    if from_domain != verified.origin_domain:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="from_domain must match signed X-Campfire-Origin-Domain",
+        )
+    allowed, reason = await check_dm_domain_allowed(db, from_domain)
+    if not allowed:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=reason or "federation_denied",
+        )
+
+    cfg: Settings = request.app.state.settings
+    local_domain = cfg.home_domain.strip().lower()
+    local_author = (
+        await db.execute(
+            select(User).where(
+                User.username == to_username,
+                User.is_remote.is_(False),
+                User.is_bot.is_(False),
+                User.status == "active",
+                User.is_banned.is_(False),
+            )
+        )
+    ).scalar_one_or_none()
+    if local_author is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Local DM user not found",
+        )
+
+    from_handle = f"{from_username}@{from_domain}"
+    local_handle = format_handle(local_author.username, local_domain)
+    expected_dm_id = make_federated_dm_id(from_handle, local_handle)
+    if dm_id != expected_dm_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Federated dm_id does not match signed peer pair",
+        )
+
+    remote_peer = (
+        await db.execute(
+            select(User).where(
+                User.is_remote.is_(True),
+                User.remote_username == from_username,
+                User.home_domain == from_domain,
+            )
+        )
+    ).scalar_one_or_none()
+    if remote_peer is None or remote_peer.is_banned or remote_peer.status != "active":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Unknown or inactive remote DM peer",
+        )
+
+    dm_thread = await db.get(DmThread, dm_id)
+    if dm_thread is None or dm_thread.is_group:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="1:1 DM thread not found",
+        )
+    local_part = await db.get(DmParticipant, (dm_id, local_author.id))
+    remote_part = await db.get(DmParticipant, (dm_id, remote_peer.id))
+    if local_part is None or remote_part is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Peer is not an active participant in this DM thread",
+        )
+
+    sorted_msg_ids = sorted(unique_msg_ids)
+    # Lock Message rows in deterministic UUID order BEFORE clearing remote_ack_pending
+    # to prevent PostgreSQL READ COMMITTED write-skew leaving orphaned 0-receipt rows.
+    pending_msgs = (
+        await db.execute(
+            select(Message)
+            .where(
+                Message.channel_id == dm_id,
+                Message.id.in_(sorted_msg_ids),
+                Message.author_id == local_author.id,
+                Message.remote_ack_pending.is_(True),
+            )
+            .order_by(Message.id.asc())
+            .with_for_update()
+        )
+    ).scalars().all()
+
+    purged_ids: list[UUID] = []
+    paths_to_unlink: list[str] = []
+    if pending_msgs:
+        for msg in pending_msgs:
+            msg.remote_ack_pending = False
+        await db.flush()
+
+        candidate_ids = [m.id for m in pending_msgs]
+        remaining_rows = (
+            await db.execute(
+                select(DmDeliveryReceipt.message_id, func.count())
+                .where(DmDeliveryReceipt.message_id.in_(candidate_ids))
+                .group_by(DmDeliveryReceipt.message_id)
+            )
+        ).all()
+        remaining_by_msg = {mid: int(cnt) for mid, cnt in remaining_rows}
+        purged_ids = [mid for mid in candidate_ids if remaining_by_msg.get(mid, 0) == 0]
+        if purged_ids:
+            paths_to_unlink, _ = await purge_messages_hard(db, purged_ids)
+
+    await db.commit()
+    await db.close()
+
+    uploads_dir: Path | None = getattr(cfg, "uploads_dir", None)
+    if uploads_dir is not None and paths_to_unlink:
+        for stored_path in paths_to_unlink:
+            await asyncio.to_thread(safe_unlink_upload, uploads_dir, stored_path)
+
+    ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
+    if ws_hub is not None and purged_ids:
+        await ws_hub.broadcast_channel(
+            dm_id,
+            {local_author.id, remote_peer.id},
+            "dm_server_purged",
+            {
+                "channel_id": str(dm_id),
+                "message_ids": [str(mid) for mid in purged_ids],
+            },
+        )
+
+    return {"ok": True, "purged_message_ids": [str(mid) for mid in purged_ids]}
 
 
 async def _serve_federated_dm_attachment(

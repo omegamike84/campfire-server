@@ -309,7 +309,7 @@ def test_alembic_0027_upgrade_downgrade_head(tmp_path: Path) -> None:
     cfg.set_main_option("sqlalchemy.url", f"sqlite:///{db_file}")
 
     script = ScriptDirectory.from_config(cfg)
-    assert script.get_heads() == ["0028_phase16_merkle_treekem_scale"]
+    assert script.get_heads() == ["0029_phase165_deniable_dm_queue"]
 
     command.upgrade(cfg, "head")
     eng = create_engine(f"sqlite:///{db_file}")

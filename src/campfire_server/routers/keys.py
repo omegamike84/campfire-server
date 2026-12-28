@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import logging
 from datetime import UTC, datetime
+from pathlib import Path
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
@@ -25,7 +28,11 @@ from campfire_server.db.models import (
     UserIdentityKey,
     effective_username,
 )
-from campfire_server.federation.service import can_guest_access_channel, get_active_guest_grant
+from campfire_server.federation.service import (
+    can_guest_access_channel,
+    flush_federation_outbox,
+    get_active_guest_grant,
+)
 from campfire_server.pqc import (
     HYBRID_KEM_PUB_LEN,
     HYBRID_SIG_LEN,
@@ -33,6 +40,8 @@ from campfire_server.pqc import (
     sig_fingerprint_sha384,
     sig_verify_async,
 )
+from campfire_server.routers.attachments import safe_unlink_upload
+from campfire_server.routers.ratchet_prekeys import clear_device_delivery_receipts
 from campfire_server.routers.schemas import ChannelDeviceKeyPublic, DeviceKeyPublic
 from campfire_server.security.deps import (
     AuthContext,
@@ -54,6 +63,7 @@ from campfire_server.security.tokens import (
 )
 
 router = APIRouter(prefix="/api/v1", tags=["keys"])
+logger = logging.getLogger("campfire_server.routers.keys")
 
 _MAX_DEVICE_LABEL_BYTES = 4096
 MAX_ACTIVE_DEVICES_PER_USER = 32
@@ -323,14 +333,26 @@ async def _revoke_device_row(
             notes_encrypted=notes_enc,
         )
     )
+    (
+        paths_to_unlink,
+        per_channel_purged,
+        purged_channel_members,
+        ack_outbox_ids,
+    ) = await clear_device_delivery_receipts(
+        db,
+        request.app.state,
+        device_id,
+        revoking_user=target_user,
+    )
     await db.commit()
     invalidate_auth_cache(request, user_id=target_user_id, device_id=device_id)
 
     ws_hub = getattr(request.app.state, "ws_hub", None)
     channels_notified = 0
+    private_member_map: dict[UUID, set[str]] = {}
     if ws_hub is not None:
         private_ids = [ch.id for ch in channels if ch.is_private]
-        private_member_map: dict[UUID, set[str]] = {cid: set() for cid in private_ids}
+        private_member_map = {cid: set() for cid in private_ids}
         if private_ids:
             m_rows = (
                 await db.execute(
@@ -341,15 +363,46 @@ async def _revoke_device_row(
             ).all()
             for cid, uid in m_rows:
                 private_member_map[cid].add(str(uid).lower())
-        # Release DB connection back to pool before WS disconnects/broadcasts.
-        await db.close()
+    # Release DB connection back to pool before blob unlinks / outbox flush / WS broadcasts.
+    await db.close()
 
+    uploads_dir: Path | None = getattr(cfg, "uploads_dir", None)
+    if uploads_dir is not None and paths_to_unlink:
+        for stored_path in paths_to_unlink:
+            await asyncio.to_thread(safe_unlink_upload, uploads_dir, stored_path)
+
+    if ack_outbox_ids and getattr(request.app.state, "db_session_factory", None):
+        try:
+            await flush_federation_outbox(
+                request.app.state,
+                request.app.state.db_session_factory,
+                only_ids=set(ack_outbox_ids),
+            )
+        except Exception as exc:
+            logger.debug(
+                "best-effort federated DM ACK flush deferred on device revoke",
+                extra={"error": type(exc).__name__},
+            )
+
+    if ws_hub is not None:
         await ws_hub.disconnect_device(
             target_user_id,
             device_id,
             code=4401,
             reason="device_revoked",
         )
+        for ch_id, purged_mids in per_channel_purged.items():
+            if ch_id not in purged_channel_members:
+                continue
+            await ws_hub.broadcast_channel(
+                ch_id,
+                purged_channel_members[ch_id],
+                "dm_server_purged",
+                {
+                    "channel_id": str(ch_id),
+                    "message_ids": [str(mid) for mid in purged_mids],
+                },
+            )
         for ch in channels:
             member_ids: set[str] | None = (
                 private_member_map[ch.id] if ch.is_private else None

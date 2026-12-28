@@ -714,7 +714,10 @@ def create_app(
                         app.state,
                         app.state.db_session_factory,
                     )
-                    if reap_summary["messages_expired"] > 0:
+                    if (
+                        reap_summary["messages_expired"] > 0
+                        or reap_summary.get("queue_messages_purged", 0) > 0
+                    ):
                         logger.info("expired disappearing messages reaped", extra=reap_summary)
                 except asyncio.CancelledError:
                     raise
@@ -1024,6 +1027,9 @@ def create_app(
             "disappearing_messages",
             "immortal_quorum_v1",
             "hearth_keeper_v1",
+            "deniable_dm_v1",
+            "cf_pad_v1",
+            "dm_delete_on_delivery",
         ):
             if cap not in caps:
                 caps.append(cap)

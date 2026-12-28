@@ -1,10 +1,10 @@
-# Campfire Protocol Specification — v0.20 (Phase 16 — Merkle-Batch CEK Envelopes, PQ-TreeKEM v2 & Multi-Worker Scale)
+# Campfire Protocol Specification — v0.21 (Phase 16.5 — Signal-Grade 1:1 DM Privacy)
 
-> **Status:** Draft v0.20 (Phase 16: `pqc_merkle_batch_v1`, Hybrid PQ-TreeKEM v2 `mlkem768-mldsa65-aes256gcm-treekem-v2`, Pluggable Multi-Worker `scale_backend`)  
-> **Suite Version:** `mlkem768-mldsa65-aes256gcm-v1`  
+> **Status:** Draft v0.21 (Phase 16.5: `cf_pad_v1`, `deniable_dm_v1`, `dm_delete_on_delivery`)
+> **Suite Version:** `mlkem768-mldsa65-aes256gcm-v1`
 > **Transport Baseline:** TLS 1.3 with Post-Quantum Hybrid Key Exchange (`X25519MLKEM768`)
 
-This document defines the public wire contract between `campfire-server` and native clients (`campfire-client` or compatible third-party clients/bots) for Phase 0, Phase 1, Phase 2, Phase 3 Wave 1, Phase 5, Phase 5.1, Phase 5.5, Phase 6 Wave 1, Phase 7 Wave 1, Phase 8, Phase 9, Phase 9.1, Phase 9.8, Phase 10, Phase 11, Phase 12, Phase 13, Phase 14, Phase 14.5, Phase 15, and Phase 16. All byte layouts, domain-separation labels, and HTTP/WebSocket schemas in this spec are normative and verified by cross-language test vectors in `tests/vectors/pqc_v1_vectors.json`, `vectors/pqc_tabletop_v1_vectors.json`, `vectors/pqc_ratchet_v1_vectors.json`, `vectors/pqc_immortal_v1_vectors.json`, and `vectors/pqc_scale_v2_vectors.json`.
+This document defines the public wire contract between `campfire-server` and native clients (`campfire-client` or compatible third-party clients/bots) for Phase 0, Phase 1, Phase 2, Phase 3 Wave 1, Phase 5, Phase 5.1, Phase 5.5, Phase 6 Wave 1, Phase 7 Wave 1, Phase 8, Phase 9, Phase 9.1, Phase 9.8, Phase 10, Phase 11, Phase 12, Phase 13, Phase 14, Phase 14.5, Phase 15, Phase 16, and Phase 16.5. All byte layouts, domain-separation labels, and HTTP/WebSocket schemas in this spec are normative and verified by cross-language test vectors in `tests/vectors/pqc_v1_vectors.json`, `vectors/pqc_tabletop_v1_vectors.json`, `vectors/pqc_ratchet_v1_vectors.json`, `vectors/pqc_immortal_v1_vectors.json`, and `vectors/pqc_scale_v2_vectors.json`.
 
 ---
 
@@ -1835,3 +1835,70 @@ All Hybrid `Ed25519 + ML-DSA-65` signatures use a **single** domain prefix passe
 * `"postgres"` mode provides `PostgresWsFanout` (`LISTEN/NOTIFY` with `ws_pubsub_overflow` fallback for payloads `> 7500 B` and `origin_worker_id` echo suppression), `PostgresRoomBackend` (`pg_advisory_xact_lock` + version CAS + `claim_seat_atomic`), and `PostgresRateLimiter` (atomic shared-window CAS), with periodic lifespan cleanup for `distributed_rate_limits` and stale `ws_pubsub_overflow` rows.
 * `"redis"` mode provides optional lazy-imported `RedisWsFanout`, `RedisRoomBackend` (with atomic Lua `claim_seat_atomic`), and `RedisRateLimiter`.
 * Remote `disconnect_user` fanout deliveries suppress echo amplification on `activity_updated`, and fanout publish failures are logged as warnings without aborting local socket delivery.
+
+---
+
+## 22. Phase 16.5 — Signal-Grade 1:1 DM Privacy
+
+### 22.1 Capabilities & Migration `0029`
+
+* `GET /api/v1/info` advertises `"deniable_dm_v1"`, `"cf_pad_v1"`, and `"dm_delete_on_delivery"`.
+* **Alembic Head:** `0029_phase165_deniable_dm_queue`
+  * `messages`: alters `sender_sig` to `nullable=True`, adds `queue_expires_at` (`TIMESTAMPTZ NULL`, indexed `ix_messages_queue_expires_at`), and adds `remote_ack_pending` (`BOOLEAN NOT NULL DEFAULT false`).
+  * `dm_threads`: adds `retention_mode` (`VARCHAR(24) NOT NULL DEFAULT 'archive'`) with check constraints `retention_mode IN ('archive', 'disappearing', 'delete_on_delivery')` (`retention_mode_valid`) and `is_group = false OR retention_mode != 'delete_on_delivery'` (`group_no_delete_on_delivery`).
+  * Adds `dm_delivery_receipts(message_id PK FK messages.id CASCADE, device_id PK INDEX, user_id FK users.id CASCADE INDEX, created_at)`.
+
+### 22.2 `cf_pad_v1` — Client-Side Ciphertext Padding
+
+Normative cross-language vectors live in `campfire-sdk/vectors/pqc_privacy_v1_vectors.json`. `campfire-server` remains completely blind to padding and stores/relays opaque ciphertext bytes without inspection.
+
+* **Header (`CF_PAD_HEADER_LEN = 8` bytes):**
+  * Bytes `0..4`: ASCII magic `CFP1` (`0x43 0x46 0x50 0x31`).
+  * Bytes `4..8`: Big-endian unsigned 32-bit integer (`uint32`) unpadded plaintext byte length (`payload_len`).
+  * Bytes `8..8+payload_len`: Raw plaintext bytes.
+  * Bytes `8+payload_len..bucket_len`: Zero-fill (`0x00`) padding bytes.
+* **Message Buckets (`MESSAGE_PAD_BUCKETS`):** `[256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65520]` bytes. Maximum unpadded message plaintext is `65520 - 8 = 65512` bytes (so ciphertext including the 16-byte AES-256-GCM tag stays `<= 65536` bytes).
+* **Attachment Buckets:** Small buckets `[4096, 16384, 65536]` bytes, then exact `65536`-byte (`64 KiB`) multiples (`ceil(needed / 65536) * 65536`). **No clamping** is applied when `max_plaintext_bytes` is absent from metadata; uploaders MUST reject if the selected padded bucket exceeds `eff_max - 16` (16-byte AES-256-GCM tag).
+* **Constant-Time Verification & Fail-Closed Unpadding:**
+  * On decode, if the `CFP1` magic prefix is absent, legacy unpadded bytes pass through unchanged.
+  * If `CFP1` is present, decoders MUST fail closed on truncated headers, unknown/non-minimal bucket sizes, `8 + payload_len > bucket_len`, or any non-zero trailing byte. Trailing padding MUST be verified as all `0x00` without short-circuiting (bitwise OR accumulator over every trailing byte).
+* **Encrypted Metadata Keys:** Clients advertise padding on attachments and previews via `pad_v` and `preview_pad_v` (value `1` for `cf_pad_v1`) inside the E2EE attachment metadata envelope (never sent in plaintext to the server).
+
+### 22.3 `deniable_dm_v1` — Deniable 1:1 Direct Messages
+
+* `POST /api/v1/channels/{channel_id}/messages`, `PATCH /api/v1/channels/{channel_id}/messages/{message_id}`, and `POST /api/v1/federation/dm/deliver` accept `sender_sig: null` (or omitted on S2S `dm/deliver`) **strictly** when ALL hold:
+  1. Channel `type == "dm"` and its `DmThread` has `is_group == false` (1:1 DM only).
+  2. `message_type == "default"`.
+* Non-DM channels, Group DMs (`is_group == true`), polls, system messages, and `import-batch` reject `sender_sig: null` fail-closed with `422 Unprocessable Content`.
+* Whenever `sender_sig` is non-null, it MUST decode to exact `HYBRID_SIG_LEN` bytes and pass Hybrid `Ed25519 + ML-DSA-65` verification (`400 Bad Request` otherwise).
+* `MessagePublic`, WS `message_created` / `message_updated`, federated `dm/deliver` outbox payloads, and Hearth Keeper `message_ciphertext` snapshots preserve `sender_sig: str | null`.
+* `POST /api/v1/admin/community/repitch` accepts `sender_sig: null` strictly for restored 1:1 DM `default` messages (verified via existing `DmThread.is_group == false` or `channel_state.is_group == false`); all other null signatures fail closed with `422`.
+
+### 22.4 `dm_delete_on_delivery` — Ephemeral Queue & Multi-Device ACK Lifecycle
+
+* `DmThreadPublic` exposes `retention_mode` (`"archive" | "disappearing" | "delete_on_delivery"`).
+* `PUT /api/v1/dms/{dm_id}/retention` accepts `{ "disappearing_ttl_seconds": int | null, "retention_mode": "archive" | "disappearing" | "delete_on_delivery" | null }`:
+  * Omitting `retention_mode` preserves backwards compatibility (infers `"disappearing"` when TTL is non-null, else `"archive"`).
+  * `"delete_on_delivery"` is rejected on Group DMs (`422`), clears `disappearing_ttl_seconds` on both `dm_threads` and `channels`.
+  * Emits WS `retention_updated` with `{channel_id, disappearing_ttl_seconds, retention_mode, actor_user_id}`.
+* When sending into a 1:1 DM with `retention_mode == "delete_on_delivery"`, the server sets `queue_expires_at = now + 7 days`, leaves `expires_at = NULL`, and inserts `dm_delivery_receipts` for every active unrevoked local non-bot device across all DM participants except `sender_device_id`.
+  * For federated 1:1 DMs, the origin server sets `remote_ack_pending = true` and includes `"request_delivery_ack": true` in the S2S `dm/deliver` payload. On receipt, the remote server queues `queue_expires_at = now + 7 days` with `expires_at = NULL` and populates `dm_delivery_receipts` for the recipient's active local devices.
+  * `MessagePublic` and WS `message_created` payloads expose `requires_delivery_ack: bool` (`true` iff `queue_expires_at IS NOT NULL`), ensuring remote federated recipients always know to ACK even when their local `DmThread.retention_mode == "archive"`.
+  * `POST /api/v1/federation/dm/deliver` fails closed (`422`) on unknown `message_type` values instead of coercing them to `"default"`, and filters `User.is_bot == false` when inserting `dm_delivery_receipts`.
+* `POST /api/v1/dms/{dm_id}/acks` (`120/min/user`, non-guest, non-bot):
+  * Body: `{ "device_id": UUID, "message_ids": [UUID, ...] (1..100) }`.
+  * Verifies `payload.device_id == auth.device_id` (`403` otherwise so one device cannot ACK on behalf of another device of the same user), active caller-owned `device_id` (`403`), DM membership (`403`/`404`), and block status.
+  * Locks target `Message` rows in deterministic UUID order (`ORDER BY id ASC FOR UPDATE`) before deleting `dm_delivery_receipts` and checking remaining receipt counts (preventing READ COMMITTED write-skew).
+  * Deletes matching `dm_delivery_receipts` scoped to `(auth.user.id, device_id, dm_id)`.
+  * When remaining receipts drop to `0`:
+    * If the message is remote-authored, enqueues signed S2S `POST /api/v1/federation/dm/ack` to `author.home_domain`.
+    * If `remote_ack_pending` is `false`, atomically hard-deletes the `Message`, `Attachment`, `Poll`, `MessageReaction`, and receipt rows, unlinks `.enc`/`.preview.enc` blobs via `safe_unlink_upload()`, and emits WS `dm_server_purged` (`{channel_id, message_ids}`).
+* `POST /api/v1/federation/dm/ack` (signed S2S):
+  * Body: `{ "dm_id", "message_ids" (1..100), "from_username", "from_domain", "to_username" }`.
+  * Verifies S2S origin signature, domain policy, deterministic `dm_id`, active 1:1 DM membership, locks matching `Message` rows in deterministic UUID order (`FOR UPDATE`), and clears `remote_ack_pending = false` on matching messages authored by the local sender. Messages with zero remaining local receipts are hard-deleted, blobs unlinked, and WS `dm_server_purged` emitted.
+* **Device Revocation:** `POST /api/v1/keys/devices/{device_id}/revoke` and `DELETE /api/v1/keys/devices/{device_id}` invoke `clear_device_delivery_receipts()` (locking target `Message` rows with `FOR UPDATE` in deterministic UUID order), removing pending receipts for the revoked device, purging cleared messages (`dm_server_purged`), and enqueueing S2S ACKs for cleared remote-authored messages.
+* **Polls:** `POST /api/v1/channels/{channel_id}/polls` rejects creating a poll inside a `delete_on_delivery` 1:1 DM (`422`).
+* **Queue Expiry Reaper:** `reap_expired_messages()` runs a separate pass for `queue_expires_at <= now`, hard-deleting rows + blobs and emitting WS **`dm_server_purged`** (NEVER `messages_expired`), reported as `queue_messages_purged`.
+* **Hearth Keeper Exclusion:** `POST /api/v1/keeper/snapshot` omits all messages (and tombstones) belonging to `delete_on_delivery` DMs or with `queue_expires_at IS NOT NULL`, as well as their `Attachment` `blob_manifest` and `Poll` `poll_ciphertext` entries.
+* **Repitch Validation:** `POST /api/v1/admin/community/repitch` rejects non-null `sender_sig` values that are empty, non-string, invalid base64, or decode to any length other than `HYBRID_SIG_LEN` (`422`).
+
