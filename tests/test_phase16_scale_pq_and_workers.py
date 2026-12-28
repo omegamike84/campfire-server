@@ -145,6 +145,7 @@ def _build_test_app(tmp_path: Path):
         uploads_dir=tmp_path / "uploads",
         home_domain="camp16.local",
         require_invite=True,
+        enable_treekem_v2=True,
     )
     app = create_app(
         settings=cfg,
@@ -516,6 +517,94 @@ def test_merkle_batch_upload_fetch_and_rejections(tmp_path: Path) -> None:
             assert r_legacy.json()["mode"] == "legacy"
     finally:
         eng.dispose()
+
+
+def test_wave_h1_treekem_flag_and_scale_backend_wiring(tmp_path: Path) -> None:
+    # Default: enable_treekem_v2=False hides capability & blocks commits with 403.
+    eng_def, sync_def, af_def = _make_sqlite_async_factory(tmp_path, "def_tk.db")
+    default_cfg = Settings(
+        dev_mode=False,
+        secret_key=secrets.token_hex(32),
+        livekit_api_key=TEST_LK_KEY,
+        livekit_api_secret=TEST_LK_SECRET,
+        uploads_dir=tmp_path / "uploads_def",
+        home_domain="camp16.local",
+        require_invite=True,
+    )
+    assert default_cfg.enable_treekem_v2 is False
+    default_app = create_app(
+        settings=default_cfg,
+        session_factory=af_def,
+        livekit_service=_FakeLiveKitService(),
+    )
+    try:
+        with TestClient(default_app) as client:
+            info_caps = client.get("/api/v1/info").json()["capabilities"]
+            assert "treekem_v2" not in info_caps
+            owner = _register_user_with_device(
+                client, sync_def, username="tkowner", role="owner"
+            )
+            ch_id = _seed_channel_and_epoch(
+                sync_def,
+                owner_id=owner["user_id"],
+                owner_device_id=owner["device_id"],
+                member_ids=[owner["user_id"]],
+            )
+            r_blocked = client.post(
+                f"/api/v1/channels/{ch_id}/keys/tree/commit",
+                headers=owner["headers"],
+                json={
+                    "epoch": 2,
+                    "sender_device_id": str(owner["device_id"]),
+                    "leaf_count": 1,
+                    "updated_nodes": [],
+                    "copath_ciphertexts": [],
+                    "removed_leaf_indices": [],
+                    "sender_sig_b64": _b64(b"\x00" * 3373),
+                    "rotation_reason": "test_disabled",
+                },
+            )
+            assert r_blocked.status_code == 403, r_blocked.text
+            assert "treekem_v2 is disabled" in r_blocked.json()["detail"]
+    finally:
+        eng_def.dispose()
+
+    # scale_backend="postgres" wires distributed limiter, room backend & WS fanout.
+    eng_pg, _sf_pg, af_pg = _make_sqlite_async_factory(tmp_path, "scale_wire.db")
+    pg_cfg = Settings(
+        dev_mode=False,
+        secret_key=secrets.token_hex(32),
+        livekit_api_key=TEST_LK_KEY,
+        livekit_api_secret=TEST_LK_SECRET,
+        uploads_dir=tmp_path / "uploads_pg",
+        home_domain="camp16.local",
+        scale_backend="postgres",
+    )
+    pg_app = create_app(
+        settings=pg_cfg,
+        session_factory=af_pg,
+        livekit_service=_FakeLiveKitService(),
+    )
+    try:
+        assert isinstance(pg_app.state.distributed_rate_limiter, PostgresRateLimiter)
+        assert isinstance(pg_app.state.room_backend, PostgresRoomBackend)
+        assert isinstance(pg_app.state.ws_hub._fanout_backend, PostgresWsFanout)
+    finally:
+        eng_pg.dispose()
+
+    # scale_backend="redis" without redis_url fails fast.
+    redis_missing_cfg = Settings(
+        dev_mode=False,
+        secret_key=secrets.token_hex(32),
+        livekit_api_key=TEST_LK_KEY,
+        livekit_api_secret=TEST_LK_SECRET,
+        uploads_dir=tmp_path / "uploads_redis",
+        home_domain="camp16.local",
+        scale_backend="redis",
+        redis_url=None,
+    )
+    with pytest.raises(ValueError, match="CAMPFIRE_REDIS_URL"):
+        create_app(settings=redis_missing_cfg, livekit_service=_FakeLiveKitService())
 
 
 def test_treekem_commit_verify_blanking_and_history(tmp_path: Path) -> None:

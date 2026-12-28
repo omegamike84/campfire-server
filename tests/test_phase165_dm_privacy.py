@@ -532,6 +532,15 @@ def test_alembic_0029_upgrade_downgrade_and_constraints(tmp_path: Path) -> None:
 def test_info_capabilities_and_deniable_dm_rules(tmp_path: Path) -> None:
     db = _SqliteTestDb(tmp_path / "deniable.db")
     cfg = _make_settings(tmp_path)
+    assert cfg.enable_deniable_dm_v1 is False
+    default_app = create_app(settings=cfg, livekit_service=_FakeLiveKitService())
+    with TestClient(default_app) as default_client:
+        default_caps = default_client.get("/api/v1/info").json()["capabilities"]
+        assert "deniable_dm_v1" not in default_caps
+        assert "cf_pad_v1" in default_caps
+        assert "dm_delete_on_delivery" in default_caps
+
+    cfg.enable_deniable_dm_v1 = True
     ws_hub = _RecordingWsHub()
     app = create_app(
         settings=cfg,

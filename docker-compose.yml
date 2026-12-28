@@ -113,6 +113,8 @@ services:
       CAMPFIRE_LIVEKIT_API_SECRET: ${CAMPFIRE_LIVEKIT_API_SECRET:?Set CAMPFIRE_LIVEKIT_API_SECRET in .env}
       FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-172.28.0.10}
       CAMPFIRE_OLLAMA_ALLOWLIST: ${CAMPFIRE_OLLAMA_ALLOWLIST:-}
+      CAMPFIRE_SCALE_BACKEND: ${CAMPFIRE_SCALE_BACKEND:-memory}
+      CAMPFIRE_REDIS_URL: ${CAMPFIRE_REDIS_URL:-}
       CAMPFIRE_LOG_LEVEL: ${CAMPFIRE_LOG_LEVEL:-INFO}
     volumes:
       - campfire_api_data:/data
@@ -183,6 +185,8 @@ services:
       CAMPFIRE_BOT_TOKEN: ${CAMPFIRE_COMPANION_BOT_TOKEN:-}
       CAMPFIRE_COMPANION_DATA_DIR: /data
       CAMPFIRE_OLLAMA_ALLOWLIST: ${CAMPFIRE_OLLAMA_ALLOWLIST:-}
+      CAMPFIRE_SCALE_BACKEND: ${CAMPFIRE_SCALE_BACKEND:-memory}
+      CAMPFIRE_REDIS_URL: ${CAMPFIRE_REDIS_URL:-}
       CAMPFIRE_LOG_LEVEL: ${CAMPFIRE_LOG_LEVEL:-INFO}
     volumes:
       - campfire_companion_data:/data
@@ -243,6 +247,9 @@ services:
     restart: unless-stopped
     security_opt:
       - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:noexec,nosuid,nodev
     mem_limit: 256m
     cpus: 0.5
     logging:
@@ -250,9 +257,20 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
-    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+    command:
+      [
+        "sh",
+        "-c",
+        'exec redis-server --save "" --appendonly no --rename-command FLUSHALL "" --rename-command FLUSHDB "" --rename-command CONFIG "" $${REDIS_PASSWORD:+--requirepass "$$REDIS_PASSWORD"}',
+      ]
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test:
+        [
+          "CMD-SHELL",
+          'if [ -n "$$REDIS_PASSWORD" ]; then redis-cli -a "$$REDIS_PASSWORD" ping; else redis-cli ping; fi | grep -q PONG',
+        ]
       interval: 5s
       timeout: 3s
       retries: 10

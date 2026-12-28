@@ -171,6 +171,30 @@ def check_rate_limit(
     limiter.check(key, limit=limit, window_seconds=window_seconds)
 
 
+async def acheck_rate_limit(
+    request: Request,
+    bucket: str,
+    *,
+    limit: int,
+    window_seconds: float,
+    extra_key: str | None = None,
+) -> None:
+    """Async rate-limit check using configured distributed backend when available."""
+    dist_limiter = getattr(request.app.state, "distributed_rate_limiter", None)
+    if dist_limiter is not None and not is_security_bucket(bucket):
+        ip = get_client_ip(request)
+        key = f"{bucket}:{ip}" if extra_key is None else f"{bucket}:{ip}:{extra_key}"
+        await dist_limiter.acheck(key, limit=limit, window_seconds=window_seconds)
+        return
+    check_rate_limit(
+        request,
+        bucket,
+        limit=limit,
+        window_seconds=window_seconds,
+        extra_key=extra_key,
+    )
+
+
 def reset_rate_limits(limiter: SlidingWindowRateLimiter | None = None) -> None:
     """Clear the given or default rate limiter state."""
     target = limiter or _DEFAULT_LIMITER

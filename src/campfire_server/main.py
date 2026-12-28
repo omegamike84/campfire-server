@@ -855,6 +855,9 @@ def create_app(
 
         async with httpx.AsyncClient() as http_client:
             app.state.http_client = http_client
+            start_fanout = getattr(app.state.ws_hub, "start_fanout", None)
+            if callable(start_fanout):
+                await start_fanout()
             dm_call_reaper_task = asyncio.create_task(
                 _dm_call_reaper_loop(),
                 name="campfire-dm-call-reaper",
@@ -913,6 +916,16 @@ def create_app(
                         with contextlib.suppress(asyncio.CancelledError):
                             await bg_task
 
+                stop_fanout = getattr(app.state.ws_hub, "stop_fanout", None)
+                if callable(stop_fanout):
+                    await stop_fanout()
+
+        for resource_attr in ("distributed_rate_limiter", "room_backend"):
+            resource = getattr(app.state, resource_attr, None)
+            aclose = getattr(resource, "aclose", None)
+            if callable(aclose):
+                await aclose()
+
         fed_aclose = getattr(app.state.federation_client, "aclose", None)
         if callable(fed_aclose):
             await fed_aclose()
@@ -939,7 +952,42 @@ def create_app(
     app.state.server_sig_fingerprint_sha384 = server_fp_hex
     app.state.db_engine = db_engine
     app.state.db_session_factory = active_session_factory
+    dist_rate_limiter: Any | None = None
+    room_backend: Any | None = None
+    ws_fanout_backend: Any | None = None
+    if cfg.scale_backend == "postgres" and active_session_factory is not None:
+        from campfire_server.scale import (
+            PostgresRateLimiter,
+            PostgresRoomBackend,
+            PostgresWsFanout,
+        )
+
+        dist_rate_limiter = PostgresRateLimiter(active_session_factory)
+        room_backend = PostgresRoomBackend(active_session_factory)
+        ws_fanout_backend = PostgresWsFanout(
+            active_session_factory,
+            worker_id=cfg.worker_id,
+        )
+    elif cfg.scale_backend == "redis":
+        from campfire_server.scale import (
+            RedisRateLimiter,
+            RedisRoomBackend,
+            RedisWsFanout,
+        )
+
+        redis_url_val = cfg.redis_url.get_secret_value().strip() if cfg.redis_url else ""
+        if not redis_url_val:
+            raise ValueError("CAMPFIRE_REDIS_URL is required when CAMPFIRE_SCALE_BACKEND=redis")
+        dist_rate_limiter = RedisRateLimiter(redis_url_val)
+        room_backend = RedisRoomBackend(redis_url_val)
+        ws_fanout_backend = RedisWsFanout(
+            redis_url_val,
+            worker_id=cfg.worker_id,
+        )
+
     app.state.rate_limiter = SlidingWindowRateLimiter()
+    app.state.distributed_rate_limiter = dist_rate_limiter
+    app.state.room_backend = room_backend
     app.state.auth_cache = AuthSessionCache()
     app.state.healthz_cache = None
     app.state.healthz_lock_by_loop = {}
@@ -947,7 +995,7 @@ def create_app(
     app.state.room_state = room_state or RoomStateManager()
     app.state.dm_calls = dm_calls_manager or DmCallManager()
     app.state.campfire_lit_state = hearth.CampfireLitTracker()
-    app.state.ws_hub = ws_hub or AppWsHub()
+    app.state.ws_hub = ws_hub or AppWsHub(fanout_backend=ws_fanout_backend)
     if hasattr(app.state.ws_hub, "set_activity_cleared_callback"):
 
         async def _on_disconnect_activity_cleared(
@@ -1027,12 +1075,21 @@ def create_app(
             "disappearing_messages",
             "immortal_quorum_v1",
             "hearth_keeper_v1",
-            "deniable_dm_v1",
             "cf_pad_v1",
             "dm_delete_on_delivery",
         ):
             if cap not in caps:
                 caps.append(cap)
+        if cfg.enable_treekem_v2:
+            if "treekem_v2" not in caps:
+                caps.append("treekem_v2")
+        else:
+            caps = [c for c in caps if c != "treekem_v2"]
+        if cfg.enable_deniable_dm_v1:
+            if "deniable_dm_v1" not in caps:
+                caps.append("deniable_dm_v1")
+        else:
+            caps = [c for c in caps if c != "deniable_dm_v1"]
         if is_smtp_configured(cfg, server_cfg) and "smtp_reset" not in caps:
             caps.append("smtp_reset")
 

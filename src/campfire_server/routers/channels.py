@@ -2620,6 +2620,12 @@ async def post_channel_treekem_commit(
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> TreeKemCommitPublic:
+    cfg: Settings = request.app.state.settings
+    if not getattr(cfg, "enable_treekem_v2", False):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="treekem_v2 is disabled until all clients support live treekem_commit sync",
+        )
     check_rate_limit(
         request,
         "treekem_commit",

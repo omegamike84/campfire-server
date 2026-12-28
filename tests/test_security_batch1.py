@@ -853,8 +853,9 @@ def test_m7_hashed_invites_api_and_migration_0002_roundtrip() -> None:
         db.dispose()
 
     # Verify Alembic migration 0002 online upgrade/downgrade on SQLite
+    repo_root = Path(__file__).resolve().parent.parent
     spec = importlib.util.spec_from_file_location(
-        "m0002", Path("alembic/versions/0002_phase1_security_hardening.py")
+        "m0002", repo_root / "alembic/versions/0002_phase1_security_hardening.py"
     )
     assert spec is not None and spec.loader is not None
     m0002 = importlib.util.module_from_spec(spec)
@@ -1093,7 +1094,8 @@ def test_m8_ws_connection_cap_and_control_rate_limit() -> None:
 
 
 def test_m10_docker_compose_network_isolation() -> None:
-    compose = Path("docker-compose.yml").read_text(encoding="utf-8")
+    repo_root = Path(__file__).resolve().parent.parent
+    compose = (repo_root / "docker-compose.yml").read_text(encoding="utf-8")
     assert "edge_net:" in compose
     assert "internal_db_net:" in compose
     assert "internal: true" in compose
@@ -1104,13 +1106,15 @@ def test_m10_docker_compose_network_isolation() -> None:
     caddy_block = services_section.split("\n  caddy:\n", 1)[1].split("\n  postgres:\n", 1)[0]
     pg_block = services_section.split("\n  postgres:\n", 1)[1].split("\n  api:\n", 1)[0]
     api_block = services_section.split("\n  api:\n", 1)[1].split("\n  livekit:\n", 1)[0]
-    lk_block = services_section.split("\n  livekit:\n", 1)[1]
+    lk_block = services_section.split("\n  livekit:\n", 1)[1].split("\n  companion:\n", 1)[0]
+    redis_block = services_section.split("\n  redis:\n", 1)[1]
 
     assert "edge_net:" in caddy_block and "172.28.0.10" in caddy_block
     assert "internal_db_net" not in caddy_block
     assert "internal_db_net" in pg_block and "edge_net" not in pg_block
     assert "edge_net" in api_block and "internal_db_net" in api_block
     assert "edge_net" in lk_block and "internal_db_net" not in lk_block
+    assert "internal_db_net" in redis_block and "edge_net" not in redis_block
 
 
 def test_l6_logging_scrubs_jwt_auth_query_and_totp_invite_keys() -> None:

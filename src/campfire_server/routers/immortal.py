@@ -68,6 +68,7 @@ from campfire_server.pqc import (
     HYBRID_SIG_PUB_LEN,
     REPLICATION_ENTRY_TYPES,
     REPLICATION_GENESIS_PREV_HASH,
+    _get_sig_verify_semaphore,
     build_quorum_update_payload,
     canonical_json_bytes,
     compute_community_id,
@@ -745,14 +746,16 @@ async def configure_community_quorum(
                 detail=str(exc),
             ) from exc
 
-        ok, reason = verify_quorum_update(
-            update_payload,
-            [sig.model_dump() for sig in body.quorum_sigs],
-            list(server_cfg.quorum_stewards_json or []),
-            required_threshold=int(server_cfg.quorum_threshold or 1),
-            expected_community_id=server_cfg.community_id,
-            last_quorum_seq=int(server_cfg.quorum_seq or 0),
-        )
+        async with _get_sig_verify_semaphore():
+            ok, reason = await asyncio.to_thread(
+                verify_quorum_update,
+                update_payload,
+                [sig.model_dump() for sig in body.quorum_sigs],
+                list(server_cfg.quorum_stewards_json or []),
+                required_threshold=int(server_cfg.quorum_threshold or 1),
+                expected_community_id=server_cfg.community_id,
+                last_quorum_seq=int(server_cfg.quorum_seq or 0),
+            )
         if not ok:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -814,13 +817,15 @@ async def announce_migration_cert(
         ).scalar_one()
         or 0
     )
-    ok, reason = verify_migration_cert(
-        body.cert,
-        list(server_cfg.quorum_stewards_json or []),
-        required_threshold=int(server_cfg.quorum_threshold),
-        expected_community_id=server_cfg.community_id,
-        last_seq=last_seq,
-    )
+    async with _get_sig_verify_semaphore():
+        ok, reason = await asyncio.to_thread(
+            verify_migration_cert,
+            body.cert,
+            list(server_cfg.quorum_stewards_json or []),
+            required_threshold=int(server_cfg.quorum_threshold),
+            expected_community_id=server_cfg.community_id,
+            last_seq=last_seq,
+        )
     if not ok:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -990,13 +995,15 @@ async def federation_migration_notify(
             detail="Supplied stewards/threshold do not commit to pinned community_id",
         )
 
-    ok, reason = verify_migration_cert(
-        cert,
-        sorted_stewards,
-        required_threshold=threshold_raw,
-        expected_community_id=peer.community_id,
-        last_seq=int(peer.migration_seq or 0),
-    )
+    async with _get_sig_verify_semaphore():
+        ok, reason = await asyncio.to_thread(
+            verify_migration_cert,
+            cert,
+            sorted_stewards,
+            required_threshold=threshold_raw,
+            expected_community_id=peer.community_id,
+            last_seq=int(peer.migration_seq or 0),
+        )
     if not ok:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -1176,12 +1183,8 @@ async def create_keeper_snapshot(
     now = datetime.now(UTC)
 
     async with _get_rep_log_lock(request.app.state):
-        # Serialize concurrent writers on PostgreSQL via row lock on singleton server_settings.
-        await db.execute(select(ServerSettings.id).where(ServerSettings.id == 1).with_for_update())
-
-        head_seq, prev_hash = await _get_log_head(db)
-
-        # Fetch only the latest entry per (entry_type, entity_id) for idempotent snapshots.
+        # Phase A: Read latest digests and build candidates + hash only NEW/changed blobs
+        # BEFORE taking the PostgreSQL FOR UPDATE row lock on ServerSettings(id=1).
         latest_seq_subq = (
             select(func.max(ReplicationLogEntry.seq).label("max_seq"))
             .group_by(ReplicationLogEntry.entry_type, ReplicationLogEntry.entity_id)
@@ -1197,11 +1200,20 @@ async def create_keeper_snapshot(
             )
         ).all()
         latest_digests: dict[tuple[str, str], str] = {}
+        existing_blob_sha384: dict[str, str | None] = {}
         for etype, eid, pjson in existing_rows:
             if isinstance(pjson, dict):
-                latest_digests[(str(etype), str(eid))] = _payload_digest(pjson)
+                etype_s = str(etype)
+                eid_s = str(eid)
+                latest_digests[(etype_s, eid_s)] = _payload_digest(pjson)
+                if etype_s == "blob_manifest":
+                    raw_sha = pjson.get("sha384")
+                    existing_blob_sha384[eid_s] = (
+                        raw_sha if isinstance(raw_sha, str) else None
+                    )
 
         candidates: list[tuple[str, str, dict[str, Any]]] = []
+        _batch_size = 500
 
         # 1. Channels (ALWAYS redact private/DM plaintext names to opaque labels).
         dm_threads_by_id = {
@@ -1271,126 +1283,170 @@ async def create_keeper_snapshot(
                 )
             )
 
-        # 3. CEK epochs & opaque KEM-wrapped envelopes (zero plaintext CEK).
+        # 3. CEK epochs & opaque KEM-wrapped envelopes (batched, zero plaintext CEK).
         epochs_map: dict[tuple[UUID, int], ChannelKeyEpoch] = {
             (ep.channel_id, int(ep.epoch)): ep
             for ep in (await db.execute(select(ChannelKeyEpoch))).scalars().all()
         }
-        envelopes = (
-            await db.execute(
-                select(ChannelKeyEnvelope).order_by(
-                    ChannelKeyEnvelope.channel_id.asc(),
-                    ChannelKeyEnvelope.epoch.asc(),
-                    ChannelKeyEnvelope.recipient_device_id.asc(),
+        env_offset = 0
+        while True:
+            envelopes = (
+                await db.execute(
+                    select(ChannelKeyEnvelope)
+                    .order_by(
+                        ChannelKeyEnvelope.channel_id.asc(),
+                        ChannelKeyEnvelope.epoch.asc(),
+                        ChannelKeyEnvelope.recipient_device_id.asc(),
+                    )
+                    .limit(_batch_size)
+                    .offset(env_offset)
                 )
-            )
-        ).scalars().all()
-        for env in envelopes:
-            ep = epochs_map.get((env.channel_id, int(env.epoch)))
-            entity_id = f"{env.channel_id}:{env.epoch}:{env.recipient_device_id}"
-            candidates.append(
-                (
-                    "cek_envelope",
-                    entity_id,
-                    {
-                        "channel_id": str(env.channel_id),
-                        "epoch": int(env.epoch),
-                        "recipient_device_id": str(env.recipient_device_id),
-                        "sender_device_id": str(env.sender_device_id),
-                        "kem_ciphertext": b64_encode(env.kem_ciphertext),
-                        "wrapped_cek": b64_encode(env.wrapped_cek),
-                        "sender_sig": b64_encode(env.sender_sig),
-                        "epoch_created_by_device_id": str(ep.created_by_device_id)
-                        if ep is not None
-                        else str(env.sender_device_id),
-                        "rotation_reason": ep.rotation_reason if ep is not None else "snapshot",
-                    },
+            ).scalars().all()
+            if not envelopes:
+                break
+            for env in envelopes:
+                ep = epochs_map.get((env.channel_id, int(env.epoch)))
+                entity_id = f"{env.channel_id}:{env.epoch}:{env.recipient_device_id}"
+                candidates.append(
+                    (
+                        "cek_envelope",
+                        entity_id,
+                        {
+                            "channel_id": str(env.channel_id),
+                            "epoch": int(env.epoch),
+                            "recipient_device_id": str(env.recipient_device_id),
+                            "sender_device_id": str(env.sender_device_id),
+                            "kem_ciphertext": b64_encode(env.kem_ciphertext),
+                            "wrapped_cek": b64_encode(env.wrapped_cek),
+                            "sender_sig": b64_encode(env.sender_sig),
+                            "epoch_created_by_device_id": str(ep.created_by_device_id)
+                            if ep is not None
+                            else str(env.sender_device_id),
+                            "rotation_reason": ep.rotation_reason if ep is not None else "snapshot",
+                        },
+                    )
                 )
-            )
+            if len(envelopes) < _batch_size:
+                break
+            env_offset += _batch_size
 
         # 4. Messages: ciphertext-only for active rows, tombstones for deleted/expired rows.
         # Strictly exclude delete_on_delivery / queued messages from Hearth Keeper snapshots.
         excluded_msg_ids: set[UUID] = set()
-        messages = (
-            await db.execute(select(Message).order_by(Message.created_at.asc(), Message.id.asc()))
-        ).scalars().all()
-        for msg in messages:
-            if msg.channel_id in dod_dm_ids or msg.queue_expires_at is not None:
-                excluded_msg_ids.add(msg.id)
-                continue
-            is_expired = msg.expires_at is not None and ensure_utc(msg.expires_at) <= now
-            if msg.deleted_at is not None or is_expired:
-                candidates.append(
-                    (
-                        "message_tombstone",
-                        str(msg.id),
-                        {
-                            "message_id": str(msg.id),
-                            "channel_id": str(msg.channel_id),
-                            "reason": "deleted" if msg.deleted_at is not None else "expired",
-                            "deleted_at": _iso_or_none(msg.deleted_at or msg.expires_at),
-                        },
-                    )
+        msg_offset = 0
+        while True:
+            messages = (
+                await db.execute(
+                    select(Message)
+                    .order_by(Message.created_at.asc(), Message.id.asc())
+                    .limit(_batch_size)
+                    .offset(msg_offset)
                 )
-            else:
-                candidates.append(
-                    (
-                        "message_ciphertext",
-                        str(msg.id),
-                        {
-                            "message_id": str(msg.id),
-                            "channel_id": str(msg.channel_id),
-                            "author_id": str(msg.author_id),
-                            "sender_device_id": str(msg.sender_device_id),
-                            "epoch": int(msg.epoch),
-                            "reply_to_id": str(msg.reply_to_id)
-                            if msg.reply_to_id is not None
-                            else None,
-                            "message_type": msg.message_type,
-                            "nonce": b64_encode(msg.nonce),
-                            "ciphertext": b64_encode(msg.ciphertext),
-                            "sender_sig": b64_encode(msg.sender_sig)
-                            if msg.sender_sig is not None
-                            else None,
-                            "chain_index": msg.chain_index,
-                            "ratchet_header_json": msg.ratchet_header_json,
-                            "expires_at": _iso_or_none(msg.expires_at),
-                            "edited_at": _iso_or_none(msg.edited_at),
-                            "created_at": _iso_or_none(msg.created_at),
-                        },
+            ).scalars().all()
+            if not messages:
+                break
+            for msg in messages:
+                if msg.channel_id in dod_dm_ids or msg.queue_expires_at is not None:
+                    excluded_msg_ids.add(msg.id)
+                    continue
+                is_expired = msg.expires_at is not None and ensure_utc(msg.expires_at) <= now
+                if msg.deleted_at is not None or is_expired:
+                    candidates.append(
+                        (
+                            "message_tombstone",
+                            str(msg.id),
+                            {
+                                "message_id": str(msg.id),
+                                "channel_id": str(msg.channel_id),
+                                "reason": "deleted" if msg.deleted_at is not None else "expired",
+                                "deleted_at": _iso_or_none(msg.deleted_at or msg.expires_at),
+                            },
+                        )
                     )
-                )
+                else:
+                    candidates.append(
+                        (
+                            "message_ciphertext",
+                            str(msg.id),
+                            {
+                                "message_id": str(msg.id),
+                                "channel_id": str(msg.channel_id),
+                                "author_id": str(msg.author_id),
+                                "sender_device_id": str(msg.sender_device_id),
+                                "epoch": int(msg.epoch),
+                                "reply_to_id": str(msg.reply_to_id)
+                                if msg.reply_to_id is not None
+                                else None,
+                                "message_type": msg.message_type,
+                                "nonce": b64_encode(msg.nonce),
+                                "ciphertext": b64_encode(msg.ciphertext),
+                                "sender_sig": b64_encode(msg.sender_sig)
+                                if msg.sender_sig is not None
+                                else None,
+                                "chain_index": msg.chain_index,
+                                "ratchet_header_json": msg.ratchet_header_json,
+                                "expires_at": _iso_or_none(msg.expires_at),
+                                "edited_at": _iso_or_none(msg.edited_at),
+                                "created_at": _iso_or_none(msg.created_at),
+                            },
+                        )
+                    )
+            if len(messages) < _batch_size:
+                break
+            msg_offset += _batch_size
 
         # 5. Encrypted attachment blob manifests (ZERO filenames, MIME types, or disk paths).
-        attachments = (
-            await db.execute(
-                select(Attachment).order_by(Attachment.created_at.asc(), Attachment.id.asc())
-            )
-        ).scalars().all()
-        for att in attachments:
-            if att.channel_id in dod_dm_ids or (
-                att.message_id is not None and att.message_id in excluded_msg_ids
-            ):
-                continue
-            blob_sha384: str | None = None
-            safe_path = resolve_safe_upload_path(cfg.uploads_dir, att.storage_uuid_path)
-            if safe_path is not None and safe_path.is_file():
-                blob_sha384 = await asyncio.to_thread(_file_sha384_hex, safe_path)
-            candidates.append(
-                (
-                    "blob_manifest",
-                    str(att.id),
-                    {
-                        "blob_id": str(att.id),
-                        "message_id": str(att.message_id) if att.message_id is not None else None,
-                        "channel_id": str(att.channel_id),
-                        "uploader_id": str(att.uploader_id),
-                        "ciphertext_byte_size": int(att.ciphertext_byte_size),
-                        "sha384": blob_sha384,
-                        "created_at": _iso_or_none(att.created_at),
-                    },
+        # Skip re-hashing unchanged immutable .enc blobs already recorded in latest_digests.
+        att_offset = 0
+        while True:
+            attachments = (
+                await db.execute(
+                    select(Attachment)
+                    .order_by(Attachment.created_at.asc(), Attachment.id.asc())
+                    .limit(_batch_size)
+                    .offset(att_offset)
                 )
-            )
+            ).scalars().all()
+            if not attachments:
+                break
+            for att in attachments:
+                if att.channel_id in dod_dm_ids or (
+                    att.message_id is not None and att.message_id in excluded_msg_ids
+                ):
+                    continue
+                att_id_s = str(att.id)
+                safe_path = resolve_safe_upload_path(cfg.uploads_dir, att.storage_uuid_path)
+                file_exists = safe_path is not None and safe_path.is_file()
+                if (
+                    att_id_s in existing_blob_sha384
+                    and existing_blob_sha384[att_id_s] is not None
+                    and file_exists
+                ):
+                    blob_sha384: str | None = existing_blob_sha384[att_id_s]
+                elif file_exists and safe_path is not None:
+                    blob_sha384 = await asyncio.to_thread(_file_sha384_hex, safe_path)
+                else:
+                    blob_sha384 = None
+                candidates.append(
+                    (
+                        "blob_manifest",
+                        att_id_s,
+                        {
+                            "blob_id": att_id_s,
+                            "message_id": str(att.message_id)
+                            if att.message_id is not None
+                            else None,
+                            "channel_id": str(att.channel_id),
+                            "uploader_id": str(att.uploader_id),
+                            "ciphertext_byte_size": int(att.ciphertext_byte_size),
+                            "sha384": blob_sha384,
+                            "created_at": _iso_or_none(att.created_at),
+                        },
+                    )
+                )
+            if len(attachments) < _batch_size:
+                break
+            att_offset += _batch_size
 
         # 6. Encrypted polls (question & option label ciphertexts only).
         polls = (
@@ -1434,37 +1490,50 @@ async def create_keeper_snapshot(
                 )
             )
 
-        # 7. Non-expired encrypted Hearth Traces.
-        traces = (
-            await db.execute(
-                select(HearthTrace)
-                .where(HearthTrace.expires_at > now)
-                .order_by(HearthTrace.created_at.asc(), HearthTrace.id.asc())
-            )
-        ).scalars().all()
-        for tr in traces:
-            candidates.append(
-                (
-                    "trace_ciphertext",
-                    str(tr.id),
-                    {
-                        "trace_id": str(tr.id),
-                        "channel_id": str(tr.channel_id),
-                        "author_id": str(tr.author_id),
-                        "sender_device_id": str(tr.sender_device_id),
-                        "surface_id": tr.surface_id,
-                        "trace_kind": tr.trace_kind,
-                        "epoch": int(tr.epoch),
-                        "meta_nonce": b64_encode(tr.meta_nonce),
-                        "meta_ciphertext": b64_encode(tr.meta_ciphertext),
-                        "sender_sig": b64_encode(tr.sender_sig),
-                        "ciphertext_byte_size": int(tr.ciphertext_byte_size),
-                        "blob_uploaded": bool(tr.blob_uploaded),
-                        "expires_at": _iso_or_none(tr.expires_at),
-                        "created_at": _iso_or_none(tr.created_at),
-                    },
+        # 7. Non-expired encrypted Hearth Traces (batched).
+        trace_offset = 0
+        while True:
+            traces = (
+                await db.execute(
+                    select(HearthTrace)
+                    .where(HearthTrace.expires_at > now)
+                    .order_by(HearthTrace.created_at.asc(), HearthTrace.id.asc())
+                    .limit(_batch_size)
+                    .offset(trace_offset)
                 )
-            )
+            ).scalars().all()
+            if not traces:
+                break
+            for tr in traces:
+                candidates.append(
+                    (
+                        "trace_ciphertext",
+                        str(tr.id),
+                        {
+                            "trace_id": str(tr.id),
+                            "channel_id": str(tr.channel_id),
+                            "author_id": str(tr.author_id),
+                            "sender_device_id": str(tr.sender_device_id),
+                            "surface_id": tr.surface_id,
+                            "trace_kind": tr.trace_kind,
+                            "epoch": int(tr.epoch),
+                            "meta_nonce": b64_encode(tr.meta_nonce),
+                            "meta_ciphertext": b64_encode(tr.meta_ciphertext),
+                            "sender_sig": b64_encode(tr.sender_sig),
+                            "ciphertext_byte_size": int(tr.ciphertext_byte_size),
+                            "blob_uploaded": bool(tr.blob_uploaded),
+                            "expires_at": _iso_or_none(tr.expires_at),
+                            "created_at": _iso_or_none(tr.created_at),
+                        },
+                    )
+                )
+            if len(traces) < _batch_size:
+                break
+            trace_offset += _batch_size
+
+        # Phase B: Only hold FOR UPDATE row lock during fast log-head read + append + commit.
+        await db.execute(select(ServerSettings.id).where(ServerSettings.id == 1).with_for_update())
+        head_seq, prev_hash = await _get_log_head(db)
 
         appended = 0
         for entry_type, entity_id, payload in candidates:
@@ -1669,12 +1738,14 @@ async def repitch_community(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail=str(exc),
             ) from exc
-        ok, reason = verify_migration_cert(
-            body.migration_cert,
-            verified_stewards,
-            required_threshold=verified_threshold,
-            expected_community_id=derived_cid,
-        )
+        async with _get_sig_verify_semaphore():
+            ok, reason = await asyncio.to_thread(
+                verify_migration_cert,
+                body.migration_cert,
+                verified_stewards,
+                required_threshold=verified_threshold,
+                expected_community_id=derived_cid,
+            )
         if not ok:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -1748,12 +1819,13 @@ async def repitch_community(
             field_name="server_sig",
             exact_len=HYBRID_SIG_LEN,
         )
-        sig_ok = await asyncio.to_thread(
-            verify_replication_entry,
-            source_pub,
-            entry.entry_hash,
-            sig_bytes,
-        )
+        async with _get_sig_verify_semaphore():
+            sig_ok = await asyncio.to_thread(
+                verify_replication_entry,
+                source_pub,
+                entry.entry_hash,
+                sig_bytes,
+            )
         if not sig_ok:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -1790,6 +1862,10 @@ async def repitch_community(
         )
     max_upload = int(server_cfg.max_upload_bytes)
     if body.blobs:
+        def _decode_and_hash_blob(b64_str: str) -> tuple[bytes, str]:
+            decoded = base64.b64decode(b64_str, validate=True)
+            return decoded, hashlib.sha384(decoded).hexdigest()
+
         for raw_bid, raw_b64 in body.blobs.items():
             try:
                 bid = UUID(raw_bid)
@@ -1799,7 +1875,7 @@ async def repitch_community(
                     detail=f"Invalid blob UUID: {raw_bid}",
                 ) from exc
             try:
-                blob_bytes = base64.b64decode(raw_b64, validate=True)
+                blob_bytes, actual_sha = await asyncio.to_thread(_decode_and_hash_blob, raw_b64)
             except Exception as exc:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
@@ -1825,7 +1901,6 @@ async def repitch_community(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail=f"Blob {bid} has no verified blob_manifest sha384 entry",
                 )
-            actual_sha = hashlib.sha384(blob_bytes).hexdigest()
             if not hmac.compare_digest(actual_sha, expected_sha):
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
