@@ -143,8 +143,8 @@ class Settings(BaseSettings):
     worker_id: str = Field(default_factory=lambda: f"w-{secrets.token_hex(6)}")
 
     # Wave H1 safety feature flags (disabled until client live sync / ratchets ship)
-    enable_treekem_v2: bool = Field(default=False)
-    enable_deniable_dm_v1: bool = Field(default=False)
+    enable_treekem_v2: bool = Field(default=True)
+    enable_deniable_dm_v1: bool = Field(default=True)
     require_ratchet_for_deniable_dm: bool = Field(default=True)
 
     @field_validator("default_campfire_scene_id")

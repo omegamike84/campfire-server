@@ -520,7 +520,8 @@ def test_merkle_batch_upload_fetch_and_rejections(tmp_path: Path) -> None:
 
 
 def test_wave_h1_treekem_flag_and_scale_backend_wiring(tmp_path: Path) -> None:
-    # Default: enable_treekem_v2=False hides capability & blocks commits with 403.
+    # Phase 16.6: enable_treekem_v2 defaults to True once all clients support live sync;
+    # explicitly setting False still hides capability & blocks commits with 403.
     eng_def, sync_def, af_def = _make_sqlite_async_factory(tmp_path, "def_tk.db")
     default_cfg = Settings(
         dev_mode=False,
@@ -531,9 +532,19 @@ def test_wave_h1_treekem_flag_and_scale_backend_wiring(tmp_path: Path) -> None:
         home_domain="camp16.local",
         require_invite=True,
     )
-    assert default_cfg.enable_treekem_v2 is False
+    assert default_cfg.enable_treekem_v2 is True
+    disabled_cfg = Settings(
+        dev_mode=False,
+        secret_key=secrets.token_hex(32),
+        livekit_api_key=TEST_LK_KEY,
+        livekit_api_secret=TEST_LK_SECRET,
+        uploads_dir=tmp_path / "uploads_def",
+        home_domain="camp16.local",
+        require_invite=True,
+        enable_treekem_v2=False,
+    )
     default_app = create_app(
-        settings=default_cfg,
+        settings=disabled_cfg,
         session_factory=af_def,
         livekit_service=_FakeLiveKitService(),
     )

@@ -613,8 +613,11 @@ def test_message_ciphertext_byte_rate_limit_1mib_per_minute(tmp_path: Path) -> N
 def test_info_capabilities_and_deniable_dm_rules(tmp_path: Path) -> None:
     db = _SqliteTestDb(tmp_path / "deniable.db")
     cfg = _make_settings(tmp_path)
-    assert cfg.enable_deniable_dm_v1 is False
-    default_app = create_app(settings=cfg, livekit_service=_FakeLiveKitService())
+    assert cfg.enable_deniable_dm_v1 is True
+    assert cfg.require_ratchet_for_deniable_dm is True
+    disabled_cfg = _make_settings(tmp_path)
+    disabled_cfg.enable_deniable_dm_v1 = False
+    default_app = create_app(settings=disabled_cfg, livekit_service=_FakeLiveKitService())
     with TestClient(default_app) as default_client:
         default_caps = default_client.get("/api/v1/info").json()["capabilities"]
         assert "deniable_dm_v1" not in default_caps
