@@ -1,10 +1,10 @@
-# Campfire Protocol Specification — v0.19 (Phase 15 — Immortal Communities, Root Quorum & Hearth Keeper)
+# Campfire Protocol Specification — v0.20 (Phase 16 — Merkle-Batch CEK Envelopes, PQ-TreeKEM v2 & Multi-Worker Scale)
 
-> **Status:** Draft v0.19 (Phase 15: Immutable M-of-N Root Quorum, Domain Migration Certificates, Zero-Plaintext Hearth Keeper Replication & Re-Pitch Resurrection)  
+> **Status:** Draft v0.20 (Phase 16: `pqc_merkle_batch_v1`, Hybrid PQ-TreeKEM v2 `mlkem768-mldsa65-aes256gcm-treekem-v2`, Pluggable Multi-Worker `scale_backend`)  
 > **Suite Version:** `mlkem768-mldsa65-aes256gcm-v1`  
 > **Transport Baseline:** TLS 1.3 with Post-Quantum Hybrid Key Exchange (`X25519MLKEM768`)
 
-This document defines the public wire contract between `campfire-server` and native clients (`campfire-client` or compatible third-party clients/bots) for Phase 0, Phase 1, Phase 2, Phase 3 Wave 1, Phase 5, Phase 5.1, Phase 5.5, Phase 6 Wave 1, Phase 7 Wave 1, Phase 8, Phase 9, Phase 9.1, Phase 9.8, Phase 10, Phase 11, Phase 12, Phase 13, Phase 14, Phase 14.5, and Phase 15. All byte layouts, domain-separation labels, and HTTP/WebSocket schemas in this spec are normative and verified by cross-language test vectors in `tests/vectors/pqc_v1_vectors.json`, `vectors/pqc_tabletop_v1_vectors.json`, `vectors/pqc_ratchet_v1_vectors.json`, and `vectors/pqc_immortal_v1_vectors.json`.
+This document defines the public wire contract between `campfire-server` and native clients (`campfire-client` or compatible third-party clients/bots) for Phase 0, Phase 1, Phase 2, Phase 3 Wave 1, Phase 5, Phase 5.1, Phase 5.5, Phase 6 Wave 1, Phase 7 Wave 1, Phase 8, Phase 9, Phase 9.1, Phase 9.8, Phase 10, Phase 11, Phase 12, Phase 13, Phase 14, Phase 14.5, Phase 15, and Phase 16. All byte layouts, domain-separation labels, and HTTP/WebSocket schemas in this spec are normative and verified by cross-language test vectors in `tests/vectors/pqc_v1_vectors.json`, `vectors/pqc_tabletop_v1_vectors.json`, `vectors/pqc_ratchet_v1_vectors.json`, `vectors/pqc_immortal_v1_vectors.json`, and `vectors/pqc_scale_v2_vectors.json`.
 
 ---
 
@@ -1780,3 +1780,58 @@ All signatures use Hybrid `Ed25519 + ML-DSA-65` (1984 B pubkey, 3373 B signature
 * `GET /api/v1/keeper/log?since_seq=0&limit=500` (`60/60s`): Streams paginated replication entries to registered keepers and updates `last_synced_seq`.
 * `GET /api/v1/keeper/blobs/{blob_id}` (`120/60s`): Enforces private/DM membership for non-admin keepers and streams raw `.enc` bytes with `Content-Disposition: attachment; filename="<uuid>.enc"`, `X-Campfire-Blob-Sha384`, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'`, and `Cache-Control: private, no-store`.
 * `POST /api/v1/admin/community/repitch` (`owner`, staff MFA): Enforces entry cap (`100_000`) and aggregate decoded blob cap (`512 MiB`), verifies optional migration cert + full hash chain + source server PQ signatures, requires valid 96-hex `sha384` on every `blob_manifest` and every uploaded blob, checks `UserIdentityKey.{id, device_id}` collisions, refuses overwriting existing `<uuid>.enc` files, flushes DB + PostgreSQL `setval` first, stages blobs via `O_CREAT | O_EXCL | O_NOFOLLOW` (`0o600`), and atomically commits with `os.replace()` (unlinking temps/placed files on failure).
+
+---
+
+## 21. Phase 16 — Merkle-Batch Envelopes, PQ-TreeKEM v2 & Multi-Worker Scale
+
+### 21.1 Capabilities & Migration `0028`
+
+* `GET /api/v1/info` advertises `"merkle_batch_v1"` and `"treekem_v2"`.
+* **Alembic Head:** `0028_phase16_merkle_treekem_scale`
+  * Extends `channels` with `key_distribution_mode` (`'pairwise' | 'treekem_v2'`, default `'pairwise'`).
+  * Extends `channel_key_envelopes` with nullable `merkle_root` (`BYTEA`, 48 B), `merkle_proof_json` (`JSONB`), and `merkle_leaf_count` (`INTEGER`).
+  * Adds `channel_treekem_nodes`, `channel_treekem_commits`, `distributed_room_state`, `distributed_rate_limits`, and `ws_pubsub_overflow`.
+
+### 21.2 Single-Prefix PQ Domains (`vectors/pqc_scale_v2_vectors.json`)
+
+All Hybrid `Ed25519 + ML-DSA-65` signatures use a **single** domain prefix passed to `sig_sign` / `sig_verify` (never double-prefixed with `MSG_SIG_DOMAIN`):
+
+* `CEK_MERKLE_LEAF_DOMAIN = b"campfire-cek-merkle-leaf-v1|"` — `leaf_hash = SHA-384(domain || cek_envelope_sig_payload)`.
+* `CEK_MERKLE_NODE_DOMAIN = b"campfire-cek-merkle-node-v1|"` — `node_hash = SHA-384(domain || left_48B || right_48B)` (odd trailing nodes are promoted as-is, never duplicated).
+* `CEK_MERKLE_BATCH_SIG_DOMAIN = b"campfire-cek-merkle-batch-sig-v1|"` — signs exact 92-byte payload `channel_id_16B || epoch_be64 || sender_device_id_16B || merkle_root_48B || leaf_count_be32`.
+* `TREEKEM_COMMIT_SIG_DOMAIN = b"campfire-treekem-commit-sig-v2|"` — signs canonical compact UTF-8 JSON (`sort_keys=True, separators=(",", ":"), ensure_ascii=False`) over `{channel_id, copath_ciphertexts, epoch, leaf_count, removed_leaf_indices, sender_device_id, updated_nodes}` where:
+  * `updated_nodes[]` elements are strictly `{encrypted_node_priv_b64, node_idx, node_pub_b64}`, sorted by `node_idx`.
+  * `copath_ciphertexts[]` elements are strictly `{kem_ciphertext_b64, node_idx, target_node_idx, wrapped_path_secret_b64}`, sorted by `(node_idx, target_node_idx)`.
+  * `removed_leaf_indices` is deduplicated and sorted ascending.
+
+### 21.3 Merkle-Batch CEK Envelope Wire Contract
+
+* `POST /api/v1/channels/{channel_id}/keys/envelopes` (alias `POST /api/v1/channels/{channel_id}/envelopes`):
+  * `mode = "merkle_batch"` requires 48-byte base64 `merkle_root`, 3373-byte base64 `batch_sig`, `leaf_count == len(envelopes)`, and per-envelope `merkle_proof: [{"hash": "<96-char lowercase hex>", "side": "L"|"R"}]` (bounded to `MAX_MERKLE_PROOF_DEPTH = 32` and `<= (leaf_count - 1).bit_length()`).
+  * Each proof step must be an exact 2-key object `{"hash", "side"}`.
+  * Federated 1:1 DM outbox forwarding rejects `mode = "merkle_batch"` (`400 Bad Request`) because remote delivery carries per-envelope `sender_sig`; legacy mode remains supported.
+* `GET /api/v1/channels/{channel_id}/envelopes/me`: returns nullable `merkle_root` (base64 48 B), `merkle_proof`, and `merkle_leaf_count` so receivers can independently verify `batch_sig` and inclusion proofs.
+
+### 21.4 Hybrid PQ-TreeKEM v2 Endpoints & Blanking Rules
+
+* Suite version: `mlkem768-mldsa65-aes256gcm-treekem-v2`.
+* `GET /api/v1/channels/{channel_id}/keys/tree`: returns current `key_distribution_mode`, `current_key_epoch`, `leaf_count`, and active public nodes.
+* `POST /api/v1/channels/{channel_id}/keys/tree/commit`:
+  * **Authorization:** Non-DM channels require `auth.role in STAFF_ROLES`, staff MFA enrollment, and not being in `room_state.is_kicked_excluded`. Guests and revoked/non-matching `sender_device_id` are rejected.
+  * **Canonical Request Schema:**
+    * `epoch` (must strictly equal `current_key_epoch + 1`; atomic CAS prevents fork races), `sender_device_id`, `leaf_count >= 1`, `sender_sig_b64` (3373 B base64), `rotation_reason`.
+    * `updated_nodes[]`: `{node_idx, node_pub_b64 (1216 B exact), encrypted_node_priv_b64, device_id?}`. Non-null `device_id`s must belong to active, non-revoked, non-banned, non-guest, non-remote authorized channel members (with `BotChannelGrant` enforced for bots).
+    * `copath_ciphertexts[]`: `{node_idx, target_node_idx, kem_ciphertext_b64 (1120 B exact), wrapped_path_secret_b64}`.
+    * `removed_leaf_indices`: unique leaf indices in `[0, leaf_count - 1]`.
+  * **Tree Indexing & Blanking:** For `capacity = 1 if leaf_count <= 1 else 1 << (leaf_count - 1).bit_length()`, `max_node_idx = 2 * capacity - 2`, and each removed leaf `r` maps to heap node index `(capacity - 1) + r`. Before applying `updated_nodes`, the server blanks every removed leaf node **and** its ancestor chain up to root `0`. Any commit that re-inserts a removed leaf node index in `updated_nodes`, contains duplicate/out-of-range indices, or fails `sender_sig_b64` verification is rejected (`400`/`422`).
+  * Persists the full canonical commit payload (including `encrypted_node_priv_b64`) in `channel_treekem_commits.commit_json` and broadcasts WS `treekem_commit`.
+* `GET /api/v1/channels/{channel_id}/keys/tree/commits?since_epoch=1&limit=200`: returns persisted canonical commits and signatures.
+
+### 21.5 Pluggable Multi-Worker `scale_backend`
+
+* Configured via `CAMPFIRE_SCALE_BACKEND` (`"memory" | "postgres" | "redis"`, default `"memory"`), `CAMPFIRE_REDIS_URL` (`SecretStr | None`), and `CAMPFIRE_WORKER_ID`.
+* Default `"memory"` mode preserves single-process zero-overhead operation (no extra background loops or external dependencies).
+* `"postgres"` mode provides `PostgresWsFanout` (`LISTEN/NOTIFY` with `ws_pubsub_overflow` fallback for payloads `> 7500 B` and `origin_worker_id` echo suppression), `PostgresRoomBackend` (`pg_advisory_xact_lock` + version CAS + `claim_seat_atomic`), and `PostgresRateLimiter` (atomic shared-window CAS), with periodic lifespan cleanup for `distributed_rate_limits` and stale `ws_pubsub_overflow` rows.
+* `"redis"` mode provides optional lazy-imported `RedisWsFanout`, `RedisRoomBackend` (with atomic Lua `claim_seat_atomic`), and `RedisRateLimiter`.
+* Remote `disconnect_user` fanout deliveries suppress echo amplification on `activity_updated`, and fanout publish failures are logged as warnings without aborting local socket delivery.

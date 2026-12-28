@@ -8,6 +8,7 @@ import json
 import logging
 import secrets
 from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 from uuid import UUID, uuid4
 
@@ -227,12 +228,20 @@ class PostgresWsFanout:
         await handler(data)
         return True
 
-    async def cleanup_overflow(self, *, keep_ids: set[UUID] | None = None) -> int:
+    async def cleanup_overflow(
+        self,
+        *,
+        keep_ids: set[UUID] | None = None,
+        max_age_seconds: float | None = None,
+    ) -> int:
         """Delete stale overflow rows (optional helper for periodic maintenance)."""
         async with self._session_factory() as db:
             stmt = delete(WsPubsubOverflow)
             if keep_ids:
                 stmt = stmt.where(WsPubsubOverflow.id.notin_(keep_ids))
+            if max_age_seconds is not None:
+                cutoff = datetime.now(UTC) - timedelta(seconds=max_age_seconds)
+                stmt = stmt.where(WsPubsubOverflow.created_at <= cutoff)
             res = await db.execute(stmt)
             await db.commit()
             return int(res.rowcount or 0)

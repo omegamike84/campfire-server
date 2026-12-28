@@ -51,6 +51,7 @@ def upgrade() -> None:
     ) as batch_op:
         batch_op.add_column(sa.Column("merkle_root", sa.LargeBinary(), nullable=True))
         batch_op.add_column(sa.Column("merkle_proof_json", _JSONB, nullable=True))
+        batch_op.add_column(sa.Column("merkle_leaf_count", sa.Integer(), nullable=True))
 
     # 3. Hybrid PQ-TreeKEM public ratchet tree nodes.
     op.create_table(
@@ -201,6 +202,7 @@ def downgrade() -> None:
         "channel_key_envelopes",
         recreate="always" if is_sqlite else "auto",
     ) as batch_op:
+        batch_op.drop_column("merkle_leaf_count")
         batch_op.drop_column("merkle_proof_json")
         batch_op.drop_column("merkle_root")
 

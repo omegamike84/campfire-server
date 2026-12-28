@@ -199,6 +199,7 @@ CEK_MERKLE_NODE_DOMAIN: Final[bytes] = b"campfire-cek-merkle-node-v1|"
 CEK_MERKLE_BATCH_SIG_DOMAIN: Final[bytes] = b"campfire-cek-merkle-batch-sig-v1|"
 TREEKEM_COMMIT_SIG_DOMAIN: Final[bytes] = b"campfire-treekem-commit-sig-v2|"
 MERKLE_HASH_LEN: Final[int] = FINGERPRINT_SHA384_LEN  # 48 B (SHA-384)
+MAX_MERKLE_PROOF_DEPTH: Final[int] = 32
 
 
 def canonical_json_bytes(obj: Any) -> bytes:
@@ -2763,16 +2764,28 @@ def verify_merkle_proof(
     leaf_hash: bytes,
     proof: list[dict[str, Any]] | tuple[dict[str, Any], ...],
     expected_root: bytes,
+    *,
+    leaf_count: int | None = None,
 ) -> bool:
     """Verify a SHA-384 Merkle inclusion proof against ``expected_root``.
 
-    Strictly accepts steps formatted as ``{"hash": "<96-char lowercase hex>", "side": "L"|"R"}``.
+    Strictly accepts bounded steps formatted as exact 2-key dicts:
+    ``{"hash": "<96-char lowercase hex>", "side": "L"|"R"}``.
     """
     if len(leaf_hash) != MERKLE_HASH_LEN or len(expected_root) != MERKLE_HASH_LEN:
         return False
+    if not isinstance(proof, (list, tuple)):
+        return False
+    if len(proof) > MAX_MERKLE_PROOF_DEPTH:
+        return False
+    if leaf_count is not None:
+        if not _is_strict_int(leaf_count) or leaf_count < 1:
+            return False
+        if len(proof) > (leaf_count - 1).bit_length():
+            return False
     cur = leaf_hash
     for step in proof:
-        if not isinstance(step, dict):
+        if not isinstance(step, dict) or set(step.keys()) != {"hash", "side"}:
             return False
         side = step.get("side")
         hash_hex = step.get("hash")
@@ -2882,6 +2895,43 @@ async def verify_merkle_batch_sig_async(
     )
 
 
+def treekem_capacity(leaf_count: int) -> int:
+    """Return power-of-two capacity for a left-balanced complete binary TreeKEM tree."""
+    if not _is_strict_int(leaf_count) or leaf_count < 1:
+        raise ValueError(f"leaf_count must be a positive integer, got {leaf_count!r}")
+    return 1 if leaf_count <= 1 else (1 << (leaf_count - 1).bit_length())
+
+
+def treekem_max_node_index(leaf_count: int) -> int:
+    """Return inclusive maximum TreeKEM node index ``2 * capacity - 2``."""
+    return 2 * treekem_capacity(leaf_count) - 2
+
+
+def treekem_leaf_node_index(leaf_idx: int, leaf_count: int) -> int:
+    """Return binary-heap node index for leaf ``leaf_idx`` (``0 <= leaf_idx < leaf_count``)."""
+    if not _is_strict_int(leaf_idx) or leaf_idx < 0 or leaf_idx >= leaf_count:
+        raise ValueError(f"leaf_idx must be in [0, {leaf_count - 1}], got {leaf_idx!r}")
+    return (treekem_capacity(leaf_count) - 1) + leaf_idx
+
+
+def treekem_dirty_nodes_for_removals(
+    removed_leaf_indices: list[int] | tuple[int, ...],
+    leaf_count: int,
+) -> set[int]:
+    """Return all leaf nodes and ancestor nodes up to root ``0`` dirty from removals."""
+    dirty: set[int] = set()
+    for r_leaf in removed_leaf_indices:
+        node = treekem_leaf_node_index(r_leaf, leaf_count)
+        while True:
+            if node in dirty:
+                break
+            dirty.add(node)
+            if node == 0:
+                break
+            node = (node - 1) // 2
+    return dirty
+
+
 def build_treekem_commit_sig_payload(
     *,
     channel_id: UUID | str,
@@ -2893,12 +2943,30 @@ def build_treekem_commit_sig_payload(
     removed_leaf_indices: list[int] | tuple[int, ...],
 ) -> bytes:
     """Build canonical UTF-8 JSON bytes for a Hybrid PQ-TreeKEM v2 commit signature."""
-    sorted_updated = sorted(updated_nodes, key=lambda n: int(n["node_idx"]))
-    sorted_copath = sorted(
-        copath_ciphertexts,
-        key=lambda c: (int(c["node_idx"]), int(c["target_node_idx"])),
+    sorted_updated = sorted(
+        (
+            {
+                "encrypted_node_priv_b64": str(n["encrypted_node_priv_b64"]),
+                "node_idx": int(n["node_idx"]),
+                "node_pub_b64": str(n["node_pub_b64"]),
+            }
+            for n in updated_nodes
+        ),
+        key=lambda n: n["node_idx"],
     )
-    sorted_removed = sorted(int(i) for i in removed_leaf_indices)
+    sorted_copath = sorted(
+        (
+            {
+                "kem_ciphertext_b64": str(c["kem_ciphertext_b64"]),
+                "node_idx": int(c["node_idx"]),
+                "target_node_idx": int(c["target_node_idx"]),
+                "wrapped_path_secret_b64": str(c["wrapped_path_secret_b64"]),
+            }
+            for c in copath_ciphertexts
+        ),
+        key=lambda c: (c["node_idx"], c["target_node_idx"]),
+    )
+    sorted_removed = sorted({int(i) for i in removed_leaf_indices})
     return canonical_json_bytes(
         {
             "channel_id": str(channel_id).strip().lower(),

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import json
 import logging
 import time
@@ -116,7 +117,13 @@ class AppWsHub:
     async def _publish_fanout(self, op: str, **kwargs: Any) -> None:
         if self._fanout_backend is None:
             return
-        await self._fanout_backend.publish(self._fanout_channel, {"op": op, **kwargs})
+        try:
+            await self._fanout_backend.publish(self._fanout_channel, {"op": op, **kwargs})
+        except Exception as exc:
+            logger.warning(
+                "ws fanout publish failed",
+                extra={"op": op, "error": type(exc).__name__},
+            )
 
     async def _handle_remote_event(self, event: dict[str, Any]) -> None:
         op = event.get("op")
@@ -706,9 +713,15 @@ class AppWsHub:
                 payload=payload,
             )
         if type(self).send_to_user is not AppWsHub.send_to_user:
+            accepts_fanout = "_from_fanout" in inspect.signature(
+                type(self).send_to_user
+            ).parameters
             sent = 0
             for uid in dedup_ids:
-                sent += await self.send_to_user(uid, event_type, payload, _from_fanout=True)
+                if accepts_fanout:
+                    sent += await self.send_to_user(uid, event_type, payload, _from_fanout=True)
+                else:
+                    sent += await self.send_to_user(uid, event_type, payload)
             return sent
         targets: list[WsConnection] = []
         for ukey in seen_users:
@@ -866,7 +879,7 @@ class AppWsHub:
                     )
                 closed += 1
         if cleared_audience and not was_guest:
-            if self._activity_cleared_callback is not None:
+            if not _from_fanout and self._activity_cleared_callback is not None:
                 await self._activity_cleared_callback(ukey, cleared_audience)
             else:
                 recipients = {
@@ -879,6 +892,7 @@ class AppWsHub:
                         recipients,
                         "activity_updated",
                         {"user_id": ukey, "activity": None},
+                        _from_fanout=_from_fanout,
                     )
         return closed
 

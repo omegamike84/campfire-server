@@ -30,8 +30,12 @@ from campfire_server.db.models import (
     ChannelKeyEpoch,
     ChannelMember,
     ChannelTreeKemNode,
+    DmParticipant,
+    DmThread,
     Invite,
+    ServerSettings,
     User,
+    UserIdentityKey,
     WsPubsubOverflow,
 )
 from campfire_server.main import create_app
@@ -281,7 +285,7 @@ def test_alembic_0028_upgrade_downgrade_round_trip(tmp_path: Path) -> None:
     ch_cols = {c["name"] for c in insp.get_columns("channels")}
     assert "key_distribution_mode" in ch_cols
     env_cols = {c["name"] for c in insp.get_columns("channel_key_envelopes")}
-    assert {"merkle_root", "merkle_proof_json"}.issubset(env_cols)
+    assert {"merkle_root", "merkle_proof_json", "merkle_leaf_count"}.issubset(env_cols)
 
     command.downgrade(cfg, "0027_phase15_immortal_hearth_keeper")
     insp_down = inspect(eng)
@@ -294,7 +298,7 @@ def test_alembic_0028_upgrade_downgrade_round_trip(tmp_path: Path) -> None:
         "ws_pubsub_overflow",
     }.intersection(tables_down)
     assert "key_distribution_mode" not in {c["name"] for c in insp_down.get_columns("channels")}
-    assert not {"merkle_root", "merkle_proof_json"}.intersection(
+    assert not {"merkle_root", "merkle_proof_json", "merkle_leaf_count"}.intersection(
         {c["name"] for c in insp_down.get_columns("channel_key_envelopes")}
     )
 
@@ -450,6 +454,7 @@ def test_merkle_batch_upload_fetch_and_rejections(tmp_path: Path) -> None:
             assert len(fetched) == 1
             assert fetched[0]["merkle_root"] == _b64(root)
             assert fetched[0]["merkle_proof"] is not None
+            assert fetched[0]["merkle_leaf_count"] == len(raw_items)
             carol_sig_payload = build_cek_envelope_sig_payload(
                 str(ch_id),
                 1,
@@ -520,6 +525,12 @@ def test_treekem_commit_verify_blanking_and_history(tmp_path: Path) -> None:
             owner = _register_user_with_device(
                 client, sync_factory, username="leader", role="owner"
             )
+            with sync_factory() as db:
+                u = db.get(User, owner["user_id"])
+                assert u is not None
+                u.role = "owner"
+                u.mfa_enabled = True
+                db.commit()
             member = _register_user_with_device(client, sync_factory, username="peer")
             ch_id = _seed_channel_and_epoch(
                 sync_factory,
@@ -534,19 +545,38 @@ def test_treekem_commit_verify_blanking_and_history(tmp_path: Path) -> None:
             assert r_init.json()["suite_version"] == PQC_TREEKEM_SUITE_VERSION
             assert r_init.json()["nodes"] == []
 
-            # Invalid signature rejected
+            # Invalid signature rejected (using canonical pqc_scale_v2_vectors.json schema)
             node0_pub = _b64(kem_keygen().public_key)
             node1_pub = _b64(kem_keygen().public_key)
+            node2_pub = _b64(kem_keygen().public_key)
+            enc_priv0 = _b64(os.urandom(2460))
+            enc_priv1 = _b64(os.urandom(2460))
+            enc_priv2 = _b64(os.urandom(2460))
             updated_nodes = [
-                {"node_idx": 1, "kem_pub": node1_pub, "device_id": str(member["device_id"])},
-                {"node_idx": 0, "kem_pub": node0_pub, "device_id": str(owner["device_id"])},
+                {
+                    "node_idx": 1,
+                    "node_pub_b64": node1_pub,
+                    "encrypted_node_priv_b64": enc_priv1,
+                    "device_id": str(owner["device_id"]),
+                },
+                {
+                    "node_idx": 2,
+                    "node_pub_b64": node2_pub,
+                    "encrypted_node_priv_b64": enc_priv2,
+                    "device_id": str(member["device_id"]),
+                },
+                {
+                    "node_idx": 0,
+                    "node_pub_b64": node0_pub,
+                    "encrypted_node_priv_b64": enc_priv0,
+                },
             ]
             copath = [
                 {
                     "node_idx": 0,
-                    "target_node_idx": 1,
-                    "kem_ciphertext": _b64(os.urandom(HYBRID_KEM_CT_LEN)),
-                    "wrapped_secret": _b64(os.urandom(60)),
+                    "target_node_idx": 2,
+                    "kem_ciphertext_b64": _b64(os.urandom(HYBRID_KEM_CT_LEN)),
+                    "wrapped_path_secret_b64": _b64(os.urandom(60)),
                 }
             ]
             bad_sig = sig_sign(
@@ -563,12 +593,12 @@ def test_treekem_commit_verify_blanking_and_history(tmp_path: Path) -> None:
                     "updated_nodes": updated_nodes,
                     "copath_ciphertexts": copath,
                     "removed_leaf_indices": [],
-                    "commit_sig": _b64(bad_sig),
+                    "sender_sig_b64": _b64(bad_sig),
                 },
             )
             assert r_bad.status_code == 400, r_bad.text
 
-            # Valid commit by owner advances epoch 1 -> 2
+            # Valid commit by MFA-enabled owner advances epoch 1 -> 2
             sig_ep2 = sign_treekem_commit(
                 owner["ik_kp"].private_key,
                 channel_id=ch_id,
@@ -589,11 +619,15 @@ def test_treekem_commit_verify_blanking_and_history(tmp_path: Path) -> None:
                     "updated_nodes": updated_nodes,
                     "copath_ciphertexts": copath,
                     "removed_leaf_indices": [],
-                    "commit_sig": _b64(sig_ep2),
+                    "sender_sig_b64": _b64(sig_ep2),
                 },
             )
             assert r_ep2.status_code == 201, r_ep2.text
             assert r_ep2.json()["epoch"] == 2
+            assert (
+                r_ep2.json()["commit_json"]["updated_nodes"][0]["encrypted_node_priv_b64"]
+                == enc_priv0
+            )
 
             # Stale epoch rejected
             r_stale = client.post(
@@ -606,60 +640,67 @@ def test_treekem_commit_verify_blanking_and_history(tmp_path: Path) -> None:
                     "updated_nodes": updated_nodes,
                     "copath_ciphertexts": copath,
                     "removed_leaf_indices": [],
-                    "commit_sig": _b64(sig_ep2),
+                    "sender_sig_b64": _b64(sig_ep2),
                 },
             )
             assert r_stale.status_code == 409, r_stale.text
 
-            # Valid commit by regular member removes/blanks node 1 and advances epoch 2 -> 3
+            # Remove leaf index 1 (heap node index 2 when leaf_count=2) and update root 0
             new_node0_pub = _b64(kem_keygen().public_key)
+            new_enc_priv0 = _b64(os.urandom(2460))
             updated_ep3 = [
-                {"node_idx": 0, "kem_pub": new_node0_pub, "device_id": str(owner["device_id"])}
+                {
+                    "node_idx": 0,
+                    "node_pub_b64": new_node0_pub,
+                    "encrypted_node_priv_b64": new_enc_priv0,
+                }
             ]
             sig_ep3 = sign_treekem_commit(
-                member["ik_kp"].private_key,
+                owner["ik_kp"].private_key,
                 channel_id=ch_id,
                 epoch=3,
-                sender_device_id=member["device_id"],
-                leaf_count=1,
+                sender_device_id=owner["device_id"],
+                leaf_count=2,
                 updated_nodes=updated_ep3,
                 copath_ciphertexts=[],
                 removed_leaf_indices=[1],
             )
             r_ep3 = client.post(
                 f"/api/v1/channels/{ch_id}/keys/tree/commit",
-                headers=member["headers"],
+                headers=owner["headers"],
                 json={
                     "epoch": 3,
-                    "sender_device_id": str(member["device_id"]),
-                    "leaf_count": 1,
+                    "sender_device_id": str(owner["device_id"]),
+                    "leaf_count": 2,
                     "updated_nodes": updated_ep3,
                     "copath_ciphertexts": [],
                     "removed_leaf_indices": [1],
-                    "commit_sig": _b64(sig_ep3),
+                    "sender_sig_b64": _b64(sig_ep3),
                 },
             )
             assert r_ep3.status_code == 201, r_ep3.text
 
-            # Verify node 1 is blanked/deleted and channel switched to treekem_v2
+            # Verify removed leaf node 2 is deleted, sibling leaf node 1 survives, root 0 updated
             r_tree = client.get(f"/api/v1/channels/{ch_id}/keys/tree", headers=owner["headers"])
             assert r_tree.status_code == 200
             tree = r_tree.json()
             assert tree["key_distribution_mode"] == "treekem_v2"
             assert tree["current_key_epoch"] == 3
-            assert tree["leaf_count"] == 1
-            assert [n["node_index"] for n in tree["nodes"]] == [0]
+            assert tree["leaf_count"] == 2
+            assert [n["node_index"] for n in tree["nodes"]] == [0, 1]
             assert tree["nodes"][0]["kem_pub"] == new_node0_pub
 
             with sync_factory() as db:
-                remaining = db.execute(
-                    select(ChannelTreeKemNode.node_index).where(
-                        ChannelTreeKemNode.channel_id == ch_id
-                    )
-                ).scalars().all()
-                assert remaining == [0]
+                remaining = sorted(
+                    db.execute(
+                        select(ChannelTreeKemNode.node_index).where(
+                            ChannelTreeKemNode.channel_id == ch_id
+                        )
+                    ).scalars().all()
+                )
+                assert remaining == [0, 1]
 
-            # List commits since epoch 2
+            # List commits since epoch 2 and confirm canonical fields preserved
             r_commits = client.get(
                 f"/api/v1/channels/{ch_id}/keys/tree/commits?since_epoch=2",
                 headers=owner["headers"],
@@ -667,6 +708,9 @@ def test_treekem_commit_verify_blanking_and_history(tmp_path: Path) -> None:
             assert r_commits.status_code == 200
             commits = r_commits.json()["commits"]
             assert [c["epoch"] for c in commits] == [2, 3]
+            assert commits[1]["commit_json"]["updated_nodes"][0]["encrypted_node_priv_b64"] == (
+                new_enc_priv0
+            )
     finally:
         eng.dispose()
 
@@ -950,3 +994,640 @@ def test_pqc_scale_v2_sdk_vectors() -> None:
         )
         is True
     )
+
+
+def test_treekem_commit_rbac_mfa_and_kicked_exclusion(tmp_path: Path) -> None:
+    app, eng, sync_factory, _ = _build_test_app(tmp_path)
+    try:
+        with TestClient(app) as client:
+            owner = _register_user_with_device(
+                client, sync_factory, username="staff_mfa", role="owner"
+            )
+            staff_no_mfa = _register_user_with_device(
+                client, sync_factory, username="staff_nomfa", role="moderator"
+            )
+            member = _register_user_with_device(
+                client, sync_factory, username="regular", role="member"
+            )
+            with sync_factory() as db:
+                u_owner = db.get(User, owner["user_id"])
+                assert u_owner is not None
+                u_owner.role = "owner"
+                u_owner.mfa_enabled = True
+                u_mod = db.get(User, staff_no_mfa["user_id"])
+                assert u_mod is not None
+                u_mod.role = "moderator"
+                u_mod.mfa_enabled = False
+                s_cfg = db.get(ServerSettings, 1)
+                if s_cfg is not None:
+                    s_cfg.require_mfa_for_staff = True
+                db.commit()
+
+            ch_id = _seed_channel_and_epoch(
+                sync_factory,
+                owner_id=owner["user_id"],
+                owner_device_id=owner["device_id"],
+                member_ids=[staff_no_mfa["user_id"], member["user_id"]],
+            )
+
+            def _make_commit(actor: dict[str, Any]) -> dict[str, Any]:
+                nodes = [
+                    {
+                        "node_idx": 0,
+                        "node_pub_b64": _b64(kem_keygen().public_key),
+                        "encrypted_node_priv_b64": _b64(os.urandom(2460)),
+                    }
+                ]
+                sig = sign_treekem_commit(
+                    actor["ik_kp"].private_key,
+                    channel_id=ch_id,
+                    epoch=2,
+                    sender_device_id=actor["device_id"],
+                    leaf_count=1,
+                    updated_nodes=nodes,
+                    copath_ciphertexts=[],
+                    removed_leaf_indices=[],
+                )
+                return {
+                    "epoch": 2,
+                    "sender_device_id": str(actor["device_id"]),
+                    "leaf_count": 1,
+                    "updated_nodes": nodes,
+                    "copath_ciphertexts": [],
+                    "removed_leaf_indices": [],
+                    "sender_sig_b64": _b64(sig),
+                }
+
+            # 1. Non-staff rejected (403)
+            r_mem = client.post(
+                f"/api/v1/channels/{ch_id}/keys/tree/commit",
+                headers=member["headers"],
+                json=_make_commit(member),
+            )
+            assert r_mem.status_code == 403, r_mem.text
+
+            # 2. Staff without MFA rejected (403)
+            r_nomfa = client.post(
+                f"/api/v1/channels/{ch_id}/keys/tree/commit",
+                headers=staff_no_mfa["headers"],
+                json=_make_commit(staff_no_mfa),
+            )
+            assert r_nomfa.status_code == 403, r_nomfa.text
+
+            # 3. Kicked staff excluded (403)
+            asyncio.run(app.state.room_state.record_kick_exclusion(ch_id, owner["user_id"]))
+            r_kicked = client.post(
+                f"/api/v1/channels/{ch_id}/keys/tree/commit",
+                headers=owner["headers"],
+                json=_make_commit(owner),
+            )
+            assert r_kicked.status_code == 403, r_kicked.text
+    finally:
+        eng.dispose()
+
+
+def test_treekem_removal_maps_leaf_to_heap_node_and_validates_bounds(tmp_path: Path) -> None:
+    app, eng, sync_factory, _ = _build_test_app(tmp_path)
+    try:
+        with TestClient(app) as client:
+            owner = _register_user_with_device(
+                client, sync_factory, username="tree_owner", role="owner"
+            )
+            guest_user = _register_user_with_device(
+                client, sync_factory, username="guest_u", role="member"
+            )
+            revoked_user = _register_user_with_device(
+                client, sync_factory, username="revoked_u", role="member"
+            )
+            with sync_factory() as db:
+                u_owner = db.get(User, owner["user_id"])
+                assert u_owner is not None
+                u_owner.role = "owner"
+                u_owner.mfa_enabled = True
+                u_guest = db.get(User, guest_user["user_id"])
+                assert u_guest is not None
+                u_guest.role = "guest"
+                k_rev = db.execute(
+                    select(UserIdentityKey).where(
+                        UserIdentityKey.device_id == revoked_user["device_id"]
+                    )
+                ).scalar_one()
+                from datetime import UTC, datetime
+
+                k_rev.revoked_at = datetime.now(UTC)
+                db.commit()
+
+            ch_id = _seed_channel_and_epoch(
+                sync_factory,
+                owner_id=owner["user_id"],
+                owner_device_id=owner["device_id"],
+                member_ids=[],
+            )
+            # Seed complete 4-leaf binary heap (nodes 0..6; leaves 0..3 -> nodes 3..6)
+            with sync_factory() as db:
+                for n_idx in range(7):
+                    db.add(
+                        ChannelTreeKemNode(
+                            channel_id=ch_id,
+                            node_index=n_idx,
+                            device_id=owner["device_id"] if n_idx >= 3 else None,
+                            kem_pub=kem_keygen().public_key,
+                            generation_epoch=1,
+                        )
+                    )
+                db.commit()
+
+            dummy_enc_priv = _b64(os.urandom(2460))
+
+            # Reject duplicate removed_leaf_indices
+            r_dup = client.post(
+                f"/api/v1/channels/{ch_id}/keys/tree/commit",
+                headers=owner["headers"],
+                json={
+                    "epoch": 2,
+                    "sender_device_id": str(owner["device_id"]),
+                    "leaf_count": 4,
+                    "updated_nodes": [],
+                    "copath_ciphertexts": [],
+                    "removed_leaf_indices": [0, 0],
+                    "sender_sig_b64": _b64(os.urandom(3373)),
+                },
+            )
+            assert r_dup.status_code == 422, r_dup.text
+
+            # Reject out-of-range removed_leaf_indices
+            r_oor = client.post(
+                f"/api/v1/channels/{ch_id}/keys/tree/commit",
+                headers=owner["headers"],
+                json={
+                    "epoch": 2,
+                    "sender_device_id": str(owner["device_id"]),
+                    "leaf_count": 4,
+                    "updated_nodes": [],
+                    "copath_ciphertexts": [],
+                    "removed_leaf_indices": [4],
+                    "sender_sig_b64": _b64(os.urandom(3373)),
+                },
+            )
+            assert r_oor.status_code == 422, r_oor.text
+
+            # Reject re-insertion of removed leaf node (leaf 0 -> heap node 3)
+            r_reinsert = client.post(
+                f"/api/v1/channels/{ch_id}/keys/tree/commit",
+                headers=owner["headers"],
+                json={
+                    "epoch": 2,
+                    "sender_device_id": str(owner["device_id"]),
+                    "leaf_count": 4,
+                    "updated_nodes": [
+                        {
+                            "node_idx": 3,
+                            "node_pub_b64": _b64(kem_keygen().public_key),
+                            "encrypted_node_priv_b64": dummy_enc_priv,
+                        }
+                    ],
+                    "copath_ciphertexts": [],
+                    "removed_leaf_indices": [0],
+                    "sender_sig_b64": _b64(os.urandom(3373)),
+                },
+            )
+            assert r_reinsert.status_code == 422, r_reinsert.text
+
+            # Reject wrong node_pub_b64 length (!= 1216)
+            r_bad_len = client.post(
+                f"/api/v1/channels/{ch_id}/keys/tree/commit",
+                headers=owner["headers"],
+                json={
+                    "epoch": 2,
+                    "sender_device_id": str(owner["device_id"]),
+                    "leaf_count": 4,
+                    "updated_nodes": [
+                        {
+                            "node_idx": 0,
+                            "node_pub_b64": _b64(os.urandom(64)),
+                            "encrypted_node_priv_b64": dummy_enc_priv,
+                        }
+                    ],
+                    "copath_ciphertexts": [],
+                    "removed_leaf_indices": [],
+                    "sender_sig_b64": _b64(os.urandom(3373)),
+                },
+            )
+            assert r_bad_len.status_code in (400, 422), r_bad_len.text
+
+            # Reject guest device_id and revoked device_id
+            for bad_dev, expected in (
+                (guest_user["device_id"], 403),
+                (revoked_user["device_id"], 404),
+            ):
+                r_bad_dev = client.post(
+                    f"/api/v1/channels/{ch_id}/keys/tree/commit",
+                    headers=owner["headers"],
+                    json={
+                        "epoch": 2,
+                        "sender_device_id": str(owner["device_id"]),
+                        "leaf_count": 4,
+                        "updated_nodes": [
+                            {
+                                "node_idx": 4,
+                                "node_pub_b64": _b64(kem_keygen().public_key),
+                                "encrypted_node_priv_b64": dummy_enc_priv,
+                                "device_id": str(bad_dev),
+                            }
+                        ],
+                        "copath_ciphertexts": [],
+                        "removed_leaf_indices": [],
+                        "sender_sig_b64": _b64(os.urandom(3373)),
+                    },
+                )
+                assert r_bad_dev.status_code == expected, r_bad_dev.text
+
+            # Valid commit removing leaf 0 with NO updated_nodes:
+            # blanks leaf node 3 AND dirty ancestor chain {1, 0}, leaving {2, 4, 5, 6}!
+            sig_rm = sign_treekem_commit(
+                owner["ik_kp"].private_key,
+                channel_id=ch_id,
+                epoch=2,
+                sender_device_id=owner["device_id"],
+                leaf_count=4,
+                updated_nodes=[],
+                copath_ciphertexts=[],
+                removed_leaf_indices=[0],
+            )
+            r_rm = client.post(
+                f"/api/v1/channels/{ch_id}/keys/tree/commit",
+                headers=owner["headers"],
+                json={
+                    "epoch": 2,
+                    "sender_device_id": str(owner["device_id"]),
+                    "leaf_count": 4,
+                    "updated_nodes": [],
+                    "copath_ciphertexts": [],
+                    "removed_leaf_indices": [0],
+                    "sender_sig_b64": _b64(sig_rm),
+                },
+            )
+            assert r_rm.status_code == 201, r_rm.text
+            with sync_factory() as db:
+                remaining = sorted(
+                    db.execute(
+                        select(ChannelTreeKemNode.node_index).where(
+                            ChannelTreeKemNode.channel_id == ch_id
+                        )
+                    ).scalars().all()
+                )
+                assert remaining == [2, 4, 5, 6]
+    finally:
+        eng.dispose()
+
+
+def test_merkle_proof_depth_bounds_and_exact_keys(tmp_path: Path) -> None:
+    leaf = os.urandom(MERKLE_HASH_LEN)
+    deep_proof = [{"hash": os.urandom(MERKLE_HASH_LEN).hex(), "side": "R"} for _ in range(33)]
+    assert verify_merkle_proof(leaf, deep_proof, leaf) is False
+    # Depth > (leaf_count - 1).bit_length() rejected even when <= 32
+    two_step = [{"hash": os.urandom(MERKLE_HASH_LEN).hex(), "side": "R"} for _ in range(2)]
+    assert verify_merkle_proof(leaf, two_step, leaf, leaf_count=2) is False
+    # Extra key rejected
+    bad_step = [{"hash": os.urandom(MERKLE_HASH_LEN).hex(), "side": "R", "extra": "nope"}]
+    assert verify_merkle_proof(leaf, bad_step, leaf) is False
+
+    app, eng, sync_factory, _ = _build_test_app(tmp_path)
+    try:
+        with TestClient(app) as client:
+            owner = _register_user_with_device(
+                client, sync_factory, username="depth_owner", role="owner"
+            )
+            with sync_factory() as db:
+                u = db.get(User, owner["user_id"])
+                assert u is not None
+                u.role = "owner"
+                u.mfa_enabled = True
+                db.commit()
+            ch_id = _seed_channel_and_epoch(
+                sync_factory,
+                owner_id=owner["user_id"],
+                owner_device_id=owner["device_id"],
+                member_ids=[],
+            )
+            r_deep = client.post(
+                f"/api/v1/channels/{ch_id}/keys/envelopes",
+                headers=owner["headers"],
+                json={
+                    "epoch": 1,
+                    "sender_device_id": str(owner["device_id"]),
+                    "mode": "merkle_batch",
+                    "merkle_root": _b64(os.urandom(MERKLE_HASH_LEN)),
+                    "batch_sig": _b64(os.urandom(3373)),
+                    "leaf_count": 1,
+                    "envelopes": [
+                        {
+                            "recipient_device_id": str(owner["device_id"]),
+                            "kem_ciphertext": _b64(os.urandom(HYBRID_KEM_CT_LEN)),
+                            "wrapped_cek": _b64(os.urandom(60)),
+                            "merkle_proof": deep_proof,
+                        }
+                    ],
+                },
+            )
+            assert r_deep.status_code == 422, r_deep.text
+    finally:
+        eng.dispose()
+
+
+def test_federated_1to1_dm_envelope_upload_and_merkle_batch_rejected(tmp_path: Path) -> None:
+    app, eng, sync_factory, _ = _build_test_app(tmp_path)
+    try:
+        with TestClient(app) as client:
+            alice = _register_user_with_device(client, sync_factory, username="fed_alice")
+            remote_uid = uuid4()
+            remote_dev_id = uuid4()
+            remote_ik = sig_keygen()
+            remote_dk = kem_keygen()
+            dm_id = uuid4()
+            with sync_factory() as db:
+                db.add(
+                    User(
+                        id=remote_uid,
+                        username="bob@peer.example",
+                        display_name="Bob Remote",
+                        home_domain="peer.example",
+                        is_remote=True,
+                        role="member",
+                        status="active",
+                        auth_salt=os.urandom(16),
+                        password_hash="remote-placeholder",
+                    )
+                )
+                db.flush()
+                db.add(
+                    UserIdentityKey(
+                        user_id=remote_uid,
+                        device_id=remote_dev_id,
+                        device_label_ciphertext=b"remote-dev",
+                        ik_sig_pub=remote_ik.public_key,
+                        dk_kem_pub=remote_dk.public_key,
+                        device_self_sig=os.urandom(3373),
+                        fingerprint_sha384=sig_fingerprint_sha384(remote_ik.public_key).hex(),
+                    )
+                )
+                db.add(
+                    Channel(
+                        id=dm_id,
+                        name="dm-fed",
+                        type="dm",
+                        is_private=True,
+                        current_key_epoch=1,
+                    )
+                )
+                db.flush()
+                db.add(ChannelMember(channel_id=dm_id, user_id=alice["user_id"]))
+                db.add(ChannelMember(channel_id=dm_id, user_id=remote_uid))
+                db.add(
+                    DmThread(
+                        id=dm_id,
+                        pair_key=f"{alice['user_id']}:{remote_uid}",
+                        is_group=False,
+                        owner_id=alice["user_id"],
+                    )
+                )
+                db.flush()
+                db.add(DmParticipant(dm_thread_id=dm_id, user_id=alice["user_id"]))
+                db.add(DmParticipant(dm_thread_id=dm_id, user_id=remote_uid))
+                db.add(
+                    ChannelKeyEpoch(
+                        channel_id=dm_id,
+                        epoch=1,
+                        created_by_device_id=alice["device_id"],
+                        rotation_reason="initial",
+                    )
+                )
+                db.commit()
+
+            # 1. merkle_batch rejected (400) for federated 1:1 DM
+            kem_ct_m = os.urandom(HYBRID_KEM_CT_LEN)
+            wrapped_m = os.urandom(60)
+            sig_payload_m = build_cek_envelope_sig_payload(
+                str(dm_id),
+                1,
+                str(alice["device_id"]),
+                str(remote_dev_id),
+                kem_ct_m,
+                wrapped_m,
+            )
+            leaf_m = compute_merkle_leaf_hash(sig_payload_m)
+            root_m, proofs_m = build_merkle_proofs([leaf_m])
+            batch_sig_m = sign_merkle_batch(
+                alice["ik_kp"].private_key,
+                dm_id,
+                1,
+                alice["device_id"],
+                root_m,
+                1,
+            )
+            r_mb = client.post(
+                f"/api/v1/channels/{dm_id}/envelopes",
+                headers=alice["headers"],
+                json={
+                    "epoch": 1,
+                    "sender_device_id": str(alice["device_id"]),
+                    "mode": "merkle_batch",
+                    "merkle_root": _b64(root_m),
+                    "batch_sig": _b64(batch_sig_m),
+                    "leaf_count": 1,
+                    "envelopes": [
+                        {
+                            "recipient_device_id": str(remote_dev_id),
+                            "kem_ciphertext": _b64(kem_ct_m),
+                            "wrapped_cek": _b64(wrapped_m),
+                            "merkle_proof": proofs_m[0],
+                        }
+                    ],
+                },
+            )
+            assert r_mb.status_code == 400, r_mb.text
+
+            # 2. Legacy per-envelope upload succeeds cleanly (no 500 tuple unpack crash!)
+            kem_ct = os.urandom(HYBRID_KEM_CT_LEN)
+            wrapped = os.urandom(60)
+            sig_payload = build_cek_envelope_sig_payload(
+                str(dm_id),
+                1,
+                str(alice["device_id"]),
+                str(remote_dev_id),
+                kem_ct,
+                wrapped,
+            )
+            env_sig = sig_sign(
+                alice["ik_kp"].private_key,
+                sig_payload,
+                domain_prefix=CEK_ENVELOPE_SIG_DOMAIN,
+            )
+            r_leg = client.post(
+                f"/api/v1/channels/{dm_id}/envelopes",
+                headers=alice["headers"],
+                json={
+                    "epoch": 1,
+                    "sender_device_id": str(alice["device_id"]),
+                    "envelopes": [
+                        {
+                            "recipient_device_id": str(remote_dev_id),
+                            "kem_ciphertext": _b64(kem_ct),
+                            "wrapped_cek": _b64(wrapped),
+                            "sender_sig": _b64(env_sig),
+                        }
+                    ],
+                },
+            )
+            assert r_leg.status_code == 201, r_leg.text
+            assert r_leg.json()["stored_count"] == 1
+    finally:
+        eng.dispose()
+
+
+def test_disconnect_user_remote_fanout_does_not_echo_activity_updated() -> None:
+    async def _run() -> None:
+        published: list[tuple[str, dict[str, Any]]] = []
+
+        class _RecordingFanout:
+            worker_id = "worker-b"
+
+            async def publish(self, channel: str, event: dict[str, Any]) -> None:
+                published.append((channel, event))
+
+            async def subscribe(self, channel: str, handler: Any) -> None:
+                return None
+
+            async def unsubscribe(self, channel: str) -> None:
+                return None
+
+            async def aclose(self) -> None:
+                return None
+
+        hub_b = AppWsHub(fanout_backend=_RecordingFanout())
+        alice_id = uuid4()
+        bob_id = uuid4()
+        ws_alice = _DummyWebSocket()
+        ws_bob = _DummyWebSocket()
+        conn_alice, _ = hub_b.register(ws_alice, alice_id, uuid4(), "jti-a")  # type: ignore[arg-type]
+        conn_bob, _ = hub_b.register(ws_bob, bob_id, uuid4(), "jti-b")  # type: ignore[arg-type]
+        hub_b.set_activity_audience(alice_id, {bob_id})
+
+        await hub_b.disconnect_user(alice_id, _from_fanout=True)
+        await asyncio.sleep(0.05)
+        await hub_b.close_connection(conn_alice, drain=False)
+        await hub_b.close_connection(conn_bob, drain=True)
+
+        assert published == [], f"Expected zero fanout echo on remote disconnect, got {published}"
+        assert len(ws_bob.sent) == 1
+        assert json.loads(ws_bob.sent[0])["type"] == "activity_updated"
+
+    asyncio.run(_run())
+
+
+def test_pqc_scale_v2_vector_commit_accepted_by_api_endpoint(tmp_path: Path) -> None:
+    from campfire_server.routers.channels import TreeKemCommitRequest
+
+    vec_path = _SERVER_ROOT.parent / "campfire-sdk" / "vectors" / "pqc_scale_v2_vectors.json"
+    if not vec_path.exists():
+        pytest.skip(f"Vector file not present: {vec_path}")
+    vec = json.loads(vec_path.read_text(encoding="utf-8"))
+    tk = vec["treekem_v2"]
+    cp = tk["commit_payload"]
+
+    # 1. Exact raw vector commit payload validates directly against TreeKemCommitRequest schema
+    raw_body = {
+        "epoch": cp["epoch"],
+        "sender_device_id": cp["sender_device_id"],
+        "leaf_count": cp["leaf_count"],
+        "updated_nodes": cp["updated_nodes"],
+        "copath_ciphertexts": cp["copath_ciphertexts"],
+        "removed_leaf_indices": cp["removed_leaf_indices"],
+        "sender_sig_b64": cp["sender_sig_b64"],
+    }
+    validated = TreeKemCommitRequest.model_validate(raw_body)
+    assert validated.epoch == int(tk["epoch"])
+    assert validated.leaf_count == int(tk["leaf_count"])
+    assert validated.removed_leaf_indices == tk["removed_leaf_indices"]
+    assert verify_treekem_commit_sig(
+        _b64dec(tk["sender_ik_sig_pub_b64"]),
+        channel_id=tk["channel_id"],
+        epoch=validated.epoch,
+        sender_device_id=validated.sender_device_id,
+        leaf_count=validated.leaf_count,
+        updated_nodes=[n.model_dump(exclude_none=True) for n in validated.updated_nodes],
+        copath_ciphertexts=[c.model_dump() for c in validated.copath_ciphertexts],
+        removed_leaf_indices=validated.removed_leaf_indices,
+        signature=_b64dec(validated.sender_sig_b64),
+    )
+
+    # 2. Full API POST + GET /keys/tree/commits round-trip preserving encrypted_node_priv_b64
+    # (uses fresh hex UUIDs because SQLite NUMERIC affinity coerces all-digit hex strings
+    # like 66666666777748888999000000000000 to float)
+    app, eng, sync_factory, _ = _build_test_app(tmp_path)
+    try:
+        with TestClient(app) as client:
+            owner = _register_user_with_device(
+                client, sync_factory, username="vec_owner", role="owner"
+            )
+            with sync_factory() as db:
+                u = db.get(User, owner["user_id"])
+                assert u is not None
+                u.role = "owner"
+                u.mfa_enabled = True
+                db.commit()
+
+            ch_id = _seed_channel_and_epoch(
+                sync_factory,
+                owner_id=owner["user_id"],
+                owner_device_id=owner["device_id"],
+                member_ids=[],
+            )
+            with sync_factory() as db:
+                ch = db.get(Channel, ch_id)
+                assert ch is not None
+                ch.current_key_epoch = int(tk["prev_epoch"])
+                ep_row = db.get(ChannelKeyEpoch, (ch_id, 1))
+                assert ep_row is not None
+                ep_row.epoch = int(tk["prev_epoch"])
+                db.commit()
+
+            resigned_sig = sign_treekem_commit(
+                owner["ik_kp"].private_key,
+                channel_id=ch_id,
+                epoch=cp["epoch"],
+                sender_device_id=owner["device_id"],
+                leaf_count=cp["leaf_count"],
+                updated_nodes=cp["updated_nodes"],
+                copath_ciphertexts=cp["copath_ciphertexts"],
+                removed_leaf_indices=cp["removed_leaf_indices"],
+            )
+            api_body = {
+                "epoch": cp["epoch"],
+                "sender_device_id": str(owner["device_id"]),
+                "leaf_count": cp["leaf_count"],
+                "updated_nodes": cp["updated_nodes"],
+                "copath_ciphertexts": cp["copath_ciphertexts"],
+                "removed_leaf_indices": cp["removed_leaf_indices"],
+                "sender_sig_b64": _b64(resigned_sig),
+            }
+            r_post = client.post(
+                f"/api/v1/channels/{ch_id}/keys/tree/commit",
+                headers=owner["headers"],
+                json=api_body,
+            )
+            assert r_post.status_code == 201, r_post.text
+            persisted = r_post.json()["commit_json"]
+            assert persisted["updated_nodes"] == cp["updated_nodes"]
+            assert persisted["copath_ciphertexts"] == cp["copath_ciphertexts"]
+
+            r_list = client.get(
+                f"/api/v1/channels/{ch_id}/keys/tree/commits?since_epoch={cp['epoch']}",
+                headers=owner["headers"],
+            )
+            assert r_list.status_code == 200, r_list.text
+            assert r_list.json()["commits"][0]["commit_json"]["updated_nodes"] == (
+                cp["updated_nodes"]
+            )
+    finally:
+        eng.dispose()

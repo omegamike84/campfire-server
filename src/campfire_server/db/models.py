@@ -590,6 +590,7 @@ class ChannelKeyEnvelope(Base):
     sender_sig: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
     merkle_root: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
     merkle_proof_json: Mapped[list[dict[str, Any]] | None] = mapped_column(_JSONB, nullable=True)
+    merkle_leaf_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
     )

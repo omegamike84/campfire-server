@@ -139,7 +139,7 @@ class Settings(BaseSettings):
 
     # Phase 16: pluggable multi-worker horizontal scale backend
     scale_backend: Literal["memory", "postgres", "redis"] = Field(default="memory")
-    redis_url: str | None = Field(default=None)
+    redis_url: SecretStr | None = Field(default=None)
     worker_id: str = Field(default_factory=lambda: f"w-{secrets.token_hex(6)}")
 
     @field_validator("default_campfire_scene_id")

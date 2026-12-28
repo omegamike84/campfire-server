@@ -10,7 +10,7 @@ from datetime import UTC, datetime
 from typing import Any, Protocol, TypeVar
 
 from sqlalchemy import delete, select, text, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from campfire_server.db.models import DistributedRoomState
@@ -32,6 +32,8 @@ class RoomStateBackend(Protocol):
     ) -> T: ...
 
     async def delete_room(self, channel_id: str) -> None: ...
+
+    async def claim_seat_atomic(self, channel_id: str, seat_id: str, user_id: str) -> bool: ...
 
     async def aclose(self) -> None: ...
 
@@ -122,60 +124,67 @@ class PostgresRoomBackend:
     ) -> T:
         key = str(channel_id).lower()
         for attempt in range(self._max_retries):
-            async with self._session_factory() as db:
-                bind = db.get_bind() if hasattr(db, "get_bind") else None
-                if bind is not None and bind.dialect.name == "postgresql":
-                    await db.execute(
-                        text("SELECT pg_advisory_xact_lock(hashtextextended(:ckey, 0))"),
-                        {"ckey": key},
-                    )
-                row = (
-                    await db.execute(
-                        select(DistributedRoomState).where(DistributedRoomState.channel_id == key)
-                    )
-                ).scalar_one_or_none()
-                now = datetime.now(UTC)
+            try:
+                async with self._session_factory() as db:
+                    bind = db.get_bind() if hasattr(db, "get_bind") else None
+                    if bind is not None and bind.dialect.name == "postgresql":
+                        await db.execute(
+                            text("SELECT pg_advisory_xact_lock(hashtextextended(:ckey, 0))"),
+                            {"ckey": key},
+                        )
+                    row = (
+                        await db.execute(
+                            select(DistributedRoomState).where(
+                                DistributedRoomState.channel_id == key
+                            )
+                        )
+                    ).scalar_one_or_none()
+                    now = datetime.now(UTC)
 
-                if row is None:
-                    updated, result = mutator({})
-                    db.add(
-                        DistributedRoomState(
-                            channel_id=key,
+                    if row is None:
+                        updated, result = mutator({})
+                        db.add(
+                            DistributedRoomState(
+                                channel_id=key,
+                                state_json=copy.deepcopy(updated),
+                                version=1,
+                                updated_at=now,
+                            )
+                        )
+                        try:
+                            await db.commit()
+                            return result
+                        except IntegrityError:
+                            await db.rollback()
+                            if attempt + 1 >= self._max_retries:
+                                raise
+                            await asyncio.sleep(0.002 * (attempt + 1))
+                            continue
+
+                    expected_version = int(row.version)
+                    updated, result = mutator(copy.deepcopy(dict(row.state_json)))
+                    cas_res = await db.execute(
+                        update(DistributedRoomState)
+                        .where(
+                            DistributedRoomState.channel_id == key,
+                            DistributedRoomState.version == expected_version,
+                        )
+                        .values(
                             state_json=copy.deepcopy(updated),
-                            version=1,
+                            version=expected_version + 1,
                             updated_at=now,
                         )
                     )
-                    try:
+                    if (cas_res.rowcount or 0) == 1:
                         await db.commit()
                         return result
-                    except IntegrityError:
-                        await db.rollback()
-                        if attempt + 1 >= self._max_retries:
-                            raise
-                        await asyncio.sleep(0.002 * (attempt + 1))
-                        continue
 
-                expected_version = int(row.version)
-                updated, result = mutator(copy.deepcopy(dict(row.state_json)))
-                cas_res = await db.execute(
-                    update(DistributedRoomState)
-                    .where(
-                        DistributedRoomState.channel_id == key,
-                        DistributedRoomState.version == expected_version,
-                    )
-                    .values(
-                        state_json=copy.deepcopy(updated),
-                        version=expected_version + 1,
-                        updated_at=now,
-                    )
-                )
-                if (cas_res.rowcount or 0) == 1:
-                    await db.commit()
-                    return result
-
-                await db.rollback()
-                await asyncio.sleep(0.002 * (attempt + 1))
+                    await db.rollback()
+                    await asyncio.sleep(0.002 * (attempt + 1))
+            except OperationalError as exc:
+                if "database is locked" not in str(exc).lower() or attempt + 1 >= self._max_retries:
+                    raise
+                await asyncio.sleep(0.005 * (attempt + 1))
 
         raise RuntimeError(
             f"Exceeded {self._max_retries} CAS retries updating room state for {key}"
@@ -258,8 +267,35 @@ class RedisRoomBackend:
                     continue
         raise RuntimeError(f"Exceeded {_MAX_CAS_RETRIES} Redis WATCH retries for {channel_id}")
 
+    _LUA_CLAIM_SEAT = """
+local raw = redis.call('GET', KEYS[1])
+local state = raw and cjson.decode(raw) or {}
+if type(state.seats) ~= 'table' then
+    state.seats = {}
+end
+local holder = state.seats[ARGV[1]]
+if holder ~= nil and holder ~= cjson.null and holder ~= ARGV[2] then
+    return 0
+end
+state.seats[ARGV[1]] = ARGV[2]
+redis.call('SET', KEYS[1], cjson.encode(state))
+return 1
+"""
+
     async def delete_room(self, channel_id: str) -> None:
         await self._ensure_client().delete(self._key(channel_id))
+
+    async def claim_seat_atomic(self, channel_id: str, seat_id: str, user_id: str) -> bool:
+        """Atomically claim ``seat_id`` for ``user_id`` using a single-round-trip Lua script."""
+        uid = str(user_id).lower()
+        res = await self._ensure_client().eval(
+            self._LUA_CLAIM_SEAT,
+            1,
+            self._key(channel_id),
+            seat_id,
+            uid,
+        )
+        return int(res) == 1
 
     async def aclose(self) -> None:
         if self._client is not None:

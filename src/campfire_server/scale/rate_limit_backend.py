@@ -72,6 +72,7 @@ class PostgresRateLimiter:
                         .where(
                             DistributedRateLimit.bucket_key == key,
                             DistributedRateLimit.expires_at == row.expires_at,
+                            DistributedRateLimit.hit_count == row.hit_count,
                         )
                         .values(
                             window_start=now,

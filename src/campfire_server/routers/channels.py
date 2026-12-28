@@ -55,12 +55,17 @@ from campfire_server.pqc import (
     AES256GCM_TAG_LEN,
     CEK_ENVELOPE_SIG_DOMAIN,
     HYBRID_KEM_CT_LEN,
+    HYBRID_KEM_PUB_LEN,
     HYBRID_SIG_LEN,
+    MAX_MERKLE_PROOF_DEPTH,
     MERKLE_HASH_LEN,
     PQC_TREEKEM_SUITE_VERSION,
     build_cek_envelope_sig_payload,
     compute_merkle_leaf_hash,
     sig_verify_async,
+    treekem_dirty_nodes_for_removals,
+    treekem_leaf_node_index,
+    treekem_max_node_index,
     verify_merkle_batch_sig_async,
     verify_merkle_proof,
     verify_treekem_commit_sig_async,
@@ -242,7 +247,9 @@ class EnvelopeItemInput(BaseModel):
     kem_ciphertext: str
     wrapped_cek: str
     sender_sig: str | None = None
-    merkle_proof: list[MerkleProofStep] | None = None
+    merkle_proof: list[MerkleProofStep] | None = Field(
+        default=None, max_length=MAX_MERKLE_PROOF_DEPTH
+    )
 
 
 class UploadEnvelopesRequest(BaseModel):
@@ -279,6 +286,7 @@ class EnvelopePublic(BaseModel):
     sender_sig: str
     merkle_root: str | None = None
     merkle_proof: list[MerkleProofStep] | None = None
+    merkle_leaf_count: int | None = None
     created_at: datetime
 
 
@@ -286,7 +294,8 @@ class TreeKemNodeInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     node_idx: Annotated[int, Field(ge=0)]
-    kem_pub: str
+    node_pub_b64: str
+    encrypted_node_priv_b64: str
     device_id: UUID | None = None
 
 
@@ -295,8 +304,8 @@ class TreeKemCopathCiphertextInput(BaseModel):
 
     node_idx: Annotated[int, Field(ge=0)]
     target_node_idx: Annotated[int, Field(ge=0)]
-    kem_ciphertext: str
-    wrapped_secret: str
+    kem_ciphertext_b64: str
+    wrapped_path_secret_b64: str
 
 
 class TreeKemCommitRequest(BaseModel):
@@ -312,7 +321,7 @@ class TreeKemCommitRequest(BaseModel):
     removed_leaf_indices: list[Annotated[int, Field(ge=0)]] = Field(
         default_factory=list, max_length=256
     )
-    commit_sig: str
+    sender_sig_b64: str
     rotation_reason: Annotated[str, Field(min_length=1, max_length=64)] = "treekem_commit"
 
 
@@ -2268,7 +2277,10 @@ async def upload_cek_envelopes(
         for rec_id, _, _, _, sig_payload, proof_dicts in decoded_items:
             leaf_hash = compute_merkle_leaf_hash(sig_payload)
             if proof_dicts is None or not verify_merkle_proof(
-                leaf_hash, proof_dicts, merkle_root_bytes
+                leaf_hash,
+                proof_dicts,
+                merkle_root_bytes,
+                leaf_count=payload.leaf_count,
             ):
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
@@ -2311,12 +2323,13 @@ async def upload_cek_envelopes(
             sender_sig=sender_sig,
             merkle_root=merkle_root_bytes,
             merkle_proof_json=proof_dicts,
+            merkle_leaf_count=payload.leaf_count if is_merkle_batch else None,
         )
         for rec_id, kem_ct, wrapped_cek, sender_sig, _, proof_dicts in decoded_items
     ]
 
-    db.add_all(to_insert)
     fed_outbox_ids: set[UUID] = set()
+    remote_peer: User | None = None
     if channel.type == "dm":
         remote_peer = (
             await db.execute(
@@ -2331,52 +2344,62 @@ async def upload_cek_envelopes(
                 )
             )
         ).scalar_one_or_none()
-        if remote_peer is not None:
-            caller_keys = (
-                await db.execute(
-                    select(UserIdentityKey).where(
-                        UserIdentityKey.user_id == auth.user.id,
-                        UserIdentityKey.revoked_at.is_(None),
-                    )
+        if remote_peer is not None and is_merkle_batch:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    "merkle_batch mode is not supported for federated 1:1 DM outbox "
+                    "forwarding; use legacy mode with per-envelope sender_sig"
+                ),
+            )
+
+    db.add_all(to_insert)
+    if remote_peer is not None:
+        caller_keys = (
+            await db.execute(
+                select(UserIdentityKey).where(
+                    UserIdentityKey.user_id == auth.user.id,
+                    UserIdentityKey.revoked_at.is_(None),
                 )
-            ).scalars().all()
-            devices_payload = [
-                {
-                    "device_id": str(k.device_id),
-                    "ik_sig_pub": b64_encode(k.ik_sig_pub),
-                    "dk_kem_pub": b64_encode(k.dk_kem_pub),
-                    "device_self_sig": b64_encode(k.device_self_sig),
-                    "fingerprint_sha384": k.fingerprint_sha384,
-                }
-                for k in caller_keys
-            ]
-            for rec_id, kem_ct, wrapped_cek, sender_sig, _ in decoded_items:
-                if recipient_keys_by_device[rec_id].user_id != remote_peer.id:
-                    continue
-                ob_row = await enqueue_federation_outbox(
-                    db,
-                    target_domain=remote_peer.home_domain.lower(),
-                    endpoint_path="/api/v1/federation/dm/deliver",
-                    payload={
-                        "kind": "cek_envelope",
-                        "dm_id": str(channel.id),
-                        "epoch": int(payload.epoch),
-                        "from_user_id": str(auth.user.id),
-                        "from_username": auth.user.username.lower(),
-                        "from_domain": auth.user.home_domain.lower(),
-                        "from_display_name": auth.user.display_name,
-                        "avatar_sha256": auth.user.avatar_sha256,
-                        "to_username": effective_username(remote_peer).lower(),
-                        "sender_device_id": str(payload.sender_device_id),
-                        "recipient_device_id": str(rec_id),
-                        "kem_ciphertext": b64_encode(kem_ct),
-                        "wrapped_cek": b64_encode(wrapped_cek),
-                        "sender_sig": b64_encode(sender_sig),
-                        "rotation_reason": epoch_row.rotation_reason,
-                        "devices": devices_payload,
-                    },
-                )
-                fed_outbox_ids.add(ob_row.id)
+            )
+        ).scalars().all()
+        devices_payload = [
+            {
+                "device_id": str(k.device_id),
+                "ik_sig_pub": b64_encode(k.ik_sig_pub),
+                "dk_kem_pub": b64_encode(k.dk_kem_pub),
+                "device_self_sig": b64_encode(k.device_self_sig),
+                "fingerprint_sha384": k.fingerprint_sha384,
+            }
+            for k in caller_keys
+        ]
+        for rec_id, kem_ct, wrapped_cek, sender_sig, _, _ in decoded_items:
+            if recipient_keys_by_device[rec_id].user_id != remote_peer.id:
+                continue
+            ob_row = await enqueue_federation_outbox(
+                db,
+                target_domain=remote_peer.home_domain.lower(),
+                endpoint_path="/api/v1/federation/dm/deliver",
+                payload={
+                    "kind": "cek_envelope",
+                    "dm_id": str(channel.id),
+                    "epoch": int(payload.epoch),
+                    "from_user_id": str(auth.user.id),
+                    "from_username": auth.user.username.lower(),
+                    "from_domain": auth.user.home_domain.lower(),
+                    "from_display_name": auth.user.display_name,
+                    "avatar_sha256": auth.user.avatar_sha256,
+                    "to_username": effective_username(remote_peer).lower(),
+                    "sender_device_id": str(payload.sender_device_id),
+                    "recipient_device_id": str(rec_id),
+                    "kem_ciphertext": b64_encode(kem_ct),
+                    "wrapped_cek": b64_encode(wrapped_cek),
+                    "sender_sig": b64_encode(sender_sig),
+                    "rotation_reason": epoch_row.rotation_reason,
+                    "devices": devices_payload,
+                },
+            )
+            fed_outbox_ids.add(ob_row.id)
     # Build post-commit recipient wake-up list (for non-DM envelopes & waiting guests).
     recipient_user_info: list[tuple[UUID, str]] = []
     if channel.type != "dm":
@@ -2531,6 +2554,7 @@ async def get_my_envelopes(
                 if env.merkle_proof_json is not None
                 else None
             ),
+            merkle_leaf_count=env.merkle_leaf_count,
             created_at=env.created_at,
         )
         for env, sender_ik_pub, sender_user_id in rows
@@ -2614,6 +2638,22 @@ async def post_channel_treekem_commit(
     )
     if channel.type == "dm":
         await ensure_dm_not_blocked(db, channel, auth.user.id)
+    else:
+        if auth.role not in STAFF_ROLES:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Insufficient permissions for this action",
+            )
+        await ensure_staff_mfa_enrolled(db, auth)
+    room_state = getattr(request.app.state, "room_state", None)
+    if room_state is not None and room_state.is_kicked_excluded(channel.id, auth.user.id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                "You were recently kicked from this channel and cannot commit "
+                "TreeKEM epochs yet"
+            ),
+        )
     sender_key = await require_active_device(db, auth.user.id, payload.sender_device_id)
 
     expected_next = channel.current_key_epoch + 1
@@ -2624,35 +2664,220 @@ async def post_channel_treekem_commit(
         )
 
     commit_sig_bytes = decode_b64_bytes(
-        payload.commit_sig,
-        field_name="commit_sig",
+        payload.sender_sig_b64,
+        field_name="sender_sig_b64",
         exact_len=HYBRID_SIG_LEN,
     )
+
+    max_node_idx = treekem_max_node_index(payload.leaf_count)
+
+    # Validate removed_leaf_indices: strict bounds, no duplicates.
+    seen_removed: set[int] = set()
+    for r_leaf in payload.removed_leaf_indices:
+        if r_leaf in seen_removed:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Duplicate leaf index in removed_leaf_indices: {r_leaf}",
+            )
+        if r_leaf < 0 or r_leaf >= payload.leaf_count:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=(
+                    f"removed_leaf_indices entry {r_leaf} out of range "
+                    f"[0, {payload.leaf_count - 1}]"
+                ),
+            )
+        seen_removed.add(r_leaf)
+
+    removed_indices = sorted(seen_removed)
+    removed_leaf_node_indices = {
+        treekem_leaf_node_index(r_leaf, payload.leaf_count) for r_leaf in removed_indices
+    }
+    dirty_nodes = treekem_dirty_nodes_for_removals(removed_indices, payload.leaf_count)
 
     seen_node_indices: set[int] = set()
     decoded_nodes: list[tuple[int, UUID | None, bytes]] = []
     updated_nodes_payload: list[dict[str, Any]] = []
+    node_device_ids: set[UUID] = set()
     for node in payload.updated_nodes:
         if node.node_idx in seen_node_indices:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail=f"Duplicate node_idx in updated_nodes: {node.node_idx}",
             )
+        if node.node_idx < 0 or node.node_idx > max_node_idx:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=(
+                    f"updated_nodes node_idx {node.node_idx} out of range [0, {max_node_idx}]"
+                ),
+            )
+        if node.node_idx in removed_leaf_node_indices:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Cannot re-insert removed leaf node_idx {node.node_idx} in updated_nodes",
+            )
         seen_node_indices.add(node.node_idx)
         kem_pub_bytes = decode_b64_bytes(
-            node.kem_pub,
-            field_name="kem_pub",
-            min_len=32,
+            node.node_pub_b64,
+            field_name="node_pub_b64",
+            exact_len=HYBRID_KEM_PUB_LEN,
+        )
+        decode_b64_bytes(
+            node.encrypted_node_priv_b64,
+            field_name="encrypted_node_priv_b64",
+            min_len=AES256GCM_NONCE_LEN + AES256GCM_TAG_LEN,
             max_len=4096,
         )
+        if node.device_id is not None:
+            node_device_ids.add(node.device_id)
         decoded_nodes.append((node.node_idx, node.device_id, kem_pub_bytes))
-        updated_nodes_payload.append(node.model_dump(mode="json", exclude_unset=True))
+        updated_nodes_payload.append(
+            {
+                "node_idx": node.node_idx,
+                "node_pub_b64": node.node_pub_b64,
+                "encrypted_node_priv_b64": node.encrypted_node_priv_b64,
+            }
+        )
 
-    copath_payload = [
-        item.model_dump(mode="json", exclude_unset=True)
-        for item in payload.copath_ciphertexts
-    ]
-    removed_indices = sorted(set(payload.removed_leaf_indices))
+    # Validate non-null device_ids belong to active authorized channel members
+    # (not revoked, banned, guests, or remote users).
+    if node_device_ids:
+        dev_rows = (
+            await db.execute(
+                select(UserIdentityKey, User)
+                .join(User, User.id == UserIdentityKey.user_id)
+                .where(
+                    UserIdentityKey.device_id.in_(node_device_ids),
+                    UserIdentityKey.revoked_at.is_(None),
+                )
+            )
+        ).all()
+        dev_users_by_id = {key_row.device_id: user_row for key_row, user_row in dev_rows}
+        for dev_id in node_device_ids:
+            u_row = dev_users_by_id.get(dev_id)
+            if u_row is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Active device not found for TreeKEM node: {dev_id}",
+                )
+            if (
+                u_row.status != "active"
+                or u_row.is_banned
+                or u_row.role == "guest"
+                or u_row.is_remote
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=f"Device {dev_id} is not authorized for TreeKEM membership",
+                )
+        member_uids = {u_row.id for u_row in dev_users_by_id.values()}
+        if channel.is_private:
+            allowed_uids = set(
+                (
+                    await db.execute(
+                        select(ChannelMember.user_id).where(
+                            ChannelMember.channel_id == channel.id,
+                            ChannelMember.user_id.in_(member_uids),
+                        )
+                    )
+                ).scalars().all()
+            )
+            if channel.type != "dm":
+                granted_bot_uids = set(
+                    (
+                        await db.execute(
+                            select(BotChannelGrant.bot_user_id)
+                            .join(User, User.id == BotChannelGrant.bot_user_id)
+                            .where(
+                                BotChannelGrant.channel_id == channel.id,
+                                BotChannelGrant.bot_user_id.in_(member_uids),
+                                User.is_bot.is_(True),
+                                User.status == "active",
+                                User.is_banned.is_(False),
+                            )
+                        )
+                    ).scalars().all()
+                )
+                allowed_uids.update(granted_bot_uids)
+            for dev_id, u_row in dev_users_by_id.items():
+                if u_row.id not in allowed_uids:
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail=(
+                            f"Device {dev_id} does not belong to an authorized member "
+                            "of this private channel"
+                        ),
+                    )
+        else:
+            bot_uids = {u_row.id for u_row in dev_users_by_id.values() if u_row.is_bot}
+            if bot_uids:
+                granted_bot_uids = set(
+                    (
+                        await db.execute(
+                            select(BotChannelGrant.bot_user_id)
+                            .join(User, User.id == BotChannelGrant.bot_user_id)
+                            .where(
+                                BotChannelGrant.channel_id == channel.id,
+                                BotChannelGrant.bot_user_id.in_(bot_uids),
+                                User.is_bot.is_(True),
+                                User.status == "active",
+                                User.is_banned.is_(False),
+                            )
+                        )
+                    ).scalars().all()
+                )
+                for dev_id, u_row in dev_users_by_id.items():
+                    if u_row.is_bot and u_row.id not in granted_bot_uids:
+                        raise HTTPException(
+                            status_code=status.HTTP_403_FORBIDDEN,
+                            detail=f"Bot device {dev_id} is not granted access to this channel",
+                        )
+
+    seen_copath_pairs: set[tuple[int, int]] = set()
+    copath_payload: list[dict[str, Any]] = []
+    for item in payload.copath_ciphertexts:
+        if item.node_idx < 0 or item.node_idx > max_node_idx:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=(
+                    f"copath_ciphertexts node_idx {item.node_idx} out of range [0, {max_node_idx}]"
+                ),
+            )
+        if item.target_node_idx < 0 or item.target_node_idx > max_node_idx:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=(
+                    f"copath_ciphertexts target_node_idx {item.target_node_idx} "
+                    f"out of range [0, {max_node_idx}]"
+                ),
+            )
+        pair = (item.node_idx, item.target_node_idx)
+        if pair in seen_copath_pairs:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Duplicate copath_ciphertexts entry for (node_idx, target_node_idx)={pair}",
+            )
+        seen_copath_pairs.add(pair)
+        decode_b64_bytes(
+            item.kem_ciphertext_b64,
+            field_name="kem_ciphertext_b64",
+            exact_len=HYBRID_KEM_CT_LEN,
+        )
+        decode_b64_bytes(
+            item.wrapped_path_secret_b64,
+            field_name="wrapped_path_secret_b64",
+            min_len=_MIN_WRAPPED_CEK_BYTES,
+            max_len=_MAX_WRAPPED_CEK_BYTES,
+        )
+        copath_payload.append(
+            {
+                "node_idx": item.node_idx,
+                "target_node_idx": item.target_node_idx,
+                "kem_ciphertext_b64": item.kem_ciphertext_b64,
+                "wrapped_path_secret_b64": item.wrapped_path_secret_b64,
+            }
+        )
 
     sig_valid = await verify_treekem_commit_sig_async(
         sender_key.ik_sig_pub,
@@ -2662,13 +2887,13 @@ async def post_channel_treekem_commit(
         leaf_count=payload.leaf_count,
         updated_nodes=updated_nodes_payload,
         copath_ciphertexts=copath_payload,
-        removed_leaf_indices=payload.removed_leaf_indices,
+        removed_leaf_indices=removed_indices,
         signature=commit_sig_bytes,
     )
     if not sig_valid:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid commit_sig for TreeKEM commit",
+            detail="Invalid sender_sig_b64 for TreeKEM commit",
         )
 
     # Atomic epoch compare-and-swap prevents concurrent commit forks.
@@ -2692,11 +2917,11 @@ async def post_channel_treekem_commit(
         )
 
     now = datetime.now(UTC)
-    if removed_indices:
+    if dirty_nodes:
         await db.execute(
             delete(ChannelTreeKemNode).where(
                 ChannelTreeKemNode.channel_id == channel.id,
-                ChannelTreeKemNode.node_index.in_(removed_indices),
+                ChannelTreeKemNode.node_index.in_(dirty_nodes),
             )
         )
 
@@ -2749,7 +2974,7 @@ async def post_channel_treekem_commit(
         ),
         "epoch": payload.epoch,
         "leaf_count": payload.leaf_count,
-        "removed_leaf_indices": sorted(payload.removed_leaf_indices),
+        "removed_leaf_indices": removed_indices,
         "sender_device_id": str(payload.sender_device_id).lower(),
         "updated_nodes": sorted(updated_nodes_payload, key=lambda n: int(n["node_idx"])),
     }

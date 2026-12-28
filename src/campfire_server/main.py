@@ -137,6 +137,8 @@ _MESSAGE_REAPER_INTERVAL_SECONDS = 60.0
 _OUTBOX_TICK_INTERVAL_SECONDS = 15.0
 _DISCOVERY_SYNC_INTERVAL_SECONDS = 1800.0
 _DM_CALL_REAPER_INTERVAL_SECONDS = 5.0
+_SCALE_CLEANUP_INTERVAL_SECONDS = 300.0
+_WS_OVERFLOW_MAX_AGE_SECONDS = 3600.0
 _HEALTHZ_CACHE_TTL_SECONDS = 3.0
 _HEX_SHA384_RE = re.compile(r"^[0-9a-fA-F]{96}$")
 _ROLE_TYPE = Literal["owner", "admin", "moderator", "member"]
@@ -559,6 +561,26 @@ async def reap_expired_guest_grants(
     }
 
 
+async def cleanup_postgres_scale_tables(
+    session_factory: Any,
+    *,
+    overflow_max_age_seconds: float = _WS_OVERFLOW_MAX_AGE_SECONDS,
+) -> dict[str, int]:
+    """Reap expired ``distributed_rate_limits`` and stale ``ws_pubsub_overflow`` rows."""
+    if session_factory is None:
+        return {"rate_limits_deleted": 0, "ws_overflow_deleted": 0}
+    from campfire_server.scale import PostgresRateLimiter, PostgresWsFanout
+
+    rl_deleted = await PostgresRateLimiter(session_factory).cleanup_expired()
+    overflow_deleted = await PostgresWsFanout(session_factory).cleanup_overflow(
+        max_age_seconds=overflow_max_age_seconds
+    )
+    return {
+        "rate_limits_deleted": rl_deleted,
+        "ws_overflow_deleted": overflow_deleted,
+    }
+
+
 reap_expired_messages = ratchet_prekeys.reap_expired_messages
 
 
@@ -641,6 +663,7 @@ def create_app(
         outbox_task: asyncio.Task[None] | None = None
         discovery_task: asyncio.Task[None] | None = None
         dm_call_reaper_task: asyncio.Task[None] | None = None
+        scale_cleanup_task: asyncio.Task[None] | None = None
 
         async def _maintenance_loop() -> None:
             while True:
@@ -807,6 +830,26 @@ def create_app(
                         extra={"error": type(exc).__name__},
                     )
 
+        async def _scale_cleanup_loop() -> None:
+            while True:
+                await asyncio.sleep(_SCALE_CLEANUP_INTERVAL_SECONDS)
+                try:
+                    cleanup_summary = await cleanup_postgres_scale_tables(
+                        app.state.db_session_factory
+                    )
+                    if (
+                        cleanup_summary["rate_limits_deleted"] > 0
+                        or cleanup_summary["ws_overflow_deleted"] > 0
+                    ):
+                        logger.info("postgres scale tables cleaned", extra=cleanup_summary)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning(
+                        "postgres scale cleanup failed",
+                        extra={"error": type(exc).__name__},
+                    )
+
         async with httpx.AsyncClient() as http_client:
             app.state.http_client = http_client
             dm_call_reaper_task = asyncio.create_task(
@@ -834,6 +877,11 @@ def create_app(
                     _discovery_loop(),
                     name="campfire-discovery-sync",
                 )
+                if cfg.scale_backend == "postgres":
+                    scale_cleanup_task = asyncio.create_task(
+                        _scale_cleanup_loop(),
+                        name="campfire-scale-cleanup",
+                    )
             logger.info(
                 "campfire-server started",
                 extra={
@@ -855,6 +903,7 @@ def create_app(
                     outbox_task,
                     discovery_task,
                     dm_call_reaper_task,
+                    scale_cleanup_task,
                 ):
                     if bg_task is not None:
                         bg_task.cancel()
