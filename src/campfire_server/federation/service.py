@@ -329,34 +329,38 @@ async def discover_and_verify_peer(
     api_host_final = (urlsplit(api_base_url).hostname or "").strip().lower().rstrip(".")
     if api_host_final not in allowed_api_hosts and api_host_final.endswith(f".{norm_domain}"):
         # Subdomain delegation requires pinning to the apex .well-known fingerprint
-        # (and verifying Hybrid PQ signature when included in the apex record).
+        # AND verifying a Hybrid PQ signature under WELL_KNOWN_SIG_DOMAIN (fail closed).
         if wk_fp is None:
             raise _neg(
                 status.HTTP_400_BAD_REQUEST,
                 "Delegated .well-known api_base_url requires server_sig_fingerprint_sha384",
             )
-        if wk_delegated_sig_b64 is not None and wk_data_obj is not None:
-            from campfire_server.pqc import SERVER_CARD_SIG_DOMAIN, canonical_json_compact
+        if wk_delegated_sig_b64 is None or wk_data_obj is None:
+            raise _neg(
+                status.HTTP_400_BAD_REQUEST,
+                "Delegated .well-known api_base_url requires a valid hybrid PQ signature",
+            )
+        from campfire_server.pqc import WELL_KNOWN_SIG_DOMAIN, canonical_json_compact
 
-            unsigned_wk = {k: v for k, v in wk_data_obj.items() if k != "signature"}
-            try:
-                sig_bytes = decode_b64_bytes(
-                    wk_delegated_sig_b64,
-                    field_name="signature",
-                    exact_len=HYBRID_SIG_LEN,
-                )
-            except HTTPException as exc:
-                raise _neg(exc.status_code, str(exc.detail)) from exc
-            if not await sig_verify_async(
-                sig_pub,
-                canonical_json_compact(unsigned_wk).encode("utf-8"),
-                sig_bytes,
-                domain_prefix=SERVER_CARD_SIG_DOMAIN,
-            ):
-                raise _neg(
-                    status.HTTP_400_BAD_REQUEST,
-                    "Invalid hybrid PQ signature on delegated .well-known record",
-                )
+        unsigned_wk = {k: v for k, v in wk_data_obj.items() if k != "signature"}
+        try:
+            sig_bytes = decode_b64_bytes(
+                wk_delegated_sig_b64,
+                field_name="signature",
+                exact_len=HYBRID_SIG_LEN,
+            )
+        except HTTPException as exc:
+            raise _neg(exc.status_code, str(exc.detail)) from exc
+        if not await sig_verify_async(
+            sig_pub,
+            canonical_json_compact(unsigned_wk).encode("utf-8"),
+            sig_bytes,
+            domain_prefix=WELL_KNOWN_SIG_DOMAIN,
+        ):
+            raise _neg(
+                status.HTTP_400_BAD_REQUEST,
+                "Invalid hybrid PQ signature on delegated .well-known record",
+            )
 
     community_name = str(info.get("community_name") or norm_domain).strip()[:120] or norm_domain
     discovered = DiscoveredPeerInfo(
@@ -806,11 +810,14 @@ async def can_guest_access_channel(
         return False
 
     peer_domain = user.home_domain.strip().lower()
+    peer_row = peer if peer is not None else await db.get(FederatedPeer, peer_domain)
+    if peer_row is not None and peer_row.status == "suspended":
+        return False
+
     if channel.federation_access == "open_guests":
         block_rule = await db.get(FederatedDomainRule, peer_domain)
         return not (block_rule is not None and block_rule.rule == "block")
 
-    peer_row = peer if peer is not None else await db.get(FederatedPeer, peer_domain)
     if peer_row is None or peer_row.status != "peered":
         return False
 

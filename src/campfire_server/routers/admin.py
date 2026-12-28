@@ -12,6 +12,7 @@ import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any, Literal
+from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 import httpx
@@ -1412,10 +1413,37 @@ async def update_admin_settings(
                     if key == "host":
                         raw_host = str(value).strip()
                         try:
+                            parsed_host = urlsplit(f"https://{raw_host}")
+                            parsed_port = parsed_host.port
+                        except ValueError as exc:
+                            raise HTTPException(
+                                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                                detail=f"smtp.host is malformed: {exc}",
+                            ) from exc
+                        if (
+                            parsed_host.path
+                            or parsed_host.query
+                            or parsed_host.fragment
+                            or parsed_host.username is not None
+                            or parsed_host.password is not None
+                            or "@" in parsed_host.netloc
+                            or parsed_port is not None
+                            or "/" in raw_host
+                            or "?" in raw_host
+                            or "#" in raw_host
+                        ):
+                            raise HTTPException(
+                                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                                detail=(
+                                    "smtp.host must be a bare hostname or IP address "
+                                    "without path, query, or port"
+                                ),
+                            )
+                        try:
                             validate_and_resolve_federation_url(
                                 f"https://{raw_host}",
                                 allowlist=(),
-                                resolve_dns=False,
+                                resolve_dns=True,
                             )
                         except SsrfValidationError as exc:
                             raise HTTPException(

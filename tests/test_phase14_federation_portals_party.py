@@ -27,13 +27,16 @@ from campfire_server.db.base import Base
 from campfire_server.db.models import (
     Channel,
     FederatedDomainRule,
+    FederatedGuestGrant,
     FederatedPeer,
     FederationDirectoryCard,
+    Friendship,
     Invite,
     PortalBinding,
     ServerSettings,
     User,
     UserContactCard,
+    UserIdentityKey,
 )
 from campfire_server.federation.crypto import sign_s2s_request, verify_guest_passport_token
 from campfire_server.federation.discovery import (
@@ -51,6 +54,7 @@ from campfire_server.pqc import (
     SERVER_CARD_SIG_DOMAIN,
     VISIT_KEY_AAD_PREFIX,
     VISIT_KEY_SIG_DOMAIN,
+    WELL_KNOWN_SIG_DOMAIN,
     aead_encrypt,
     build_party_whisper_aad,
     build_visit_key_aad,
@@ -686,14 +690,15 @@ def test_party_travel_atomic_reserve_whisper_and_return_home(tmp_path: Path) -> 
                     )
                 )
 
-            # Return home advances visit_epoch and revokes party state.
+            # Return home with no active guest grants must NOT advance visit_epoch.
             ret = client.post(
                 f"/api/v1/channels/{ch_id}/party/return-home",
                 headers=owner["headers"],
                 json={"party_id": party_id},
             )
             assert ret.status_code == 200
-            assert ret.json()["visit_epoch"] >= 1
+            assert ret.json()["revoked_count"] == 0
+            assert ret.json()["visit_epoch"] == 0
             assert asyncio.run(room_state.get_party(ch_id, party_id)) is None
     finally:
         db.dispose()
@@ -742,7 +747,7 @@ def test_webfinger_and_delegated_well_known(tmp_path: Path) -> None:
                         sig_sign(
                             pine_kp.private_key,
                             canonical_json_compact(payload).encode("utf-8"),
-                            domain_prefix=SERVER_CARD_SIG_DOMAIN,
+                            domain_prefix=WELL_KNOWN_SIG_DOMAIN,
                         )
                     )
                     return FederationHttpResponse(
@@ -1040,8 +1045,16 @@ def test_server_card_cache_concurrent_gossip_and_smtp_ssrf(tmp_path: Path) -> No
             assert gossip_res["cards_verified"] == 2
             assert max_inflight >= 2
 
-            # SMTP SSRF guard blocks loopback, metadata, private IPs.
-            for bad_host in ("127.0.0.1", "localhost", "169.254.169.254", "10.0.0.1"):
+            # SMTP SSRF guard blocks loopback, metadata, private IPs, and path/query/port.
+            for bad_host in (
+                "127.0.0.1",
+                "localhost",
+                "169.254.169.254",
+                "10.0.0.1",
+                "smtp.example.org:587",
+                "smtp.example.org/path",
+                "smtp.example.org?foo=bar",
+            ):
                 resp = client.patch(
                     "/api/v1/admin/settings",
                     headers=owner["headers"],
@@ -1050,5 +1063,367 @@ def test_server_card_cache_concurrent_gossip_and_smtp_ssrf(tmp_path: Path) -> No
                 assert resp.status_code == 422, (
                     f"expected 422 for {bad_host}, got {resp.status_code}"
                 )
+    finally:
+        db.dispose()
+
+
+def test_phase14_security_audit_regressions(tmp_path: Path) -> None:
+    db = _SqliteTestDb(tmp_path / "sec_reg.sqlite")
+    cfg = _make_settings(
+        tmp_path,
+        allowlist=("hearth.example", "ember.example", "pine.example", "chat.pine.example"),
+    )
+    peer_kp = sig_keygen()
+    app = create_app(
+        cfg,
+        session_factory=db.session_factory,
+        livekit_service=_FakeLiveKitService(),
+    )
+    try:
+        with TestClient(app) as client:
+            owner = _register(client, db, "owner", role="owner")
+            alice = _register(client, db, "alice", role="member")
+            bob = _register(client, db, "bob", role="member")
+            outsider = _register(client, db, "outsider", role="member")
+            peer_fp = _seed_peer(db, "ember.example", peer_kp.public_key, max_concurrent_guests=4)
+
+            # 1. S2S friend-request action="accept" bypass rejected without pending_out.
+            accept_path = "/api/v1/federation/friend-requests"
+            accept_body = canonical_json_compact(
+                {
+                    "action": "accept",
+                    "from_username": "mallory",
+                    "from_domain": "ember.example",
+                    "to_username": "alice",
+                }
+            ).encode("utf-8")
+            accept_hdrs = asyncio.run(
+                sign_s2s_request(
+                    server_sig_priv=peer_kp.private_key,
+                    server_sig_fp_hex=peer_fp,
+                    method="POST",
+                    path_with_query=accept_path,
+                    origin_domain="ember.example",
+                    target_domain="hearth.example",
+                    raw_body=accept_body,
+                )
+            )
+            accept_hdrs["Content-Type"] = "application/json"
+            bad_accept = client.post(accept_path, headers=accept_hdrs, content=accept_body)
+            assert bad_accept.status_code in (403, 404), bad_accept.text
+            with SyncSession(bind=db.engine) as s:
+                edge = (
+                    s.query(Friendship)
+                    .filter(
+                        Friendship.user_id == UUID(alice["user_id"]),
+                        Friendship.peer_handle == "mallory@ember.example",
+                    )
+                    .one_or_none()
+                )
+                assert edge is None
+
+            # Also verify non-pending_out (e.g. pending_in) is rejected.
+            with SyncSession(bind=db.engine) as s:
+                s.add(
+                    Friendship(
+                        id=uuid4(),
+                        user_id=UUID(alice["user_id"]),
+                        peer_user_id=None,
+                        peer_handle="mallory@ember.example",
+                        peer_domain="ember.example",
+                        status="pending_in",
+                    )
+                )
+                s.commit()
+            accept_hdrs2 = asyncio.run(
+                sign_s2s_request(
+                    server_sig_priv=peer_kp.private_key,
+                    server_sig_fp_hex=peer_fp,
+                    method="POST",
+                    path_with_query=accept_path,
+                    origin_domain="ember.example",
+                    target_domain="hearth.example",
+                    raw_body=accept_body,
+                )
+            )
+            accept_hdrs2["Content-Type"] = "application/json"
+            bad_accept2 = client.post(accept_path, headers=accept_hdrs2, content=accept_body)
+            assert bad_accept2.status_code == 403, bad_accept2.text
+
+            # 2. return-home unauthorized 403 for non-member, non-leader, non-staff.
+            ch_open = client.post(
+                "/api/v1/channels",
+                headers=owner["headers"],
+                json={
+                    "name": "open-reg",
+                    "type": "campfire",
+                    "scene_id": "medieval_tavern_2d_v1",
+                    "max_occupants": 10,
+                    "federation_access": "open_guests",
+                },
+            ).json()
+            ch_open_id = ch_open["id"]
+
+            party_resp = client.post(
+                f"/api/v1/channels/{ch_open_id}/party/gather",
+                headers=alice["headers"],
+                json={},
+            )
+            assert party_resp.status_code == 200
+            party_id = party_resp.json()["party_id"]
+
+            unauth_ret = client.post(
+                f"/api/v1/channels/{ch_open_id}/party/return-home",
+                headers=outsider["headers"],
+                json={"party_id": party_id},
+            )
+            assert unauth_ret.status_code == 403, unauth_ret.text
+
+            # 3. /party/leave on missing party_id returns 404.
+            missing_leave = client.post(
+                f"/api/v1/channels/{ch_open_id}/party/leave",
+                headers=alice["headers"],
+                json={"party_id": str(uuid4())},
+            )
+            assert missing_leave.status_code == 404, missing_leave.text
+
+            # 4. Suspended peer denied on open_guests.
+            susp_kp = sig_keygen()
+            susp_fp = sig_fingerprint_sha384(susp_kp.public_key).hex().lower()
+            with SyncSession(bind=db.engine) as s:
+                s.add(
+                    FederatedPeer(
+                        domain="suspended.example",
+                        base_url="http://suspended.example",
+                        community_name="Suspended",
+                        server_sig_public_key=susp_kp.public_key,
+                        fingerprint_sha384=susp_fp,
+                        status="suspended",
+                        allow_campfires=True,
+                        allow_text_channels=True,
+                        allow_stream_broadcast=False,
+                        max_concurrent_guests=4,
+                        verified_at=datetime.now(UTC),
+                    )
+                )
+                s.commit()
+
+            async def _check_suspended_open() -> bool:
+                async with db.session_factory() as adb:
+                    ch_obj = await adb.get(Channel, UUID(ch_open_id))
+                    assert ch_obj is not None
+                    g = User(
+                        id=uuid4(),
+                        username="guest_susp",
+                        home_domain="suspended.example",
+                        auth_salt=os.urandom(16),
+                        display_name="Susp",
+                        role="guest",
+                        status="active",
+                        is_remote=True,
+                        remote_username="susp",
+                    )
+                    return await can_guest_access_channel(adb, g, ch_obj)
+
+            assert asyncio.run(_check_suspended_open()) is False
+
+            # 5. visit-keys rejects non-member recipient with 403 and wild epoch jump with 409.
+            ch_priv = client.post(
+                "/api/v1/channels",
+                headers=owner["headers"],
+                json={
+                    "name": "priv-vk",
+                    "type": "campfire",
+                    "scene_id": "medieval_tavern_2d_v1",
+                    "is_private": True,
+                },
+            ).json()
+            ch_priv_id = ch_priv["id"]
+            kem_ct, _ = kem_encapsulate(outsider["dk"].public_key)
+            wrapped_vk = aead_encrypt(b"\x33" * 32, b"\x44" * 12, b"cek-visit-key", b"vk")
+            vk_aad = build_visit_key_aad(ch_priv_id, 1, owner["device_id"], outsider["device_id"])
+            vk_sig = sig_sign(
+                owner["ik"].private_key,
+                vk_aad + b"|" + kem_ct + wrapped_vk,
+                domain_prefix=VISIT_KEY_SIG_DOMAIN,
+            )
+            bad_rec_vk = client.post(
+                f"/api/v1/channels/{ch_priv_id}/visit-keys",
+                headers=owner["headers"],
+                json={
+                    "visit_epoch": 1,
+                    "sender_device_id": owner["device_id"],
+                    "envelopes": [
+                        {
+                            "recipient_device_id": outsider["device_id"],
+                            "kem_ciphertext": _b64(kem_ct),
+                            "wrapped_key": _b64(wrapped_vk),
+                            "sender_sig": _b64(vk_sig),
+                        }
+                    ],
+                },
+            )
+            assert bad_rec_vk.status_code == 403, bad_rec_vk.text
+
+            jump_vk = client.post(
+                f"/api/v1/channels/{ch_open_id}/visit-keys",
+                headers=owner["headers"],
+                json={
+                    "visit_epoch": 99,
+                    "sender_device_id": owner["device_id"],
+                    "envelopes": [
+                        {
+                            "recipient_device_id": bob["device_id"],
+                            "kem_ciphertext": _b64(kem_ct),
+                            "wrapped_key": _b64(wrapped_vk),
+                            "sender_sig": _b64(vk_sig),
+                        }
+                    ],
+                },
+            )
+            assert jump_vk.status_code == 409, jump_vk.text
+
+            # 6. federation_access narrowing revokes existing unpeered guest grants.
+            unpeered_guest_id = uuid4()
+            unpeered_dev_id = uuid4()
+            with SyncSession(bind=db.engine) as s:
+                s.add(
+                    User(
+                        id=unpeered_guest_id,
+                        username=f"fed_unpeered_{uuid4().hex[:6]}",
+                        remote_username="roamer",
+                        home_domain="roamer.example",
+                        auth_salt=b"\x00" * 16,
+                        display_name="Roamer",
+                        role="guest",
+                        status="active",
+                        is_remote=True,
+                    )
+                )
+                s.flush()
+                uk_ik = sig_keygen()
+                uk_dk = kem_keygen()
+                s.add(
+                    UserIdentityKey(
+                        id=uuid4(),
+                        user_id=unpeered_guest_id,
+                        device_id=unpeered_dev_id,
+                        device_label_ciphertext=b"remote",
+                        ik_sig_pub=uk_ik.public_key,
+                        dk_kem_pub=uk_dk.public_key,
+                        device_self_sig=b"\x01" * 3373,
+                        fingerprint_sha384=sig_fingerprint_sha384(uk_ik.public_key).hex().lower(),
+                    )
+                )
+                s.add(
+                    FederatedGuestGrant(
+                        user_id=unpeered_guest_id,
+                        channel_id=UUID(ch_open_id),
+                        peer_domain="roamer.example",
+                        min_epoch=1,
+                        expires_at=datetime.now(UTC) + timedelta(hours=1),
+                    )
+                )
+                s.commit()
+
+            narrow_resp = client.put(
+                f"/api/v1/admin/channels/{ch_open_id}/federation-access",
+                headers=owner["headers"],
+                json={"federation_access": "peered_only"},
+            )
+            assert narrow_resp.status_code == 200, narrow_resp.text
+            with SyncSession(bind=db.engine) as s:
+                grant_after = s.get(FederatedGuestGrant, (unpeered_guest_id, UUID(ch_open_id)))
+                assert grant_after is None
+
+            # PATCH /api/v1/channels/{id} narrowing peered_only -> local_only revokes grants.
+            peered_guest_id = uuid4()
+            with SyncSession(bind=db.engine) as s:
+                s.add(
+                    User(
+                        id=peered_guest_id,
+                        username=f"fed_peered_{uuid4().hex[:6]}",
+                        remote_username="friend",
+                        home_domain="ember.example",
+                        auth_salt=b"\x00" * 16,
+                        display_name="Friend",
+                        role="guest",
+                        status="active",
+                        is_remote=True,
+                    )
+                )
+                s.flush()
+                s.add(
+                    FederatedGuestGrant(
+                        user_id=peered_guest_id,
+                        channel_id=UUID(ch_open_id),
+                        peer_domain="ember.example",
+                        min_epoch=1,
+                        expires_at=datetime.now(UTC) + timedelta(hours=1),
+                    )
+                )
+                s.commit()
+
+            patch_narrow = client.patch(
+                f"/api/v1/channels/{ch_open_id}",
+                headers=owner["headers"],
+                json={"federation_access": "local_only"},
+            )
+            assert patch_narrow.status_code == 200, patch_narrow.text
+            with SyncSession(bind=db.engine) as s:
+                grant_after2 = s.get(FederatedGuestGrant, (peered_guest_id, UUID(ch_open_id)))
+                assert grant_after2 is None
+
+            # 7. Unsigned delegated .well-known fails closed with 400.
+            pine_kp = sig_keygen()
+            pine_fp = sig_fingerprint_sha384(pine_kp.public_key).hex().lower()
+
+            async def _delegated_unsigned(
+                _method: str, url: str, **_kw: Any
+            ) -> FederationHttpResponse:
+                if url == "http://pine.example/.well-known/campfire-server":
+                    return FederationHttpResponse(
+                        status_code=200,
+                        headers={},
+                        content=json.dumps(
+                            {
+                                "domain": "pine.example",
+                                "api_base_url": "http://chat.pine.example",
+                                "server_sig_fingerprint_sha384": pine_fp,
+                                "federation_enabled": True,
+                            }
+                        ).encode("utf-8"),
+                    )
+                return FederationHttpResponse(
+                    status_code=200,
+                    headers={},
+                    content=json.dumps(
+                        {
+                            "home_domain": "pine.example",
+                            "federation_enabled": True,
+                            "pqc_suite_version": PQC_SUITE_VERSION,
+                            "server_sig_public_key": _b64(pine_kp.public_key),
+                            "server_sig_fingerprint_sha384": pine_fp,
+                            "community_name": "Pine Camp",
+                        }
+                    ).encode("utf-8"),
+                )
+
+            class _FakeReq:
+                class _App:
+                    state = app.state
+
+                app = _App()
+
+            app.state.federation_client = _FakeFedClient(_delegated_unsigned)
+            from fastapi import HTTPException
+
+            with pytest.raises(HTTPException) as exc_info:
+                asyncio.run(
+                    discover_and_verify_peer(
+                        _FakeReq(), domain="pine.example", use_cache=False  # type: ignore[arg-type]
+                    )
+                )
+            assert exc_info.value.status_code == 400
     finally:
         db.dispose()

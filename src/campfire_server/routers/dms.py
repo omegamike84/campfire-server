@@ -566,17 +566,10 @@ async def create_or_get_dm(
             already_friends=dm_friend_edge is not None,
             intro_token=payload.intro_token,
         )
-        if not reach_ok and reach_reason in (
-            "contact_card_required",
-            "invalid_contact_card_token",
-            "contact_card_revoked",
-            "contact_card_expired",
-            "contact_card_exhausted",
-            "friends_only",
-        ):
+        if not reach_ok:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail=reach_reason,
+                detail=reach_reason or "reachability_denied",
             )
 
     is_federated_dm = bool(peer.is_remote)

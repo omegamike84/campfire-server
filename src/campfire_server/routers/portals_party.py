@@ -67,6 +67,7 @@ from campfire_server.federation.crypto import (
 )
 from campfire_server.federation.discovery import invalidate_local_server_card_cache
 from campfire_server.federation.service import (
+    can_guest_access_channel,
     execute_guest_eviction_post_commit,
     get_federation_client,
     revoke_guest_grants_matching,
@@ -85,6 +86,7 @@ from campfire_server.pqc import (
     sig_verify_async,
 )
 from campfire_server.rooms.state import (
+    DEFAULT_OPEN_GUESTS_MAX_CONCURRENT,
     MAX_PARTY_SIZE,
     PartyCapacityError,
     PartyWhisperEnvelopeRecord,
@@ -247,9 +249,9 @@ async def load_channel_portals_with_warmth(
                         occ_count = max(0, int(matched_room.get("occupant_count") or 0))
                         max_occ = max(0, int(matched_room.get("max_occupants") or 0))
                     else:
-                        online = True
+                        online = False
                         occ_count = 0
-                        max_occ = 16
+                        max_occ = 0
 
         warmth_status, open_seats = _compute_warmth(
             occupant_count=occ_count,
@@ -842,7 +844,18 @@ async def leave_party_endpoint(
     await db.close()
 
     room_state: RoomStateManager = request.app.state.room_state
-    party = await room_state.leave_party(ch_id, payload.party_id, auth.user.id)
+    try:
+        party = await room_state.leave_party(
+            ch_id,
+            payload.party_id,
+            auth.user.id,
+            require_exists=True,
+        )
+    except KeyError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="party_not_found",
+        ) from exc
     summary = (
         party.to_dict()
         if party is not None
@@ -872,6 +885,12 @@ async def depart_party_endpoint(
     target_domain = _normalize_target_domain(
         payload.target_domain, allowlist=cfg.federation_allowlist_hosts
     )
+    block_rule = await db.get(FederatedDomainRule, target_domain)
+    if block_rule is not None and block_rule.rule == "block":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="domain_blocked",
+        )
     room_state: RoomStateManager = request.app.state.room_state
     party = await room_state.get_party(channel.id, payload.party_id)
     if party is None:
@@ -984,13 +1003,25 @@ async def depart_party_endpoint(
                     detail="party_insufficient_capacity",
                 )
             else:
-                reservation_status = {"reserved": False, "status_code": resp.status_code}
+                out_code = (
+                    resp.status_code
+                    if resp.status_code in (400, 403, 404, 422, 429)
+                    else status.HTTP_502_BAD_GATEWAY
+                )
+                raise HTTPException(
+                    status_code=out_code,
+                    detail=f"remote_party_reserve_failed_{resp.status_code}",
+                )
         except FederationTransportError as exc:
             reservation_status = {"reserved": False, "error": type(exc).__name__}
 
-    party.target_domain = target_domain
-    party.target_channel_id = str(payload.target_channel_id)
-    summary = party.to_dict()
+    updated_party = await room_state.set_party_target(
+        ch_id,
+        payload.party_id,
+        target_domain,
+        payload.target_channel_id,
+    )
+    summary = updated_party.to_dict() if updated_party is not None else party.to_dict()
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
     if ws_hub is not None:
         await ws_hub.broadcast_channel(
@@ -1020,22 +1051,47 @@ async def return_home_party_endpoint(
     member_ids = await _get_channel_member_ids(db, channel)
     room_state: RoomStateManager = request.app.state.room_state
 
-    # Revoke any matching guest grants for the party (or the calling guest).
+    # Revoke any matching guest grants for the party (staff/leader: full party; member: self-only).
+    caller_uid_str = str(auth.user.id).lower()
+    is_staff = auth.role in ("owner", "admin", "moderator")
+    is_guest = auth.role == "guest" or auth.user.is_remote
     target_user_ids: set[UUID] = set()
     party_summary: dict[str, Any] | None = None
     if payload.party_id is not None:
         party = await room_state.get_party(channel.id, payload.party_id)
-        if party is not None:
-            for uid_str in list(party.member_ids):
-                try:
-                    target_user_ids.add(UUID(uid_str))
-                except ValueError:
-                    continue
+        if party is None:
+            if not is_staff:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="party_not_found",
+                )
+        else:
+            is_leader = caller_uid_str == party.leader_user_id
+            is_member = caller_uid_str in party.member_ids
+            if not (is_staff or is_member):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Not authorized to return this party home",
+                )
             party_summary = party.to_dict()
-            for uid_str in list(party.member_ids):
-                await room_state.leave_party(channel.id, payload.party_id, uid_str)
-    elif auth.role == "guest" or auth.user.is_remote:
+            if is_staff or is_leader:
+                for uid_str in list(party.member_ids):
+                    try:
+                        target_user_ids.add(UUID(uid_str))
+                    except ValueError:
+                        continue
+                for uid_str in list(party.member_ids):
+                    await room_state.leave_party(channel.id, payload.party_id, uid_str)
+            else:
+                target_user_ids.add(auth.user.id)
+                await room_state.leave_party(channel.id, payload.party_id, auth.user.id)
+    elif is_guest:
         target_user_ids.add(auth.user.id)
+    elif not is_staff:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Not authorized to call return-home without party_id",
+        )
 
     plans = []
     if target_user_ids:
@@ -1056,7 +1112,11 @@ async def return_home_party_endpoint(
             disconnect_users=False,
         )
 
-    new_visit_epoch = await room_state.advance_visit_epoch(ch_id)
+    revoked_user_ids = {uid for p in plans for uid in p.revoked_user_ids}
+    if plans:
+        new_visit_epoch = await room_state.advance_visit_epoch(ch_id)
+    else:
+        new_visit_epoch = await room_state.get_visit_epoch(ch_id)
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
     if ws_hub is not None:
         await ws_hub.broadcast_channel(
@@ -1072,7 +1132,7 @@ async def return_home_party_endpoint(
     return {
         "ok": True,
         "channel_id": str(ch_id),
-        "revoked_count": len(target_user_ids),
+        "revoked_count": len(revoked_user_ids),
         "visit_epoch": new_visit_epoch,
     }
 
@@ -1133,36 +1193,47 @@ async def s2s_reserve_party(
         )
 
     origin_domain = verified.origin_domain.strip().lower()
-    block_rule = await db.get(FederatedDomainRule, origin_domain)
-    if block_rule is not None and block_rule.rule == "block":
+    peer = await db.get(FederatedPeer, origin_domain)
+    probe_guest = User(
+        id=uuid4(),
+        username="_party_probe",
+        home_domain=origin_domain,
+        auth_salt=b"\x00" * 16,
+        display_name="probe",
+        role="guest",
+        status="active",
+        is_bot=False,
+        is_remote=True,
+        is_banned=False,
+    )
+    if not await can_guest_access_channel(db, probe_guest, channel, peer=peer):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Origin domain is blocked",
+            detail="Origin domain is not permitted to reserve party slots in this channel",
         )
 
-    peer = await db.get(FederatedPeer, origin_domain)
-    max_concurrent_guests: int | None = None
-    current_guest_count = 0
     if channel.federation_access == "open_guests":
-        max_concurrent_guests = None
-    else:
-        if peer is None or peer.status != "peered":
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Origin domain is not an active peered server",
-            )
-        max_concurrent_guests = int(peer.max_concurrent_guests)
-        now = datetime.now(UTC)
-        active_peer_grants = (
-            await db.execute(
-                select(FederatedGuestGrant.user_id, FederatedGuestGrant.expires_at).where(
-                    FederatedGuestGrant.peer_domain == origin_domain
-                )
-            )
-        ).all()
-        current_guest_count = len(
-            {uid for uid, exp in active_peer_grants if ensure_utc(exp) > now}
+        max_concurrent_guests = (
+            int(peer.max_concurrent_guests)
+            if (peer is not None and peer.status == "peered")
+            else DEFAULT_OPEN_GUESTS_MAX_CONCURRENT
         )
+    else:
+        assert peer is not None and peer.status == "peered"
+        max_concurrent_guests = int(peer.max_concurrent_guests)
+
+    now = datetime.now(UTC)
+    active_peer_grants = (
+        await db.execute(
+            select(FederatedGuestGrant.user_id, FederatedGuestGrant.expires_at).where(
+                FederatedGuestGrant.peer_domain == origin_domain
+            )
+        )
+    ).all()
+    committed_guest_uids = {
+        str(uid).lower() for uid, exp in active_peer_grants if ensure_utc(exp) > now
+    }
+    current_guest_count = len(committed_guest_uids)
 
     max_occ = int(channel.max_occupants)
     await db.close()
@@ -1175,6 +1246,8 @@ async def s2s_reserve_party(
             max_occ,
             max_concurrent_guests=max_concurrent_guests,
             current_guest_count=current_guest_count,
+            origin_domain=origin_domain,
+            committed_guest_user_ids=committed_guest_uids,
         )
     except PartyCapacityError as exc:
         raise HTTPException(
@@ -1440,6 +1513,7 @@ async def webfinger(
             select(User).where(
                 User.username == username,
                 User.is_remote.is_(False),
+                User.is_bot.is_(False),
                 User.status == "active",
                 User.is_banned.is_(False),
             )
@@ -1631,16 +1705,45 @@ async def update_channel_federation_access(
             status_code=status.HTTP_409_CONFLICT,
             detail="Private channels must remain local_only",
         )
+    was_fed_access = channel.federation_access
     channel.federation_access = payload.federation_access
     if payload.federation_access == "local_only" and channel.is_listed:
         channel.is_listed = False
+
+    guest_eviction_plan = None
+    if payload.federation_access == "local_only" and was_fed_access != "local_only":
+        guest_eviction_plan = await revoke_guest_grants_matching(db, channel=channel)
+    elif was_fed_access == "open_guests" and payload.federation_access == "peered_only":
+        peered_stmt = select(FederatedPeer.domain).where(FederatedPeer.status == "peered")
+        if channel.type == "text":
+            peered_stmt = peered_stmt.where(FederatedPeer.allow_text_channels.is_(True))
+        elif channel.type in ("campfire", "video"):
+            peered_stmt = peered_stmt.where(FederatedPeer.allow_campfires.is_(True))
+        allowed_doms = set((await db.execute(peered_stmt)).scalars().all())
+        guest_eviction_plan = await revoke_guest_grants_matching(
+            db,
+            channel=channel,
+            exclude_peer_domains=allowed_doms,
+        )
+
     await db.commit()
     invalidate_local_server_card_cache(request.app.state)
-    return {
+    result = {
         "channel_id": str(channel.id),
         "federation_access": channel.federation_access,
         "is_listed": bool(channel.is_listed),
     }
+    await db.close()
+
+    if guest_eviction_plan is not None and (
+        guest_eviction_plan.affected_channels or guest_eviction_plan.revoked_user_ids
+    ):
+        await execute_guest_eviction_post_commit(
+            request.app.state,
+            guest_eviction_plan,
+            reason="federation_access_changed",
+        )
+    return result
 
 
 @router.post("/api/v1/channels/{channel_id}/visit-keys")
@@ -1653,12 +1756,27 @@ async def upload_visit_key_envelopes(
 ) -> dict[str, Any]:
     """Upload ephemeral PQ-wrapped ``CEK_visit`` envelopes (``VISIT_KEY_SIG_DOMAIN``)."""
     ensure_not_bot(auth, "Bots cannot upload visit key envelopes")
+    ensure_not_guest(auth, "Guests cannot upload visit key envelopes")
     channel = await _ensure_channel_access(db, channel_id, auth)
     room_state: RoomStateManager = request.app.state.room_state
     if not await _is_active_occupant_or_steward(room_state, channel.id, auth):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Must be an active room occupant or steward to distribute CEK_visit",
+        )
+    visit_floor = await room_state.get_visit_epoch(channel.id)
+    if payload.visit_epoch < visit_floor:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"visit_epoch_stale: current floor is {visit_floor}, got {payload.visit_epoch}",
+        )
+    if payload.visit_epoch > visit_floor + 1:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"visit_epoch_jump_rejected: expected {visit_floor} or {visit_floor + 1}, "
+                f"got {payload.visit_epoch}"
+            ),
         )
     sender_key = (
         await db.execute(
@@ -1691,6 +1809,30 @@ async def upload_visit_key_envelopes(
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Active recipient device not found: {rec_dev}",
+            )
+
+    eligible_user_ids = {str(uid).lower() for uid in await _get_channel_member_ids(db, channel)}
+    eligible_user_ids.update(room_state.occupant_ids(channel.id))
+    # Also include valid non-expired guest grant holders on private channels (if any).
+    now_check = datetime.now(UTC)
+    rec_owner_ids = {k.user_id for k in rec_key_rows}
+    if rec_owner_ids:
+        valid_grant_uids = (
+            await db.execute(
+                select(FederatedGuestGrant.user_id).where(
+                    FederatedGuestGrant.channel_id == channel.id,
+                    FederatedGuestGrant.user_id.in_(rec_owner_ids),
+                    FederatedGuestGrant.expires_at > now_check,
+                )
+            )
+        ).scalars().all()
+        eligible_user_ids.update(str(uid).lower() for uid in valid_grant_uids)
+    for rec_dev in rec_dev_ids:
+        rec_uid = rec_by_dev[rec_dev].user_id
+        if str(rec_uid).lower() not in eligible_user_ids:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Recipient device owner is not eligible for channel visit keys: {rec_dev}",
             )
 
     decoded: list[tuple[UUID, UUID, bytes, bytes, bytes, bytes]] = []

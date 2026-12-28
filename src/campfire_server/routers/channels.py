@@ -31,6 +31,7 @@ from campfire_server.db.models import (
     DmParticipant,
     DmThread,
     FederatedGuestGrant,
+    FederatedPeer,
     HearthTrace,
     ServerSettings,
     User,
@@ -772,11 +773,14 @@ async def update_channel(
         "federation_access" in fields
         and payload.federation_access is not None
         and (
-            payload.federation_access == "local_only"
-            and was_fed_access != "local_only"
+            (payload.federation_access == "local_only" and was_fed_access != "local_only")
             or (
                 payload.federation_access == "federated_allowlist"
-                and was_fed_access == "federated_public"
+                and was_fed_access in ("federated_public", "open_guests", "peered_only")
+            )
+            or (
+                payload.federation_access == "peered_only"
+                and was_fed_access == "open_guests"
             )
         )
     )
@@ -855,6 +859,18 @@ async def update_channel(
         fed_access_narrowed and channel.federation_access == "local_only"
     ):
         guest_eviction_plan = await revoke_guest_grants_matching(db, channel=channel)
+    elif fed_access_narrowed and channel.federation_access == "peered_only":
+        peered_stmt = select(FederatedPeer.domain).where(FederatedPeer.status == "peered")
+        if channel.type == "text":
+            peered_stmt = peered_stmt.where(FederatedPeer.allow_text_channels.is_(True))
+        elif channel.type in ("campfire", "video"):
+            peered_stmt = peered_stmt.where(FederatedPeer.allow_campfires.is_(True))
+        allowed_doms = set((await db.execute(peered_stmt)).scalars().all())
+        guest_eviction_plan = await revoke_guest_grants_matching(
+            db,
+            channel=channel,
+            exclude_peer_domains=allowed_doms,
+        )
     elif fed_access_narrowed and channel.federation_access == "federated_allowlist":
         allowed_doms = set(
             (

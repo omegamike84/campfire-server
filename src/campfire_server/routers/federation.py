@@ -612,6 +612,15 @@ async def s2s_receive_friend_request(
                 )
         return {"ok": True, "status": "removed"}
 
+    if action == "accept" and (existing_edge is None or existing_edge.status != "pending_out"):
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND
+            if existing_edge is None
+            else status.HTTP_403_FORBIDDEN,
+            detail="No pending outbound friend request to accept",
+        )
+
     # Ensure remote shadow user exists and device keys are verified.
     raw_from_uid = body.get("from_user_id")
     raw_devices = body.get("devices")
@@ -642,22 +651,10 @@ async def s2s_receive_friend_request(
 
     event_name = "friend_updated"
     if action == "accept":
-        if existing_edge is None:
-            existing_edge = Friendship(
-                id=uuid4(),
-                user_id=target.id,
-                peer_user_id=remote_user.id,
-                peer_handle=from_handle,
-                peer_domain=from_domain,
-                status="accepted",
-                created_at=now,
-                updated_at=now,
-            )
-            db.add(existing_edge)
-        else:
-            existing_edge.peer_user_id = remote_user.id
-            existing_edge.status = "accepted"
-            existing_edge.updated_at = now
+        assert existing_edge is not None and existing_edge.status == "pending_out"
+        existing_edge.peer_user_id = remote_user.id
+        existing_edge.status = "accepted"
+        existing_edge.updated_at = now
     else:  # 'request'
         if existing_edge is not None and existing_edge.status == "accepted":
             return {"ok": True, "status": "accepted"}

@@ -503,7 +503,16 @@ def test_c1_mfa_enforced_on_all_manual_staff_branches(tmp_path: Path) -> None:
         db.dispose()
 
 
-def test_h2_smtp_tls_and_crlf_guards(tmp_path: Path) -> None:
+def test_h2_smtp_tls_and_crlf_guards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import socket
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
+        ],
+    )
     db, _ws, _uploads, app = _make_env(tmp_path)
     try:
         with TestClient(app) as client:

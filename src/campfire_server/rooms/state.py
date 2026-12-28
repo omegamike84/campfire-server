@@ -20,6 +20,7 @@ from uuid import UUID, uuid4
 DEFAULT_RESERVATION_TTL_S = 30.0
 DEFAULT_KICK_EXCLUSION_TTL_S = 900.0
 MAX_PARTY_SIZE = 6
+DEFAULT_OPEN_GUESTS_MAX_CONCURRENT = 6
 MAX_PARTY_WHISPER_ENVELOPES_STORED = 256
 MAX_VISIT_KEY_ENVELOPES_STORED = 256
 VALID_POSTURES = frozenset({"open", "listening", "heads_down"})
@@ -713,6 +714,7 @@ class _ChannelRoom:
     max_occupants: int = 16
     occupants: dict[str, OccupantState] = field(default_factory=dict)
     reservations: dict[str, float] = field(default_factory=dict)
+    reservation_domains: dict[str, str] = field(default_factory=dict)
     seats: dict[str, str] = field(default_factory=dict)
     streams: dict[str, StreamSlotState] = field(default_factory=dict)
     surface_bindings: dict[str, str] = field(default_factory=dict)
@@ -842,6 +844,7 @@ class RoomStateManager:
         expired = [uid for uid, exp in room.reservations.items() if exp <= now]
         for uid in expired:
             del room.reservations[uid]
+            room.reservation_domains.pop(uid, None)
             if uid not in room.occupants:
                 room.pending_postures.pop(uid, None)
                 self._remove_user_from_parties_unlocked(room.channel_id, room, uid)
@@ -1148,6 +1151,7 @@ class RoomStateManager:
             room = self._rooms.get(ckey)
             if room is None:
                 return False
+            room.reservation_domains.pop(ukey, None)
             return room.reservations.pop(ukey, None) is not None
 
     async def mark_joined(
@@ -1167,6 +1171,7 @@ class RoomStateManager:
             if max_occupants is not None:
                 room.max_occupants = max_occupants
             room.reservations.pop(ukey, None)
+            room.reservation_domains.pop(ukey, None)
 
             existing = room.occupants.get(ukey)
             seat_id = existing.seat_id if existing else ""
@@ -1251,6 +1256,7 @@ class RoomStateManager:
 
             had_occupant = room.occupants.pop(ukey, None) is not None
             had_reservation = room.reservations.pop(ukey, None) is not None
+            room.reservation_domains.pop(ukey, None)
             room.pending_postures.pop(ukey, None)
 
             released_seat_id: str | None = None
@@ -1369,6 +1375,7 @@ class RoomStateManager:
 
             room.occupants.clear()
             room.reservations.clear()
+            room.reservation_domains.clear()
             room.seats.clear()
             room.streams.clear()
             room.surface_bindings.clear()
@@ -2853,6 +2860,8 @@ class RoomStateManager:
         channel_id: str | UUID,
         party_id: str | UUID,
         user_id: str | UUID,
+        *,
+        require_exists: bool = False,
     ) -> PartyState | None:
         """Remove ``user_id`` from ``party_id``; disband if empty and bump ``party_epoch``."""
         ckey = _norm_id(channel_id)
@@ -2861,9 +2870,13 @@ class RoomStateManager:
         async with self._lock_for(ckey):
             room = self._rooms.get(ckey)
             if room is None:
+                if require_exists:
+                    raise KeyError("party_not_found")
                 return None
             party = room.parties.get(pid)
             if party is None:
+                if require_exists:
+                    raise KeyError("party_not_found")
                 return None
             if ukey not in party.member_ids:
                 return party
@@ -2876,6 +2889,28 @@ class RoomStateManager:
                 return None
             if party.leader_user_id == ukey:
                 party.leader_user_id = min(party.member_ids)
+            return party
+
+    async def set_party_target(
+        self,
+        channel_id: str | UUID,
+        party_id: str | UUID,
+        target_domain: str,
+        target_channel_id: str | UUID | None,
+    ) -> PartyState | None:
+        """Update a party's destination domain/channel under the channel lock."""
+        ckey = _norm_id(channel_id)
+        pid = _norm_id(party_id)
+        t_ch = _norm_id(target_channel_id) if target_channel_id is not None else None
+        async with self._lock_for(ckey):
+            room = self._rooms.get(ckey)
+            if room is None:
+                return None
+            party = room.parties.get(pid)
+            if party is None:
+                return None
+            party.target_domain = target_domain.strip().lower()
+            party.target_channel_id = t_ch
             return party
 
     async def get_party(
@@ -2912,14 +2947,19 @@ class RoomStateManager:
         *,
         max_concurrent_guests: int | None = None,
         current_guest_count: int = 0,
+        origin_domain: str | None = None,
+        committed_guest_user_ids: set[str] | None = None,
         ttl_s: float = DEFAULT_RESERVATION_TTL_S,
     ) -> list[str]:
         """Atomically reserve join slots for an entire party (ALL-OR-NOTHING).
 
         Raises ``PartyCapacityError`` if open room seats OR open peer guest slots
         are fewer than the number of new party members needing admission.
+        When ``origin_domain`` is supplied, live in-RAM reservations attributed to
+        that origin domain are counted alongside committed DB guest grants.
         """
         ckey = _norm_id(channel_id)
+        norm_origin = origin_domain.strip().lower() if origin_domain else None
         unique_members = sorted({_norm_id(uid) for uid in member_user_ids})
         if not unique_members:
             raise ValueError("member_user_ids must be non-empty")
@@ -2940,7 +2980,30 @@ class RoomStateManager:
             open_seats = max(0, max_occupants - used_seats)
             open_guest_slots: int | None = None
             if max_concurrent_guests is not None:
-                open_guest_slots = max(0, int(max_concurrent_guests) - int(current_guest_count))
+                committed_norm = (
+                    {_norm_id(u) for u in committed_guest_user_ids}
+                    if committed_guest_user_ids is not None
+                    else set()
+                )
+                effective_guest_count = int(current_guest_count)
+                if norm_origin is not None:
+                    # Single-worker cooperative asyncio: scanning rooms with no await is atomic.
+                    pending_origin_uids: set[str] = set()
+                    for other_room in self._rooms.values():
+                        self._prune_expired_reservations(other_room, now)
+                        for r_uid, r_dom in other_room.reservation_domains.items():
+                            if (
+                                r_dom == norm_origin
+                                and r_uid in other_room.reservations
+                                and r_uid not in other_room.occupants
+                                and r_uid not in committed_norm
+                            ):
+                                pending_origin_uids.add(r_uid)
+                    if committed_guest_user_ids is not None:
+                        effective_guest_count = len(committed_norm | pending_origin_uids)
+                    else:
+                        effective_guest_count += len(pending_origin_uids)
+                open_guest_slots = max(0, int(max_concurrent_guests) - effective_guest_count)
 
             if len(new_members) > open_seats or (
                 open_guest_slots is not None and len(new_members) > open_guest_slots
@@ -2955,6 +3018,8 @@ class RoomStateManager:
             for uid in unique_members:
                 if uid not in room.occupants:
                     room.reservations[uid] = expires_at
+                    if norm_origin is not None:
+                        room.reservation_domains[uid] = norm_origin
             return unique_members
 
     async def store_party_whisper_envelopes(
@@ -3064,6 +3129,10 @@ class RoomStateManager:
             if visit_epoch < floor:
                 raise ValueError(
                     f"visit_epoch_stale: current floor is {floor}, got {visit_epoch}"
+                )
+            if visit_epoch > floor + 1:
+                raise ValueError(
+                    f"visit_epoch_jump_rejected: expected {floor} or {floor + 1}, got {visit_epoch}"
                 )
             if visit_epoch > floor:
                 room.visit_epoch = visit_epoch
