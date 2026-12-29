@@ -480,7 +480,12 @@ async def ring_dm_call(
         remote_domain = remote_peer.home_domain.strip().lower()
         remote_username = effective_username(remote_peer).lower()
         remote_uid = remote_peer.id
-        allowed, deny_reason = await check_dm_domain_allowed(db, remote_domain)
+        allowed, deny_reason = await check_dm_domain_allowed(
+            db,
+            remote_domain,
+            local_user_id=auth.user.id,
+            peer_handle=format_user_handle(remote_peer),
+        )
         if not allowed:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -1059,7 +1064,12 @@ async def relay_p2p_signal(
     if target_user.is_remote:
         remote_domain = target_user.home_domain.strip().lower()
         remote_username = effective_username(target_user).lower()
-        allowed, deny_reason = await check_dm_domain_allowed(db, remote_domain)
+        allowed, deny_reason = await check_dm_domain_allowed(
+            db,
+            remote_domain,
+            local_user_id=auth.user.id,
+            peer_handle=format_user_handle(target_user),
+        )
         if not allowed:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,

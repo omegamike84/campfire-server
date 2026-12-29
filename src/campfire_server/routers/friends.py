@@ -256,7 +256,13 @@ async def send_friend_request(
     local_domain = cfg.home_domain.strip().lower()
     username, domain, peer_handle = parse_canonical_handle(payload.handle, local_domain)
     if domain != local_domain:
-        allowed, deny_reason = await check_dm_domain_allowed(db, domain)
+        allowed, deny_reason = await check_dm_domain_allowed(
+            db,
+            domain,
+            local_user_id=auth.user.id,
+            peer_handle=peer_handle,
+            has_intro_token=bool(payload.intro_token and payload.intro_token.strip()),
+        )
         if not allowed:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -287,6 +293,7 @@ async def send_friend_request(
             db,
             remote_username=username,
             remote_domain=domain,
+            intro_token=payload.intro_token,
         )
         if caller_row is not None:
             if caller_row.status == "accepted":
@@ -318,6 +325,20 @@ async def send_friend_request(
             )
             db.add(caller_row)
             action = "request"
+
+        if payload.intro_token and payload.intro_token.strip():
+            from campfire_server.db.models import ServerSettings
+            from campfire_server.federation.constellation import upsert_dm_lease
+
+            s_cfg = await db.get(ServerSettings, 1)
+            if s_cfg is not None and bool(s_cfg.allow_contact_card_dms):
+                await upsert_dm_lease(
+                    db,
+                    caller.id,
+                    peer_handle,
+                    domain,
+                    source="contact_card",
+                )
 
         caller_keys = (
             await db.execute(

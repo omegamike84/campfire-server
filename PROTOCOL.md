@@ -1,6 +1,6 @@
-# Campfire Protocol Specification — v0.23 (Phase 18 — Enumeration-Safe Recovery Salt Lookup)
+# Campfire Protocol Specification — v0.24 (Phase 19 — Constellation Supernode Mesh & Ephemeral Cross-Server DMs)
 
-> **Status:** Draft v0.23 (Phase 18: `POST /api/v1/auth/recovery/params` enumeration-safe zero-salt recovery lookup)
+> **Status:** Draft v0.24 (Phase 19: Peered `campfire-nexus` Constellation Mesh, 1-hop `ConstellationMeshRoster`, `ConstellationVoucher`, automatic failover/failback, zero-supernode PQ Contact Card pair leases, and non-peered ICE privacy guardrails)
 > **Suite Version:** `mlkem768-mldsa65-aes256gcm-v1`
 > **Transport Baseline:** TLS 1.3 with Post-Quantum Hybrid Key Exchange (`X25519MLKEM768`)
 
@@ -1955,6 +1955,33 @@ Allows clients to execute zero-SMTP password recovery using only a `username` an
 * **Enumeration resistance:** Always returns HTTP `200 OK` with an identical schema.
   * For active, non-remote accounts with a stored `recovery_salt`, returns the real `recovery_salt` and `UserKeyBackup.kdf_params_json`.
   * For unknown, inactive, disabled, remote, or saltless accounts, returns a deterministic 16-byte dummy salt computed as `HMAC-SHA384(derive_server_subkey(secret_key, "dummy_recovery_salt"), lower(username))[:16]` paired with `DEFAULT_KDF_PARAMS`. Because the subkey purpose `"dummy_recovery_salt"` is distinct from `"dummy_auth_salt"`, login and recovery dummy salts cannot be correlated.
+
+---
+
+## Phase 19 — Constellation Supernode Mesh, Auto-Failover & Ephemeral Cross-Server DMs (v0.24)
+
+### 1. Canonical Domain-Separation Prefixes
+All Phase 19 envelopes use `Ed25519 + ML-DSA-65` hybrid signatures over compact sorted-key ASCII JSON (`sort_keys=True, separators=(",", ":"), ensure_ascii=True`) verified by `campfire-sdk/vectors/pqc_constellation_v1_vectors.json`:
+* `ConstellationVoucher`: `b"campfire-constellation-voucher-v1|"` (`<= 12h` TTL, `6h` default)
+* `ConstellationMeshRoster`: `b"campfire-constellation-roster-v1|"` (strict 1-hop, `<= 16` peers, `<= 7d` TTL)
+* `ConstellationMeshSyncPayload`: `b"campfire-constellation-mesh-sync-v1|"` (Nexus-to-Nexus replay-protected ban tombstones & minimal locators)
+
+### 2. Nexus Mesh Endpoints (`campfire-nexus`)
+* `GET /api/v1/nexus/info` — Returns `nexus_id` (SHA-384 fingerprint), `nexus_sig_public_key`, `pqc_suite_version`, `max_voucher_ttl_seconds`, and a signed 1-hop `mesh_roster`.
+* `GET /api/v1/nexus/mesh/status` — Snapshot-cached public health of explicitly peered supernodes (`online | degraded | unreachable`, sync age, latency `ms`, failover badge). Zero disclosure of unlisted (`list_publicly=False`) servers.
+* `POST /api/v1/nexus/checkin` — Extended with independent `list_publicly` and `allow_constellation_dms` flags; returns signed `voucher` + `mesh_roster`. Unlisted servers never enter `directory_listings`.
+* `GET /api/v1/nexus/resolve/{domain_or_community_id}` — Rate-limited fallback `api_base_url` locator resolution.
+* `POST /api/v1/nexus/mesh/sync` — Signed, nonce-replay-protected Nexus-to-Nexus replication of `delisted` ban tombstones and minimal locator records.
+
+### 3. Campfire Server Cross-Nexus Trust, Failover & Contact Card Leases
+* `federation_constellations` (max `5` hubs, 3 independent default-`OFF` toggles: `send_telemetry`, `list_publicly`, `enable_constellation_dms`).
+* Outbound S2S calls to non-peered domains attach `X-Campfire-Constellation-Voucher` (compact base64 JSON, `<= 16 KiB`).
+* Inbound verification enforces **strict 1-hop endorsement** (pinned `nexus_id` or peer directly signed in that hub's `ConstellationMeshRoster`), **dual-key verification** against direct origin `/.well-known/campfire` + `/api/v1/info`, and **fail-closed precedence** for local domain `block` / `suspended` rules. `require_peered=True` routes (channels/portals/gossip) always reject non-peered callers.
+* Auto-failover triggers on transport error / timeout / `5xx` (never on `403 domain_delisted`) to an `accept_failover=True` endorsed sibling with randomized jitter, failing back automatically when the primary recovers.
+* `allow_contact_card_dms` + `federated_dm_leases (local_user_id, peer_handle, peer_domain)` authorize zero-supernode pair-scoped 1:1 DMs after redeeming a valid PQ Contact Card `intro_token`, rejecting all other users on the same remote domain (`403`).
+* `dm_federation_policy` accepts `local_only | peered_only | constellation | open`.
+* `users.inbound_reachability` accepts `friends_only | peered_servers | constellation_servers | message_requests | contact_card_only`.
+* `DmThreadPublic` exposes `peer_trust_tier` (`local | peered | constellation | lease | open`) and `is_peered_domain` (`bool`) so clients suppress `host`/`srflx` WebRTC ICE candidates on non-peered federated DMs (TURN `relay`-only or fallback to encrypted S2S attachments).
 
 
 

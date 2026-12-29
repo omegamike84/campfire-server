@@ -576,7 +576,9 @@ async def s2s_claim_user_prekeys(
         window_seconds=60,
         extra_key=verified.origin_domain,
     )
-    allowed, deny_reason = await check_dm_domain_allowed(db, verified.origin_domain)
+    allowed, deny_reason = await check_dm_domain_allowed(
+        db, verified.origin_domain, trust_tier=verified.trust_tier
+    )
     if not allowed:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -628,6 +630,14 @@ async def s2s_claim_user_prekeys(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="User not found",
         )
+    if verified.trust_tier == "lease":
+        from campfire_server.federation.constellation import has_active_dm_lease
+
+        if not await has_active_dm_lease(db, target.id, req_handle, verified.origin_domain):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="peer_not_trusted",
+            )
 
     check_rate_limit(
         request,

@@ -116,6 +116,7 @@ router = APIRouter(tags=["portals-party"])
 ReachabilityType = Literal[
     "friends_only",
     "peered_servers",
+    "constellation_servers",
     "message_requests",
     "contact_card_only",
 ]
@@ -281,6 +282,7 @@ async def check_inbound_reachability(
     *,
     caller_is_remote: bool,
     caller_is_peered: bool,
+    caller_is_constellation: bool = False,
     already_friends: bool = False,
     intro_token: str | None = None,
 ) -> tuple[bool, str | None]:
@@ -323,6 +325,10 @@ async def check_inbound_reachability(
     if mode == "peered_servers":
         if caller_is_remote and not caller_is_peered:
             return False, "peered_servers_only"
+        return True, None
+    if mode == "constellation_servers":
+        if caller_is_remote and not (caller_is_peered or caller_is_constellation):
+            return False, "constellation_servers_only"
         return True, None
     if mode == "message_requests":
         return True, None

@@ -321,7 +321,7 @@ def test_alembic_0021_upgrade_downgrade(tmp_path: Path) -> None:
     alembic_cfg.set_main_option("sqlalchemy.url", f"sqlite:///{db_path}")
 
     script = ScriptDirectory.from_config(alembic_cfg)
-    assert script.get_heads() == ["0030_phase166_indexes_and_cutover"]
+    assert script.get_heads() == ["0031_phase19_constellation_and_leases"]
 
     command.upgrade(alembic_cfg, "head")
     eng = create_engine(f"sqlite:///{db_path}")

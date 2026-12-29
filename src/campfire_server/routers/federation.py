@@ -130,7 +130,7 @@ logger = logging.getLogger("campfire_server.routers.federation")
 
 router = APIRouter(tags=["federation"])
 
-DmPolicyType = Literal["local_only", "peered_only", "open"]
+DmPolicyType = Literal["local_only", "peered_only", "constellation", "open"]
 PeerStatusType = Literal["peered", "suspended"]
 DomainRuleType = Literal["allow", "block"]
 _MAX_CIPHERTEXT_BYTES = 64 * 1024
@@ -217,6 +217,7 @@ class WellKnownFederationResponse(BaseModel):
 class FederationSettingsPublic(BaseModel):
     federation_enabled: bool
     dm_federation_policy: DmPolicyType
+    allow_contact_card_dms: bool = False
 
 
 class FederationSettingsPatch(BaseModel):
@@ -224,6 +225,7 @@ class FederationSettingsPatch(BaseModel):
 
     federation_enabled: bool | None = None
     dm_federation_policy: DmPolicyType | None = None
+    allow_contact_card_dms: bool | None = None
 
 
 class PeerPublic(BaseModel):
@@ -447,7 +449,9 @@ async def s2s_get_user_keys(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> dict[str, Any]:
     """Return a local non-bot, non-remote user's active PQ device keys to a verified peer."""
-    await verify_s2s_request(request, db, require_peered=False)
+    verified = await verify_s2s_request(
+        request, db, require_peered=False, allow_contact_card_intro=True
+    )
     uname = username.strip().lower()
     user = (
         await db.execute(
@@ -463,6 +467,34 @@ async def s2s_get_user_keys(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="User not found",
         )
+    if verified.trust_tier == "contact_card_intro":
+        from campfire_server.federation.constellation import (
+            INTRO_TOKEN_HEADER,
+            peek_valid_contact_card,
+        )
+
+        tok = (request.headers.get(INTRO_TOKEN_HEADER) or "").strip()
+        if not await peek_valid_contact_card(db, user.id, tok):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="valid_contact_card_required",
+            )
+    elif verified.trust_tier == "lease":
+        from campfire_server.federation.constellation import (
+            INTRO_TOKEN_HEADER,
+            has_any_active_lease_for_user_and_domain,
+            peek_valid_contact_card,
+        )
+
+        has_user_lease = await has_any_active_lease_for_user_and_domain(
+            db, user.id, verified.origin_domain
+        )
+        tok = (request.headers.get(INTRO_TOKEN_HEADER) or "").strip()
+        if not has_user_lease and not await peek_valid_contact_card(db, user.id, tok):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="peer_not_trusted",
+            )
     keys = (
         await db.execute(
             select(UserIdentityKey)
@@ -501,8 +533,31 @@ async def s2s_get_user_avatar(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> Response:
     """Serve a local user's avatar to a verified federated peer."""
-    await verify_s2s_request(request, db, require_peered=False)
+    verified = await verify_s2s_request(
+        request, db, require_peered=False, allow_contact_card_intro=True
+    )
     uname = username.strip().lower()
+    if verified.trust_tier in ("lease", "contact_card_intro"):
+        from campfire_server.federation.constellation import (
+            has_any_active_lease_for_user_and_domain,
+        )
+
+        target_uid = (
+            await db.execute(
+                select(User.id).where(
+                    User.username == uname,
+                    User.is_remote.is_(False),
+                    User.is_bot.is_(False),
+                )
+            )
+        ).scalar_one_or_none()
+        if target_uid is None or not await has_any_active_lease_for_user_and_domain(
+            db, target_uid, verified.origin_domain
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="peer_not_trusted",
+            )
     row = (
         await db.execute(
             select(User.avatar_bytes, User.avatar_mime, User.avatar_sha256).where(
@@ -537,7 +592,9 @@ async def s2s_receive_friend_request(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> dict[str, Any]:
     """Receive a signed cross-server friend request, accept, or removal action."""
-    verified = await verify_s2s_request(request, db, require_peered=False)
+    verified = await verify_s2s_request(
+        request, db, require_peered=False, allow_contact_card_intro=True
+    )
     try:
         body = json.loads(verified.raw_body.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -555,18 +612,13 @@ async def s2s_receive_friend_request(
     from_username = str(body.get("from_username") or "").strip().lower()
     from_domain = str(body.get("from_domain") or "").strip().lower()
     to_username = str(body.get("to_username") or "").strip().lower()
+    raw_intro = body.get("intro_token")
+    intro_tok = raw_intro if isinstance(raw_intro, str) and raw_intro.strip() else None
 
     if from_domain != verified.origin_domain:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="from_domain must match signed X-Campfire-Origin-Domain",
-        )
-
-    allowed, reason = await check_dm_domain_allowed(db, from_domain)
-    if not allowed:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=reason or "federation_denied",
         )
 
     target = (
@@ -580,13 +632,25 @@ async def s2s_receive_friend_request(
             )
         )
     ).scalar_one_or_none()
+    from_handle = f"{from_username}@{from_domain}"
+    allowed, reason = await check_dm_domain_allowed(
+        db,
+        from_domain,
+        trust_tier=verified.trust_tier,
+        local_user_id=target.id if target is not None else None,
+        peer_handle=from_handle if target is not None else None,
+        has_intro_token=bool(intro_tok),
+    )
+    if not allowed:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=reason or "federation_denied",
+        )
     if target is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Target user not found",
         )
-
-    from_handle = f"{from_username}@{from_domain}"
     now = datetime.now(UTC)
 
     existing_edge = (
@@ -672,13 +736,12 @@ async def s2s_receive_friend_request(
 
             peer_row = await db.get(FederatedPeer, from_domain)
             is_peered = peer_row is not None and peer_row.status == "peered"
-            raw_intro = body.get("intro_token")
-            intro_tok = raw_intro if isinstance(raw_intro, str) and raw_intro.strip() else None
             reach_ok, reach_reason = await check_inbound_reachability(
                 db,
                 target,
                 caller_is_remote=True,
                 caller_is_peered=is_peered,
+                caller_is_constellation=(verified.trust_tier == "constellation"),
                 already_friends=False,
                 intro_token=intro_tok,
             )
@@ -688,6 +751,18 @@ async def s2s_receive_friend_request(
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail=reach_reason or "reachability_denied",
                 )
+            if intro_tok:
+                s_cfg_row = await db.get(ServerSettings, 1)
+                if s_cfg_row is not None and bool(s_cfg_row.allow_contact_card_dms):
+                    from campfire_server.federation.constellation import upsert_dm_lease
+
+                    await upsert_dm_lease(
+                        db,
+                        target.id,
+                        from_handle,
+                        from_domain,
+                        source="contact_card",
+                    )
             existing_edge = Friendship(
                 id=uuid4(),
                 user_id=target.id,
@@ -759,13 +834,6 @@ async def s2s_deliver_dm(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="from_domain must match signed X-Campfire-Origin-Domain",
         )
-    allowed, reason = await check_dm_domain_allowed(db, from_domain)
-    if not allowed:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=reason or "federation_denied",
-        )
-
     recipient = (
         await db.execute(
             select(User).where(
@@ -777,6 +845,29 @@ async def s2s_deliver_dm(
             )
         )
     ).scalar_one_or_none()
+    if recipient is not None and verified.trust_tier == "lease":
+        from campfire_server.federation.constellation import has_active_dm_lease
+
+        if not await has_active_dm_lease(
+            db, recipient.id, f"{from_username}@{from_domain}", from_domain
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="peer_not_trusted",
+            )
+    from_handle = f"{from_username}@{from_domain}"
+    allowed, reason = await check_dm_domain_allowed(
+        db,
+        from_domain,
+        trust_tier=verified.trust_tier,
+        local_user_id=recipient.id if recipient is not None else None,
+        peer_handle=from_handle if recipient is not None else None,
+    )
+    if not allowed:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=reason or "federation_denied",
+        )
     if recipient is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -1489,7 +1580,9 @@ async def s2s_ack_dm(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="from_domain must match signed X-Campfire-Origin-Domain",
         )
-    allowed, reason = await check_dm_domain_allowed(db, from_domain)
+    allowed, reason = await check_dm_domain_allowed(
+        db, from_domain, trust_tier=verified.trust_tier
+    )
     if not allowed:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -1516,6 +1609,14 @@ async def s2s_ack_dm(
         )
 
     from_handle = f"{from_username}@{from_domain}"
+    if verified.trust_tier == "lease":
+        from campfire_server.federation.constellation import has_active_dm_lease
+
+        if not await has_active_dm_lease(db, local_author.id, from_handle, from_domain):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="peer_not_trusted",
+            )
     local_handle = format_handle(local_author.username, local_domain)
     expected_dm_id = make_federated_dm_id(from_handle, local_handle)
     if dm_id != expected_dm_id:
@@ -1628,7 +1729,9 @@ async def _serve_federated_dm_attachment(
     )
 
     verified = await verify_s2s_request(request, db, require_peered=False)
-    allowed, reason = await check_dm_domain_allowed(db, verified.origin_domain)
+    allowed, reason = await check_dm_domain_allowed(
+        db, verified.origin_domain, trust_tier=verified.trust_tier
+    )
     if not allowed:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -1661,6 +1764,19 @@ async def _serve_federated_dm_attachment(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Caller domain is not a participant in this DM",
         )
+    if verified.trust_tier == "lease":
+        from campfire_server.federation.constellation import has_active_dm_lease
+
+        if not await has_active_dm_lease(
+            db,
+            local_member.id,
+            format_user_handle(remote_member),
+            verified.origin_domain,
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="peer_not_trusted",
+            )
     if await is_pair_blocked(db, local_member.id, remote_member.id):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -1789,7 +1905,9 @@ async def s2s_dm_call_signal(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="from_handle domain must match signed X-Campfire-Origin-Domain",
         )
-    allowed, deny_reason = await check_dm_domain_allowed(db, from_domain)
+    allowed, deny_reason = await check_dm_domain_allowed(
+        db, from_domain, trust_tier=verified.trust_tier
+    )
     if not allowed:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -1812,6 +1930,14 @@ async def s2s_dm_call_signal(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Target user not found",
         )
+    if verified.trust_tier == "lease":
+        from campfire_server.federation.constellation import has_active_dm_lease
+
+        if not await has_active_dm_lease(db, target.id, canonical_from, from_domain):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="peer_not_trusted",
+            )
     target_handle = format_handle(target.username, local_domain)
     expected_dm_id = make_federated_dm_id(canonical_from, target_handle)
     if dm_id != expected_dm_id:
@@ -2027,7 +2153,9 @@ async def s2s_dm_p2p_signal(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="from_domain must match signed X-Campfire-Origin-Domain",
         )
-    allowed, deny_reason = await check_dm_domain_allowed(db, from_domain)
+    allowed, deny_reason = await check_dm_domain_allowed(
+        db, from_domain, trust_tier=verified.trust_tier
+    )
     if not allowed:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -2081,6 +2209,16 @@ async def s2s_dm_p2p_signal(
             )
         )
     ).scalar_one_or_none()
+    if recipient is not None and verified.trust_tier == "lease":
+        from campfire_server.federation.constellation import has_active_dm_lease
+
+        if not await has_active_dm_lease(
+            db, recipient.id, f"{from_username}@{from_domain}", from_domain
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="peer_not_trusted",
+            )
     if recipient is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -2775,6 +2913,7 @@ async def get_federation_settings(
     return FederationSettingsPublic(
         federation_enabled=bool(server_cfg.federation_enabled),
         dm_federation_policy=server_cfg.dm_federation_policy,  # type: ignore[arg-type]
+        allow_contact_card_dms=bool(server_cfg.allow_contact_card_dms),
     )
 
 
@@ -2806,11 +2945,14 @@ async def patch_federation_settings(
             )
     if "dm_federation_policy" in fields and payload.dm_federation_policy is not None:
         server_cfg.dm_federation_policy = payload.dm_federation_policy
+    if "allow_contact_card_dms" in fields and payload.allow_contact_card_dms is not None:
+        server_cfg.allow_contact_card_dms = payload.allow_contact_card_dms
     await db.commit()
     await db.refresh(server_cfg)
     out = FederationSettingsPublic(
         federation_enabled=bool(server_cfg.federation_enabled),
         dm_federation_policy=server_cfg.dm_federation_policy,  # type: ignore[arg-type]
+        allow_contact_card_dms=bool(server_cfg.allow_contact_card_dms),
     )
     if eviction_plan is not None:
         await db.close()

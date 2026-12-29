@@ -379,8 +379,13 @@ async def discover_and_verify_peer(
 async def check_dm_domain_allowed(
     db: AsyncSession,
     domain: str,
+    *,
+    trust_tier: str | None = None,
+    local_user_id: UUID | None = None,
+    peer_handle: str | None = None,
+    has_intro_token: bool = False,
 ) -> tuple[bool, str | None]:
-    """Check ``federation_enabled``, domain block/allow rules, peer status & DM policy."""
+    """Check ``federation_enabled``, domain block/allow rules, peer status, DM policy & leases."""
     server_cfg = await db.get(ServerSettings, 1)
     if server_cfg is None or not server_cfg.federation_enabled:
         return False, "federation_disabled"
@@ -394,27 +399,60 @@ async def check_dm_domain_allowed(
     if peer is not None and peer.status == "suspended":
         return False, "peer_suspended"
 
-    policy = server_cfg.dm_federation_policy
+    policy = (server_cfg.dm_federation_policy or "peered_only").strip().lower()
     if policy == "local_only":
         return False, "federated_dms_disabled"
-    if policy == "peered_only":
-        is_peered = peer is not None and peer.status == "peered"
-        is_allow_rule = rule is not None and rule.rule == "allow"
-        if not is_peered and not is_allow_rule:
-            return False, "peer_not_trusted"
-    # 'open' allows any non-blocked, non-suspended domain
-    return True, None
+
+    is_peered = peer is not None and peer.status == "peered"
+    is_allow_rule = rule is not None and rule.rule == "allow"
+    if is_peered or is_allow_rule:
+        return True, None
+    if policy == "open":
+        return True, None
+
+    from campfire_server.federation.constellation import (
+        has_active_dm_lease,
+        has_enabled_constellation_hub,
+    )
+
+    if policy == "constellation":
+        if trust_tier == "constellation":
+            return True, None
+        if trust_tier is None and await has_enabled_constellation_hub(db):
+            return True, None
+
+    if bool(server_cfg.allow_contact_card_dms):
+        if has_intro_token or trust_tier == "contact_card_intro":
+            return True, None
+        if (
+            local_user_id is not None
+            and peer_handle
+            and await has_active_dm_lease(db, local_user_id, peer_handle, norm_domain)
+        ):
+            return True, None
+        if trust_tier == "lease" and local_user_id is None and peer_handle is None:
+            return True, None
+
+    return False, "peer_not_trusted"
 
 
 async def resolve_peer_base_url(
     db: AsyncSession,
     cfg: Settings,
     domain: str,
+    *,
+    app_state: Any | None = None,
 ) -> str:
     norm_domain = domain.strip().lower().rstrip(".")
     peer = await db.get(FederatedPeer, norm_domain)
     if peer is not None and peer.base_url:
         return normalize_base_url(peer.base_url)
+    if app_state is not None:
+        from campfire_server.federation.constellation import resolve_domain_via_constellations
+
+        resolved = await resolve_domain_via_constellations(app_state, db, norm_domain)
+        if resolved:
+            return normalize_base_url(resolved)
     scheme = "http" if norm_domain in cfg.federation_allowlist_hosts else "https"
     return f"{scheme}://{norm_domain}"
 
@@ -429,6 +467,7 @@ async def signed_s2s_call(
     body_bytes: bytes = b"",
     base_url_override: str | None = None,
     max_bytes: int | None = None,
+    extra_headers: dict[str, str] | None = None,
 ) -> Any:
     """Issue a signed S2S HTTP call to ``target_domain``."""
     state = getattr(request_or_state, "app", None)
@@ -442,7 +481,7 @@ async def signed_s2s_call(
     base_url = (
         normalize_base_url(base_url_override)
         if base_url_override
-        else await resolve_peer_base_url(db, cfg, norm_target)
+        else await resolve_peer_base_url(db, cfg, norm_target, app_state=app_state)
     )
     path_with_query = endpoint_path if endpoint_path.startswith("/") else f"/{endpoint_path}"
     full_url = f"{base_url}{path_with_query}"
@@ -456,6 +495,20 @@ async def signed_s2s_call(
         raw_body=body_bytes,
     )
     headers = {**sig_headers}
+    if extra_headers:
+        headers.update(extra_headers)
+    # Attach cached ConstellationVoucher header on outbound calls to non-peered domains.
+    if db is not None:
+        peer = await db.get(FederatedPeer, norm_target)
+        if peer is None or peer.status != "peered":
+            from campfire_server.federation.constellation import (
+                CONSTELLATION_VOUCHER_HEADER,
+                get_outbound_constellation_voucher_header,
+            )
+
+            voucher_hdr = await get_outbound_constellation_voucher_header(db)
+            if voucher_hdr and CONSTELLATION_VOUCHER_HEADER not in headers:
+                headers[CONSTELLATION_VOUCHER_HEADER] = voucher_hdr
     if body_bytes:
         headers["Content-Type"] = "application/json"
 
@@ -726,11 +779,17 @@ async def fetch_and_sync_remote_user(
     *,
     remote_username: str,
     remote_domain: str,
+    intro_token: str | None = None,
 ) -> tuple[User, list[dict[str, Any]]]:
     """Fetch remote user profile + verified PQ device keys via signed S2S call."""
     norm_user = remote_username.strip().lower()
     norm_domain = remote_domain.strip().lower()
     endpoint = f"/api/v1/federation/users/{norm_user}/keys"
+    extra_headers: dict[str, str] | None = None
+    if intro_token and intro_token.strip():
+        from campfire_server.federation.constellation import INTRO_TOKEN_HEADER
+
+        extra_headers = {INTRO_TOKEN_HEADER: intro_token.strip()}
     try:
         resp = await signed_s2s_call(
             request,
@@ -738,6 +797,7 @@ async def fetch_and_sync_remote_user(
             target_domain=norm_domain,
             method="GET",
             endpoint_path=endpoint,
+            extra_headers=extra_headers,
         )
     except FederationTransportError as exc:
         raise HTTPException(
@@ -1013,6 +1073,13 @@ async def flush_federation_outbox(
             if url
         }
 
+        from campfire_server.federation.constellation import (
+            CONSTELLATION_VOUCHER_HEADER,
+            get_outbound_constellation_voucher_header,
+        )
+
+        outbox_voucher_hdr = await get_outbound_constellation_voucher_header(db)
+
         for item in items:
             norm_dom = item.target_domain.strip().lower().rstrip(".")
             if is_postgres:
@@ -1036,6 +1103,11 @@ async def flush_federation_outbox(
             scheme = "http" if norm_dom in cfg.federation_allowlist_hosts else "https"
             resolved_base = base_url_map.get(norm_dom, f"{scheme}://{norm_dom}")
             raw_body = json.dumps(item.payload_json, separators=(",", ":")).encode("utf-8")
+            extra_hdrs = (
+                {CONSTELLATION_VOUCHER_HEADER: outbox_voucher_hdr}
+                if (norm_dom not in base_url_map and outbox_voucher_hdr)
+                else None
+            )
             claimed.append(
                 (
                     item.id,
@@ -1045,6 +1117,7 @@ async def flush_federation_outbox(
                     int(item.attempts),
                     int(item.max_attempts),
                     resolved_base,
+                    extra_hdrs,
                 )
             )
         await db.commit()
@@ -1056,11 +1129,18 @@ async def flush_federation_outbox(
     sem = asyncio.Semaphore(OUTBOX_DELIVERY_CONCURRENCY)
 
     async def _deliver_one(
-        entry: tuple[UUID, str, str, bytes, int, int, str],
+        entry: tuple[UUID, str, str, bytes, int, int, str, dict[str, str] | None],
     ) -> tuple[UUID, str, int, str | None, datetime | None]:
-        item_id, target_domain, endpoint_path, raw_body, prev_attempts, max_attempts, base_url = (
-            entry
-        )
+        (
+            item_id,
+            target_domain,
+            endpoint_path,
+            raw_body,
+            prev_attempts,
+            max_attempts,
+            base_url,
+            extra_hdrs,
+        ) = entry
         next_attempts = prev_attempts + 1
         async with sem:
             try:
@@ -1072,6 +1152,7 @@ async def flush_federation_outbox(
                     endpoint_path=endpoint_path,
                     body_bytes=raw_body,
                     base_url_override=base_url,
+                    extra_headers=extra_hdrs,
                 )
                 status_code = resp.status_code
                 if 200 <= status_code < 300:

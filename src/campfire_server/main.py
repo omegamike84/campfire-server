@@ -167,7 +167,10 @@ class ServerInfoResponse(BaseModel):
     community_name: str
     home_domain: str = "campfire.local"
     federation_enabled: bool = True
-    dm_federation_policy: Literal["local_only", "peered_only", "open"] = "peered_only"
+    dm_federation_policy: Literal[
+        "local_only", "peered_only", "constellation", "open"
+    ] = "peered_only"
+    allow_contact_card_dms: bool = False
     require_invite: bool
     max_stream_bitrate_kbps: int = 6000
     max_concurrent_streams: int = 4
@@ -774,6 +777,9 @@ def create_app(
                         or s_cfg.telemetry_opt_in
                     ):
                         await checkin_to_nexus(app.state, db_factory)
+                    from campfire_server.federation.constellation import sync_constellation_hubs
+
+                    await sync_constellation_hubs(app.state, db_factory)
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
@@ -1137,6 +1143,9 @@ def create_app(
             dm_federation_policy=(
                 server_cfg.dm_federation_policy if server_cfg is not None else "peered_only"
             ),  # type: ignore[arg-type]
+            allow_contact_card_dms=(
+                bool(server_cfg.allow_contact_card_dms) if server_cfg is not None else False
+            ),
             require_invite=server_cfg.require_invite if server_cfg else cfg.require_invite,
             max_stream_bitrate_kbps=server_cfg.max_stream_bitrate_kbps if server_cfg else 6000,
             max_concurrent_streams=server_cfg.max_concurrent_streams if server_cfg else 4,
