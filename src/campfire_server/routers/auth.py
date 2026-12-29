@@ -974,12 +974,20 @@ async def recovery_params(
     dummy_salt = compute_dummy_recovery_salt(settings.secret_key_bytes, username_lower)
     if row is not None:
         user, backup = row
-        if user.status == "active" and not user.is_remote and user.recovery_salt:
+        salt_bytes = bytes(user.recovery_salt) if user.recovery_salt else b""
+        if (
+            user.status == "active"
+            and not user.is_remote
+            and not user.is_banned
+            and not user.is_bot
+            and salt_bytes
+            and any(b != 0 for b in salt_bytes)
+        ):
             kdf_params = (
                 dict(backup.kdf_params_json) if backup is not None else dict(DEFAULT_KDF_PARAMS)
             )
             return RecoveryParamsResponse(
-                recovery_salt=b64_encode(user.recovery_salt),
+                recovery_salt=b64_encode(salt_bytes),
                 kdf_params_json=kdf_params,
             )
 

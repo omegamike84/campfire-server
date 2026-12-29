@@ -206,13 +206,13 @@ def downgrade() -> None:
     is_sqlite = bind.dialect.name == "sqlite"
 
     # Normalize values back before tightening CHECK constraints.
-    bind.execute(
+    op.execute(
         sa.text(
             "UPDATE users SET inbound_reachability = 'peered_servers' "
             "WHERE inbound_reachability = 'constellation_servers'"
         )
     )
-    bind.execute(
+    op.execute(
         sa.text(
             "UPDATE server_settings SET dm_federation_policy = 'peered_only' "
             "WHERE dm_federation_policy = 'constellation'"

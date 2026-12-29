@@ -142,6 +142,27 @@ def test_recovery_params_enumeration_safe_and_distinct() -> None:
             assert r_eve.status_code == 200
             assert base64.b64decode(r_eve.json()["recovery_salt"]) != eve_real_salt
             assert len(base64.b64decode(r_eve.json()["recovery_salt"])) == ARGON2_SALT_LEN
+
+            # Legacy all-zero recovery_salt, banned, and bot users return dummy non-zero salt.
+            _register_user(client, "dave_zero", "PassDave!123456", "dave words")
+            _register_user(client, "mallory_ban", "PassMal!123456", "mal words")
+            with db.sync_session() as s:
+                dave = s.execute(select(User).where(User.username == "dave_zero")).scalar_one()
+                dave.recovery_salt = b"\x00" * ARGON2_SALT_LEN
+                mal = s.execute(select(User).where(User.username == "mallory_ban")).scalar_one()
+                mal_real_salt = mal.recovery_salt
+                mal.is_banned = True
+                s.commit()
+
+            r_dave = client.post("/api/v1/auth/recovery/params", json={"username": "dave_zero"})
+            assert r_dave.status_code == 200
+            dave_salt = base64.b64decode(r_dave.json()["recovery_salt"])
+            assert dave_salt != b"\x00" * ARGON2_SALT_LEN
+            assert len(dave_salt) == ARGON2_SALT_LEN
+
+            r_mal = client.post("/api/v1/auth/recovery/params", json={"username": "mallory_ban"})
+            assert r_mal.status_code == 200
+            assert base64.b64decode(r_mal.json()["recovery_salt"]) != mal_real_salt
     finally:
         db.dispose()
 

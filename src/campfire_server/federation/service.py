@@ -447,7 +447,22 @@ async def resolve_peer_base_url(
     peer = await db.get(FederatedPeer, norm_domain)
     if peer is not None and peer.base_url:
         return normalize_base_url(peer.base_url)
+    # Origin-anchored .well-known discovery FIRST (zero Nexus queries + delegation support).
     if app_state is not None:
+        try:
+            discovered = await discover_and_verify_peer(
+                app_state,
+                domain=norm_domain,
+                base_url=None,
+                use_cache=True,
+            )
+            if discovered.api_base_url:
+                return normalize_base_url(discovered.api_base_url)
+        except Exception as exc:
+            logger.debug(
+                "origin .well-known discovery failed, trying Constellation fallback",
+                extra={"domain": norm_domain, "error": type(exc).__name__},
+            )
         from campfire_server.federation.constellation import resolve_domain_via_constellations
 
         resolved = await resolve_domain_via_constellations(app_state, db, norm_domain)
@@ -552,7 +567,7 @@ async def signed_s2s_stream(
     base_url = (
         normalize_base_url(base_url_override)
         if base_url_override
-        else await resolve_peer_base_url(db, cfg, norm_target)
+        else await resolve_peer_base_url(db, cfg, norm_target, app_state=app_state)
     )
     path_with_query = endpoint_path if endpoint_path.startswith("/") else f"/{endpoint_path}"
     full_url = f"{base_url}{path_with_query}"
@@ -566,6 +581,17 @@ async def signed_s2s_stream(
         raw_body=body_bytes,
     )
     headers = {**sig_headers}
+    if db is not None:
+        peer = await db.get(FederatedPeer, norm_target)
+        if peer is None:
+            from campfire_server.federation.constellation import (
+                CONSTELLATION_VOUCHER_HEADER,
+                get_outbound_constellation_voucher_header,
+            )
+
+            voucher_hdr = await get_outbound_constellation_voucher_header(db)
+            if voucher_hdr and CONSTELLATION_VOUCHER_HEADER not in headers:
+                headers[CONSTELLATION_VOUCHER_HEADER] = voucher_hdr
     if body_bytes:
         headers["Content-Type"] = "application/json"
 
@@ -834,11 +860,23 @@ async def fetch_and_sync_remote_user(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail="Remote user key lookup missing devices list",
         )
+    resp_user = str(data.get("username") or norm_user).strip().lower()
+    resp_domain = str(data.get("home_domain") or norm_domain).strip().lower().rstrip(".")
+    cfg: Settings = request.app.state.settings
+    if (
+        resp_user != norm_user
+        or resp_domain != norm_domain
+        or resp_domain == cfg.home_domain.lower()
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Remote user identity domain mismatch",
+        )
     user = await upsert_shadow_user_and_keys(
         db,
         remote_user_id=UUID(str(data["user_id"])),
-        remote_username=str(data.get("username") or norm_user),
-        remote_domain=str(data.get("home_domain") or norm_domain),
+        remote_username=resp_user,
+        remote_domain=resp_domain,
         display_name=str(data.get("display_name") or norm_user),
         devices=devices,
         avatar_sha256=data.get("avatar_sha256"),
@@ -1102,14 +1140,31 @@ async def flush_federation_outbox(
                 continue
             scheme = "http" if norm_dom in cfg.federation_allowlist_hosts else "https"
             resolved_base = base_url_map.get(norm_dom, f"{scheme}://{norm_dom}")
-            if norm_dom not in base_url_map and outbox_voucher_hdr:
-                from campfire_server.federation.constellation import (
-                    resolve_domain_via_constellations,
-                )
+            if norm_dom not in base_url_map:
+                try:
+                    discovered = await discover_and_verify_peer(
+                        app_state,
+                        domain=norm_dom,
+                        base_url=None,
+                        use_cache=True,
+                    )
+                    if discovered.api_base_url:
+                        resolved_base = normalize_base_url(discovered.api_base_url)
+                except Exception as exc:
+                    logger.debug(
+                        "outbox origin discovery failed, trying Constellation fallback",
+                        extra={"domain": norm_dom, "error": type(exc).__name__},
+                    )
+                    if outbox_voucher_hdr:
+                        from campfire_server.federation.constellation import (
+                            resolve_domain_via_constellations,
+                        )
 
-                const_url = await resolve_domain_via_constellations(app_state, db, norm_dom)
-                if const_url:
-                    resolved_base = const_url
+                        const_url = await resolve_domain_via_constellations(
+                            app_state, db, norm_dom
+                        )
+                        if const_url:
+                            resolved_base = const_url
             raw_body = json.dumps(item.payload_json, separators=(",", ":")).encode("utf-8")
             extra_hdrs = (
                 {CONSTELLATION_VOUCHER_HEADER: outbox_voucher_hdr}

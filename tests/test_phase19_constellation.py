@@ -1188,6 +1188,7 @@ async def test_dm_trust_info_lease_precedence_and_expiry(async_session_factory: 
                 server_sig_public_key=srv.public_key,
                 federation_enabled=True,
                 dm_federation_policy="constellation",
+                allow_contact_card_dms=True,
             )
         )
         alice = User(
@@ -1237,6 +1238,15 @@ async def test_dm_trust_info_lease_precedence_and_expiry(async_session_factory: 
             "lease",
             False,
         )
+        # When allow_contact_card_dms is disabled, lease is NOT reported.
+        s_cfg = await db.get(ServerSettings, 1)
+        s_cfg.allow_contact_card_dms = False
+        await db.commit()
+        assert await _resolve_dm_trust_info(db, alice.id, bob, is_group=False) == (
+            "constellation",
+            False,
+        )
+        s_cfg.allow_contact_card_dms = True
         # Expired lease falls back to constellation policy -> ("constellation", False)
         lease.expires_at = datetime.now(UTC) - timedelta(seconds=5)
         await db.commit()
@@ -1244,3 +1254,314 @@ async def test_dm_trust_info_lease_precedence_and_expiry(async_session_factory: 
             "constellation",
             False,
         )
+
+
+def test_h1_call_guard_stream_voucher_domain_mismatch_and_lease_revocation(
+    tmp_path: Path,
+) -> None:
+    """Wave H1 regression: peered-only DM calls, signed_s2s_stream voucher,
+    shadow-user domain mismatch 502, and two-sided Contact Card lease lifecycle."""
+    import asyncio
+    import hashlib
+    import secrets
+    from datetime import UTC, datetime
+
+    from fastapi.testclient import TestClient
+    from sqlalchemy.orm import Session as SyncSession
+
+    from campfire_server.db.models import UserIdentityKey
+    from campfire_server.federation.crypto import make_federated_dm_id, sign_s2s_request
+    from campfire_server.federation.service import signed_s2s_stream
+    from campfire_server.main import create_app
+    from campfire_server.security.deps import AuthContext, get_current_auth, get_db
+    from tests.test_phase165_dm_privacy import (
+        _FakeLiveKitService,
+        _make_settings,
+        _RecordingWsHub,
+        _SqliteTestDb,
+    )
+
+    db_b = _SqliteTestDb(tmp_path / "h1_beta.db")
+    srv_a = pqc.sig_keygen()
+    srv_a_fp = pqc.sig_fingerprint_sha384(srv_a.public_key).hex()
+    n1 = pqc.sig_keygen()
+    n1_id = pqc.sig_fingerprint_sha384(n1.public_key).hex()
+    now = int(time.time())
+
+    with SyncSession(bind=db_b.engine, expire_on_commit=False) as s:
+        bob = User(
+            id=uuid4(),
+            username="bob",
+            display_name="Bob",
+            home_domain="ember.example",
+            role="member",
+            is_remote=False,
+            is_bot=False,
+            auth_salt=b"0" * 16,
+            password_hash="x",
+            recovery_salt=b"0" * 16,
+            recovery_auth_hash="x",
+            inbound_reachability="constellation_servers",
+        )
+        s.add(bob)
+        s.flush()
+        ik = pqc.sig_keygen()
+        dk = pqc.kem_keygen()
+        dev_id = uuid4()
+        from campfire_server.security.tokens import (
+            DEVICE_SELF_SIG_DOMAIN,
+            build_device_self_sig_message,
+        )
+
+        self_sig = pqc.sig_sign(
+            ik.private_key,
+            build_device_self_sig_message(str(dev_id), ik.public_key, dk.public_key),
+            domain_prefix=DEVICE_SELF_SIG_DOMAIN,
+        )
+        s.add(
+            UserIdentityKey(
+                user_id=bob.id,
+                device_id=dev_id,
+                device_label_ciphertext=b"0" * 28,
+                ik_sig_pub=ik.public_key,
+                dk_kem_pub=dk.public_key,
+                device_self_sig=self_sig,
+                fingerprint_sha384=pqc.sig_fingerprint_sha384(ik.public_key).hex(),
+                created_at=datetime.now(UTC),
+            )
+        )
+        raw_tok = "cf-h1-intro-token-secret"
+        s.add(
+            UserContactCard(
+                id=uuid4(),
+                user_id=bob.id,
+                label="H1 Card",
+                intro_token_hash=hashlib.sha384(raw_tok.encode("utf-8")).hexdigest().lower(),
+                max_uses=5,
+                uses_count=0,
+            )
+        )
+        s.commit()
+        bob_id = bob.id
+
+    settings_b = _make_settings(tmp_path, domain="ember.example", uploads_subdir="uploads_h1")
+    app = create_app(
+        settings=settings_b,
+        session_factory=db_b.session_factory,
+        livekit_service=_FakeLiveKitService(),
+    )
+    app.state.ws_hub = _RecordingWsHub()
+    app.state.server_identity = pqc.sig_keygen()
+    app.state.server_sig_public_key_b64 = base64.b64encode(
+        app.state.server_identity.public_key
+    ).decode("ascii")
+    app.state.server_sig_fingerprint_sha384 = pqc.sig_fingerprint_sha384(
+        app.state.server_identity.public_key
+    ).hex()
+
+    captured_headers: list[dict[str, str]] = []
+
+    class _CapturingClient(_StubFederationClient):
+        async def request(self, method: str, url: str, **kwargs: Any) -> FederationHttpResponse:
+            hdrs = kwargs.get("headers") or {}
+            if hdrs:
+                captured_headers.append(dict(hdrs))
+            return await super().request(method, url, **kwargs)
+
+    stub_fed = _CapturingClient()
+    hearth_info = {
+        "home_domain": "hearth.example",
+        "federation_enabled": True,
+        "pqc_suite_version": pqc.PQC_SUITE_VERSION,
+        "server_sig_public_key": base64.b64encode(srv_a.public_key).decode("ascii"),
+        "server_sig_fingerprint_sha384": srv_a_fp,
+        "api_version": settings_b.api_version,
+    }
+    stub_fed.responses["http://hearth.example/.well-known/campfire"] = {
+        "domain": "hearth.example",
+        "api_base_url": "http://hearth.example",
+        "api_version": settings_b.api_version,
+        "pqc_suite_version": pqc.PQC_SUITE_VERSION,
+        "server_sig_fingerprint_sha384": srv_a_fp,
+        "federation_enabled": True,
+    }
+    stub_fed.responses["http://hearth.example/api/v1/info"] = hearth_info
+    stub_fed.responses["https://hearth.example/.well-known/campfire"] = stub_fed.responses[
+        "http://hearth.example/.well-known/campfire"
+    ]
+    stub_fed.responses["https://hearth.example/api/v1/info"] = hearth_info
+    stub_fed.responses["http://hearth.example/api/v1/federation/dms/att-1"] = {"ok": True}
+    stub_fed.responses["https://hearth.example/api/v1/federation/dms/att-1"] = {"ok": True}
+    app.state.federation_client = stub_fed
+
+    v_env = _make_voucher_env(
+        issuer_pub=n1.public_key,
+        issuer_priv=n1.private_key,
+        issuer_url="https://nexus-1.example.org",
+        domain="ember.example",
+        server_fp=app.state.server_sig_fingerprint_sha384,
+        now=now,
+    )
+    with SyncSession(bind=db_b.engine, expire_on_commit=False) as s:
+        s.add(
+            ServerSettings(
+                id=1,
+                community_name="Ember",
+                server_sig_public_key=app.state.server_identity.public_key,
+                federation_enabled=True,
+                dm_federation_policy="constellation",
+                allow_contact_card_dms=True,
+            )
+        )
+        s.add(
+            FederationConstellation(
+                id=uuid4(),
+                nexus_url="https://nexus-1.example.org",
+                nexus_id=n1_id,
+                pinned_nexus_sig_pub=n1.public_key,
+                endorsed_mesh_peers_json=[],
+                send_telemetry=False,
+                list_publicly=False,
+                enable_constellation_dms=True,
+                cached_voucher_json=v_env,
+            )
+        )
+        s.commit()
+
+    def _signed_headers(
+        method: str, path: str, body: bytes = b"", extra: dict[str, str] | None = None
+    ) -> dict[str, str]:
+        hdrs = asyncio.run(
+            sign_s2s_request(
+                server_sig_priv=srv_a.private_key,
+                server_sig_fp_hex=srv_a_fp,
+                method=method,
+                path_with_query=path,
+                origin_domain="hearth.example",
+                target_domain="ember.example",
+                raw_body=body,
+                nonce=secrets.token_urlsafe(18),
+            )
+        )
+        if body:
+            hdrs["Content-Type"] = "application/json"
+        if extra:
+            hdrs.update(extra)
+        return hdrs
+
+    async def _override_db() -> Any:
+        async with db_b.session_factory() as s:
+            yield s
+
+    app.dependency_overrides[get_db] = _override_db
+    app.dependency_overrides[get_current_auth] = lambda: AuthContext(
+        user=bob, session_id=uuid4(), device_id=uuid4(), role="member", jti="bob-h1"
+    )
+
+    try:
+        with TestClient(app) as tc:
+            # 1. Inbound non-peered DM call signal MUST be rejected (403 require_peered=True).
+            v_a = _make_voucher_env(
+                issuer_pub=n1.public_key,
+                issuer_priv=n1.private_key,
+                issuer_url="https://nexus-1.example.org",
+                domain="hearth.example",
+                server_fp=srv_a_fp,
+                now=now,
+            )
+            v_a_b64 = base64.b64encode(json.dumps(v_a).encode("utf-8")).decode("ascii")
+            call_body = json.dumps(
+                {
+                    "action": "ring",
+                    "dm_id": str(make_federated_dm_id("alice@hearth.example", "bob@ember.example")),
+                    "call_id": str(uuid4()),
+                    "call_type": "audio",
+                    "from_handle": "alice@hearth.example",
+                    "to_username": "bob",
+                    "host_domain": "hearth.example",
+                }
+            ).encode("utf-8")
+            p_call = "/api/v1/federation/dm/call/signal"
+            r_call = tc.post(
+                p_call,
+                content=call_body,
+                headers=_signed_headers(
+                    "POST", p_call, call_body, extra={CONSTELLATION_VOUCHER_HEADER: v_a_b64}
+                ),
+            )
+            assert r_call.status_code == 403
+
+            # 2. signed_s2s_stream attaches Constellation voucher for non-peered target.
+            async def _check_stream() -> None:
+                async with db_b.session_factory() as s:
+                    await signed_s2s_stream(
+                        app.state,
+                        s,
+                        target_domain="hearth.example",
+                        method="GET",
+                        endpoint_path="/api/v1/federation/dms/att-1",
+                    )
+
+            captured_headers.clear()
+            asyncio.run(_check_stream())
+            assert any(CONSTELLATION_VOUCHER_HEADER in h for h in captured_headers)
+
+            # 3. Inbound friend remove revokes existing FederatedDmLease for pair.
+            with SyncSession(bind=db_b.engine, expire_on_commit=False) as s:
+                s.add(
+                    FederatedDmLease(
+                        id=uuid4(),
+                        local_user_id=bob_id,
+                        peer_handle="alice@hearth.example",
+                        peer_domain="hearth.example",
+                        source="contact_card",
+                    )
+                )
+                s.commit()
+            rm_body = json.dumps(
+                {
+                    "action": "remove",
+                    "from_username": "alice",
+                    "from_domain": "hearth.example",
+                    "to_username": "bob",
+                }
+            ).encode("utf-8")
+            r_rm = tc.post(
+                "/api/v1/federation/friend-requests",
+                content=rm_body,
+                headers=_signed_headers(
+                    "POST",
+                    "/api/v1/federation/friend-requests",
+                    rm_body,
+                    extra={CONSTELLATION_VOUCHER_HEADER: v_a_b64},
+                ),
+            )
+            assert r_rm.status_code == 200
+            with SyncSession(bind=db_b.engine, expire_on_commit=False) as s:
+                assert (
+                    s.query(FederatedDmLease)
+                    .filter(
+                        FederatedDmLease.local_user_id == bob_id,
+                        FederatedDmLease.peer_handle == "alice@hearth.example",
+                    )
+                    .count()
+                    == 0
+                )
+
+            # 4. Outbound fetch_and_sync_remote_user rejects mismatched home_domain with 502.
+            stub_fed.responses["http://hearth.example/api/v1/federation/users/mallory/keys"] = {
+                "user_id": str(uuid4()),
+                "username": "admin",
+                "home_domain": "victim.example",
+                "devices": [],
+            }
+            stub_fed.responses["https://hearth.example/api/v1/federation/users/mallory/keys"] = (
+                stub_fed.responses["http://hearth.example/api/v1/federation/users/mallory/keys"]
+            )
+            r_bad_user = tc.post(
+                "/api/v1/friends/request",
+                json={"handle": "mallory@hearth.example"},
+            )
+            assert r_bad_user.status_code == 502
+    finally:
+        db_b.dispose()

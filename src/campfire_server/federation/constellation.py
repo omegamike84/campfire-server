@@ -269,13 +269,15 @@ async def sync_constellation_hubs(
         hub_ids = list(
             (
                 await db.execute(
-                    select(FederationConstellation.id).where(
+                    select(FederationConstellation.id)
+                    .where(
                         or_(
                             FederationConstellation.send_telemetry.is_(True),
                             FederationConstellation.list_publicly.is_(True),
                             FederationConstellation.enable_constellation_dms.is_(True),
                         )
                     )
+                    .order_by(FederationConstellation.created_at.asc())
                 )
             )
             .scalars()
@@ -329,7 +331,10 @@ async def sync_constellation_hubs(
                 if hub is not None:
                     if new_peers is not None:
                         hub.endorsed_mesh_peers_json = new_peers
-                    if v_env is not None:
+                    if not enable_dms:
+                        hub.cached_voucher_json = None
+                        hub.voucher_expires_at = None
+                    elif v_env is not None:
                         hub.cached_voucher_json = v_env
                         hub.voucher_expires_at = _parse_voucher_exp_dt(v_env["voucher"])
                     hub.active_failover_url = None
@@ -461,10 +466,12 @@ async def get_outbound_constellation_voucher_header(
     now_dt = datetime.fromtimestamp(ts, tz=UTC)
     hubs = (
         await db.execute(
-            select(FederationConstellation).where(
+            select(FederationConstellation)
+            .where(
                 FederationConstellation.enable_constellation_dms.is_(True),
                 FederationConstellation.cached_voucher_json.is_not(None),
             )
+            .order_by(FederationConstellation.created_at.asc())
         )
     ).scalars().all()
     for hub in hubs:
@@ -567,13 +574,13 @@ async def resolve_domain_via_constellations(
     norm_domain = target_domain.strip().lower().rstrip(".")
     hubs = (
         await db.execute(
-            select(FederationConstellation).where(
-                FederationConstellation.enable_constellation_dms.is_(True)
-            )
+            select(FederationConstellation)
+            .where(FederationConstellation.enable_constellation_dms.is_(True))
+            .order_by(FederationConstellation.created_at.asc())
         )
     ).scalars().all()
     for hub in hubs:
-        from urllib.parse import quote
+        from urllib.parse import quote, urlsplit
 
         base_url = (hub.active_failover_url or hub.nexus_url).rstrip("/")
         try:
@@ -590,6 +597,9 @@ async def resolve_domain_via_constellations(
             if not api_url:
                 continue
             safe_url = validate_nexus_hub_url(api_url, cfg)
+            api_host = (urlsplit(safe_url).hostname or "").strip().lower().rstrip(".")
+            if api_host != norm_domain and not api_host.endswith(f".{norm_domain}"):
+                continue
             return safe_url
         except (FederationTransportError, ValueError, SsrfValidationError, json.JSONDecodeError):
             continue

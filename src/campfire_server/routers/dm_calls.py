@@ -690,6 +690,14 @@ async def accept_dm_call(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=deny_reason or "federation_denied",
             )
+        peer = await db.get(FederatedPeer, current.host_domain)
+        if peer is None or peer.status != "peered":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=(
+                    "Direct federated voice/video calls require peered servers to protect your IP"
+                ),
+            )
         device_key = await require_active_device(db, auth.user.id, auth.device_id)
         remote_target_domain = current.host_domain
         if other_remote is not None:

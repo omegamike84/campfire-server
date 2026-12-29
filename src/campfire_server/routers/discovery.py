@@ -582,6 +582,16 @@ async def add_constellation_hub(
     db.add(hub)
     await db.commit()
     await db.refresh(hub)
+    hub_id = hub.id
+    if (
+        payload.bootstrap
+        and (hub.send_telemetry or hub.list_publicly or hub.enable_constellation_dms)
+        and getattr(request.app.state, "db_session_factory", None) is not None
+    ):
+        from campfire_server.federation.constellation import sync_constellation_hubs
+
+        await sync_constellation_hubs(request.app.state, request.app.state.db_session_factory)
+        hub = await db.get(FederationConstellation, hub_id) or hub
     return _hub_to_public(hub)
 
 
@@ -592,6 +602,7 @@ async def add_constellation_hub(
 async def update_constellation_hub(
     hub_id: UUID,
     payload: UpdateConstellationHubRequest,
+    request: Request,
     _auth: AuthContext = Depends(require_role("owner", "admin")),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> ConstellationHubPublic:
@@ -602,15 +613,28 @@ async def update_constellation_hub(
             detail="Constellation hub not found",
         )
     fields = payload.model_fields_set
+    should_sync = False
     if "send_telemetry" in fields and payload.send_telemetry is not None:
         hub.send_telemetry = payload.send_telemetry
+        should_sync = should_sync or payload.send_telemetry
     if "list_publicly" in fields and payload.list_publicly is not None:
         hub.list_publicly = payload.list_publicly
+        should_sync = should_sync or payload.list_publicly
     if "enable_constellation_dms" in fields and payload.enable_constellation_dms is not None:
         hub.enable_constellation_dms = payload.enable_constellation_dms
+        if not payload.enable_constellation_dms:
+            hub.cached_voucher_json = None
+            hub.voucher_expires_at = None
+        else:
+            should_sync = True
     hub.updated_at = datetime.now(UTC)
     await db.commit()
     await db.refresh(hub)
+    if should_sync and getattr(request.app.state, "db_session_factory", None) is not None:
+        from campfire_server.federation.constellation import sync_constellation_hubs
+
+        await sync_constellation_hubs(request.app.state, request.app.state.db_session_factory)
+        hub = await db.get(FederationConstellation, hub_id) or hub
     return _hub_to_public(hub)
 
 

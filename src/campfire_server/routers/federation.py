@@ -705,6 +705,14 @@ async def s2s_receive_friend_request(
             )
 
     if action == "remove":
+        from campfire_server.db.models import FederatedDmLease
+
+        await db.execute(
+            delete(FederatedDmLease).where(
+                FederatedDmLease.local_user_id == target.id,
+                FederatedDmLease.peer_handle == from_handle.strip().lower(),
+            )
+        )
         if existing_edge is not None:
             peer_uid = existing_edge.peer_user_id
             await db.delete(existing_edge)
@@ -715,6 +723,8 @@ async def s2s_receive_friend_request(
                     "friend_removed",
                     {"peer_user_id": str(peer_uid)},
                 )
+        else:
+            await db.commit()
         return {"ok": True, "status": "removed"}
 
     if action == "accept" and (existing_edge is None or existing_edge.status != "pending_out"):
@@ -764,6 +774,18 @@ async def s2s_receive_friend_request(
         if existing_edge is not None and existing_edge.status == "accepted":
             return {"ok": True, "status": "accepted"}
         if existing_edge is not None and existing_edge.status == "pending_out":
+            if intro_tok or verified.trust_tier == "contact_card_intro":
+                s_cfg_row = await db.get(ServerSettings, 1)
+                if s_cfg_row is not None and bool(s_cfg_row.allow_contact_card_dms):
+                    from campfire_server.federation.constellation import upsert_dm_lease
+
+                    await upsert_dm_lease(
+                        db,
+                        target.id,
+                        from_handle,
+                        from_domain,
+                        source="contact_card",
+                    )
             existing_edge.peer_user_id = remote_user.id
             existing_edge.status = "accepted"
             existing_edge.updated_at = now
@@ -1902,7 +1924,7 @@ async def s2s_dm_call_signal(
         get_dm_calls_manager,
     )
 
-    verified = await verify_s2s_request(request, db, require_peered=False)
+    verified = await verify_s2s_request(request, db, require_peered=True)
     try:
         body = json.loads(verified.raw_body.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -2010,10 +2032,10 @@ async def s2s_dm_call_signal(
             )
         )
     ).scalar_one_or_none()
-    if edge is not None and edge.status == "blocked":
+    if edge is None or edge.status != "accepted":
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Unable to deliver call signal to recipient",
+            detail="Federated DM calls require an accepted friendship",
         )
 
     remote_user, _ = await fetch_and_sync_remote_user(

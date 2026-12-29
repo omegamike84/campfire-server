@@ -152,6 +152,7 @@ async def _resolve_dm_trust_info(
     peered_domains_cache: set[str] | None = None,
     active_leases_cache: set[str] | None = None,
     policy_cache: str | None = None,
+    allow_cc_dms_cache: bool | None = None,
 ) -> tuple[Literal["local", "peered", "constellation", "lease", "open"], bool]:
     if is_group or peer_user is None or not peer_user.is_remote:
         return "local", True
@@ -163,34 +164,46 @@ async def _resolve_dm_trust_info(
         fp = await db.get(FederatedPeer, dom)
         if fp is not None and fp.status == "peered":
             return "peered", True
-    handle = format_user_handle(peer_user).strip().lower()
-    if active_leases_cache is not None:
-        has_lease = handle in active_leases_cache
+    if policy_cache is None or allow_cc_dms_cache is None:
+        s_cfg = await db.get(ServerSettings, 1)
+        policy = (
+            policy_cache
+            if policy_cache is not None
+            else (s_cfg.dm_federation_policy if s_cfg is not None else "peered_only").lower()
+        )
+        allow_cc = (
+            allow_cc_dms_cache
+            if allow_cc_dms_cache is not None
+            else bool(s_cfg is not None and s_cfg.allow_contact_card_dms)
+        )
     else:
-        now_dt = datetime.now(UTC)
-        lease_id = (
-            await db.execute(
-                select(FederatedDmLease.id)
-                .where(
-                    FederatedDmLease.local_user_id == caller_id,
-                    FederatedDmLease.peer_handle == handle,
-                    or_(
-                        FederatedDmLease.expires_at.is_(None),
-                        FederatedDmLease.expires_at > now_dt,
-                    ),
+        policy = policy_cache
+        allow_cc = allow_cc_dms_cache
+    handle = format_user_handle(peer_user).strip().lower()
+    has_lease = False
+    if allow_cc:
+        if active_leases_cache is not None:
+            has_lease = handle in active_leases_cache
+        else:
+            now_dt = datetime.now(UTC)
+            lease_id = (
+                await db.execute(
+                    select(FederatedDmLease.id)
+                    .where(
+                        FederatedDmLease.local_user_id == caller_id,
+                        FederatedDmLease.peer_handle == handle,
+                        or_(
+                            FederatedDmLease.expires_at.is_(None),
+                            FederatedDmLease.expires_at > now_dt,
+                        ),
+                    )
+                    .limit(1)
                 )
-                .limit(1)
-            )
-        ).scalar_one_or_none()
-        has_lease = lease_id is not None
+            ).scalar_one_or_none()
+            has_lease = lease_id is not None
     # Lease precedence: report exact pair-scoped lease tier before policy fallback.
     if has_lease:
         return "lease", False
-    if policy_cache is None:
-        s_cfg = await db.get(ServerSettings, 1)
-        policy = (s_cfg.dm_federation_policy if s_cfg is not None else "peered_only").lower()
-    else:
-        policy = policy_cache
     if policy == "constellation":
         return "constellation", False
     return "open", False
@@ -505,6 +518,7 @@ async def list_dms(
     peered_domains_cache: set[str] = set()
     active_leases_cache: set[str] = set()
     policy_cache = "peered_only"
+    allow_cc_dms_cache = False
     if remote_domains:
         peered_rows = (
             await db.execute(
@@ -529,8 +543,10 @@ async def list_dms(
         ).scalars().all()
         active_leases_cache = {str(h).strip().lower() for h in lease_rows}
         s_cfg_row = await db.get(ServerSettings, 1)
-        if s_cfg_row is not None and s_cfg_row.dm_federation_policy:
-            policy_cache = s_cfg_row.dm_federation_policy.strip().lower()
+        if s_cfg_row is not None:
+            if s_cfg_row.dm_federation_policy:
+                policy_cache = s_cfg_row.dm_federation_policy.strip().lower()
+            allow_cc_dms_cache = bool(s_cfg_row.allow_contact_card_dms)
     items: list[tuple[datetime, DmThreadPublic]] = []
     for dm_id in dm_ids:
         (
@@ -570,6 +586,7 @@ async def list_dms(
             peered_domains_cache=peered_domains_cache,
             active_leases_cache=active_leases_cache,
             policy_cache=policy_cache,
+            allow_cc_dms_cache=allow_cc_dms_cache,
         )
         item = DmThreadPublic(
             dm_id=dm_id,
