@@ -4,7 +4,7 @@
 > **Suite Version:** `mlkem768-mldsa65-aes256gcm-v1`
 > **Transport Baseline:** TLS 1.3 with Post-Quantum Hybrid Key Exchange (`X25519MLKEM768`)
 
-This document defines the public wire contract between `campfire-server` and native clients (`campfire-client` or compatible third-party clients/bots) for Phase 0, Phase 1, Phase 2, Phase 3 Wave 1, Phase 5, Phase 5.1, Phase 5.5, Phase 6 Wave 1, Phase 7 Wave 1, Phase 8, Phase 9, Phase 9.1, Phase 9.8, Phase 10, Phase 11, Phase 12, Phase 13, Phase 14, Phase 14.5, Phase 15, Phase 16, Phase 16.5, and Phase 16.6. All byte layouts, domain-separation labels, and HTTP/WebSocket schemas in this spec are normative and verified by cross-language test vectors in `tests/vectors/pqc_v1_vectors.json`, `vectors/pqc_tabletop_v1_vectors.json`, `vectors/pqc_ratchet_v1_vectors.json`, `vectors/pqc_immortal_v1_vectors.json`, and `vectors/pqc_scale_v2_vectors.json`.
+This document defines the public wire contract between `campfire-server`, `campfire-nexus`, and Campfire clients (`campfire-client`, `campfire-desktop`, `campfire-pager`, `campfire-web`, and compatible third-party clients or bots) from Phase 0 through Phase 20 (including Phases 17, 18, 19, and 20). All byte layouts, domain-separation labels, and HTTP/WebSocket schemas in this specification are normative and verified by cross-language test vectors in `vectors/pqc_v1_vectors.json`, `vectors/p2p_file_v1_vectors.json`, `vectors/pqc_tabletop_v1_vectors.json`, `vectors/pqc_ratchet_v1_vectors.json`, `vectors/pqc_immortal_v1_vectors.json`, `vectors/pqc_scale_v2_vectors.json`, `vectors/pqc_privacy_v1_vectors.json`, and `vectors/pqc_constellation_v1_vectors.json`.
 
 ---
 

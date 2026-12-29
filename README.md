@@ -1,21 +1,21 @@
 # campfire-server
 
-Open-source (`Apache-2.0`), zero-knowledge, post-quantum self-hosted backend for **Campfire**.
+Open-source (`Apache-2.0`), zero-knowledge, post-quantum self-hosted server for **Campfire**.
 
-- **Current Milestone:** Phase 9.8 Complete — DM calling, federated DM attachments, and P2P file-transfer signaling
-- **Protocol:** [`PROTOCOL.md`](./PROTOCOL.md) v0.12
+- **Current Milestone:** Phase 20 Complete (PQXDH Handshake, Multi-Hub Constellation Negotiation, and Zero-IP-Disclosure Relayed Calls)
+- **Protocol:** [`PROTOCOL.md`](./PROTOCOL.md) v0.25
 - **PQC Suite:** `mlkem768-mldsa65-aes256gcm-v1`
-- **Alembic Head:** `0019_phase98_dm_attachments`
-- **Architectures:** `linux/amd64` and `linux/arm64` (one async Uvicorn worker for low-ops friend-hosting)
+- **Alembic Head:** `0031_phase19_constellation_and_leases`
+- **Architectures:** `linux/amd64` and `linux/arm64` (one async Uvicorn worker by default, or multi-worker Redis scale mode with `--profile scale`)
 
-Campfire Server stores accounts, invite codes, encrypted key vaults, PQ public-key directories, and opaque message envelopes. It also stores channel metadata and moderation audit logs. LiveKit Server handles real-time spatial voice, video calls, and avatar transforms as a zero-knowledge SFrame SFU.
+Campfire Server stores accounts, invite codes, encrypted key vaults, PQ public-key directories, and opaque message envelopes. It also stores channel metadata, federated DM leases, and moderation audit logs. LiveKit Server handles spatial voice, video calls, and avatar transforms as a zero-knowledge SFrame SFU.
 
 ---
 
 ## Architecture and Security Guarantees
 
 ```text
-Client (Godot / Web PWA / Bot / Third-Party)
+Client (Desktop / Pager / Godot 3D / Web PWA / Bot)
   │  TLS 1.3 (X25519MLKEM768 PQ-Hybrid)
   ▼
 Caddy 2.10+  (:443/tcp, :80/tcp)
@@ -23,20 +23,36 @@ Caddy 2.10+  (:443/tcp, :80/tcp)
   ├── /api/*, /healthz, /.well-known/campfire-server ─► FastAPI / Uvicorn (api:8000, 2 MB cap) ──► PostgreSQL 16 (postgres:5432)
   ├── /api/v1/webhooks/* ─► 403 Forbidden externally (internal Docker network only)
   ├── /livekit/* ────────► LiveKit Server SFU (livekit:7880; media mux :7882/udp, :7881/tcp)
-  └── / ─────────────────► Static campfire-web PWA bundle (/srv/web, CSP script-src 'self' 'wasm-unsafe-eval', worker-src 'self', connect-src 'self' https: wss:, frame-ancestors 'none')
+  └── / ─────────────────► Static campfire-web PWA bundle (/srv/web, strict WASM CSP)
 ```
 
 | Layer | Primitive or Guarantee |
 | :--- | :--- |
-| **Transport (HTTP/WS)** | Caddy 2.10+ (Go 1.24+) uses PQ-Hybrid **TLS 1.3 (`X25519MLKEM768`)** by default. |
-| **Server and Device Signatures** | Hybrid **`Ed25519 + ML-DSA-65`** (NIST FIPS 204), raw concatenation, `SHA-384` fingerprints. |
-| **Key Encapsulation (`CEK` Envelopes)** | Hybrid **`X25519 + ML-KEM-768`** (NIST FIPS 203) with `HKDF-SHA384` combiner. |
-| **Stored E2EE Objects and Vaults** | **`AES-256-GCM`** with per-object `HKDF-SHA384` keys and canonical AAD (never 128-bit AES). |
-| **Password and Recovery Key KDF** | Client **`Argon2id`** (64 MiB, `t=3`, `p=4`) splits into `auth_secret` and `vault_key`. The server hashes `auth_secret` again with `Argon2id`. |
+| **Transport (HTTP/WS)** | Caddy 2.10+ (Go 1.24+) uses PQ-hybrid **TLS 1.3 (`X25519MLKEM768`)** by default. |
+| **Server and Device Signatures** | Hybrid **`Ed25519 + ML-DSA-65`** (NIST FIPS 204), raw concatenation, and `SHA-384` fingerprints. |
+| **Key Encapsulation (`CEK` Envelopes)** | Hybrid **`X25519 + ML-KEM-768`** (NIST FIPS 203) with `HKDF-SHA384`. |
+| **1:1 DM Ratchet** | Two-sided **`PQXDH + SPQR`** (`ratchet_header.pqxdh_init`, `8192 B` header cap) with optional Deniable DMs and Delete-on-Delivery. |
+| **Group Key Distribution** | **`PQ-TreeKEM v2`** (`O(log N)` epoch rotation) and Merkle-verified history batches. |
+| **Stored E2EE Objects and Vaults** | **`AES-256-GCM`** with per-object `HKDF-SHA384` keys and canonical AAD. |
+| **Password and Recovery KDF** | Client **`Argon2id`** (`64 MiB`, `t=3`, `p=4`) splits into `auth_secret` and `vault_key`. The server hashes `auth_secret` again with `Argon2id`. |
+| **Recovery Endpoint Privacy** | `POST /api/v1/auth/recovery/params` uses deterministic HMAC-derived salts so attackers cannot enumerate usernames. |
 | **Server Secrets at Rest** | `AES-256-GCM` with `HKDF-SHA384(CAMPFIRE_SECRET_KEY)`. |
 | **Zero-Plaintext Rule** | The server never receives plaintext messages, `vault_key`, `CEK`, `MEK`, or passwords. `CreateMessageRequest` rejects unknown fields (`extra="forbid"`). |
 
-> **Note:** **Upstream LiveKit SFrame Disclosure:** All stored data, vaults, and `CEK` envelopes use 256-bit `AES-256-GCM` with Hybrid Post-Quantum cryptography. Campfire sends a 256-bit `MEK` to LiveKit `KeyProvider`. However, upstream LiveKit `libwebrtc` SFrame `ENCRYPTION_GCM` currently negotiates **`AES-128-GCM`** on live RTP media and data frames. See [`docs/adr/ADR-005-pqc-cryptography.md`](./docs/adr/ADR-005-pqc-cryptography.md) §3.
+> **Note:** All stored data, vaults, and `CEK` envelopes use 256-bit `AES-256-GCM` with Hybrid Post-Quantum cryptography. Campfire sends a 256-bit `MEK` to LiveKit `KeyProvider`. Upstream LiveKit `libwebrtc` SFrame `ENCRYPTION_GCM` currently negotiates **`AES-128-GCM`** on live RTP media and data frames. Read [`docs/adr/ADR-005-pqc-cryptography.md`](./docs/adr/ADR-005-pqc-cryptography.md) §3 for details.
+
+---
+
+## Key Capabilities (Phases 0–20)
+
+- **Encrypted Storage (`CAMPFIRE_UPLOADS_DIR=/data/uploads`):** The server stores `.enc` attachments, `.preview.enc` thumbnails, custom emojis, `.cfroom` packs, `.cfcart` cartridges, and jukebox tracks outside web roots (`0600`, `nosniff`, `CSP: default-src 'none'`, `Content-Disposition: attachment`). Upload routes allow `55 MB`. Other `/api/*` routes allow `2 MB`.
+- **Curated Rooms, Booths, Sparks, and Traces (Phases 5.1, 6, 10, 11, and 12):** The server seeds `#general` and **2D Woodland Campfire (`retro_forest_camp_2d_v1`)**. Admins can add **2D Medieval Tavern**, **3D Forest Camp**, or validated `.cfroom` rooms. Includes Hearth Sparks, ephemeral Traces, Booths, Postures, Archived channels, and Bridged channels.
+- **Tabletop OS and Portals (Phases 13 and 14):** The server stores PQ-signed `.cfcart` WebAssembly tabletop cartridges and encrypted tabletop session state. Supports Portals, Parties, Reachability policies, and PQ Contact Cards.
+- **PQXDH + SPQR, Privacy, and Immortal Hearth (Phases 14.5, 15, and 16.5):** Supports two-sided PQXDH + SPQR 1:1 DMs, bucketed payload padding, Deniable DMs, and Delete-on-Delivery. Adds Hearth Keeper quorum shares, PQ-signed `DomainMigrationCertificate` cutover, and verifiable recovery backups.
+- **Scale Mode and PQ-TreeKEM v2 (Phases 9.1 and 16):** Supports `PQ-TreeKEM v2` key trees, Merkle history batches, cursor pagination (`?paginated=true&limit=200`), `ETag`/`304`, and optional multi-worker Redis fan-out (`--profile scale`). Isolates `_ARGON2_EXECUTOR` from `_PQC_SIG_EXECUTOR`.
+- **Federation, Multi-Hub Constellation, and Relayed Calls (Phases 8, 9, 18, 19, and 20):** Supports `.well-known/campfire-server`, Hybrid `Ed25519 + ML-DSA-65` S2S HTTP, Guest Passports (`gch`), and 1–2 hop peer gossip. Supports up to 5 Constellation Nexus hubs with `constellation_nexus_ids` 1-RTT voucher negotiation and `federated_dm_leases`. Supports zero-IP-disclosure relayed 1:1 federated voice and video calls through `/join-proxy`, WebSocket relay, and TURN-only ICE configuration.
+- **Scoped Bots, AI Rails, and MFA (Phases 5.5 and 7):** Supports `users.is_bot = true` accounts with PQ device keys, slash commands, per-channel grants, RFC 6238 TOTP MFA, 10 backup codes, `require_mfa_for_staff`, and optional encrypted SMTP resets.
+- **Caddy WebAssembly PQC CSP (Phase 9.5):** `Caddyfile` and `Caddyfile.dev` allow `script-src 'self' 'wasm-unsafe-eval'; worker-src 'self';` for `campfire-web`. They block `'unsafe-inline'` and `'unsafe-eval'`.
 
 ---
 
@@ -47,16 +63,18 @@ Caddy 2.10+  (:443/tcp, :80/tcp)
 
 ---
 
-## Download the Code
+## Clone the Repository
 
-1. Clone the `main` branch of `campfire-server`:
+1. Clone `campfire-server` (`main` for releases, or `dev` for active development):
 
 ```bash
 git clone --branch main https://github.com/omegamike84/campfire-server.git
 cd campfire-server
 ```
 
-2. Optional: Clone `campfire-web` on the `main` branch next to `campfire-server` to serve the Web/PWA client:
+To use a specific release tag instead of `main`, run `git checkout <release-tag>`.
+
+2. Optional: Clone `campfire-web` next to `campfire-server` to serve the Web/PWA client:
 
 ```bash
 cd ..
@@ -64,11 +82,9 @@ git clone --branch main https://github.com/omegamike84/campfire-web.git
 cd campfire-server
 ```
 
-To use a specific release tag instead of `main`, run `git checkout <release-tag>`.
-
 ---
 
-## Build and Install
+## Install and Compile
 
 ### Production and Friend-Hosting (`docker-compose.yml`)
 
@@ -87,8 +103,8 @@ openssl rand -hex 12   # CAMPFIRE_LIVEKIT_API_KEY
 openssl rand -hex 24   # CAMPFIRE_LIVEKIT_API_SECRET
 ```
 
-3. Paste those four secret values into `.env`.
-4. Detect your LAN IPv4 address (and optional public IPv4 address):
+3. Paste the four secret values into `.env`.
+4. Detect your LAN IPv4 address and optional public IPv4 address:
 
 ```bash
 ./scripts/detect_external_ip.sh
@@ -107,6 +123,8 @@ The script prints snippets for `livekit.yaml` and `.env`. It does not modify any
 docker compose up -d --build
 ```
 
+Optional: Add `--profile scale` for Redis-backed multi-worker mode, or `--profile companion` for the BYOK AI sidecar.
+
 8. Run database migrations:
 
 ```bash
@@ -119,7 +137,7 @@ docker compose exec api alembic upgrade head
 docker compose exec api campfire-admin create-owner --username alice --display-name Alice
 ```
 
-10. Paste the printed invite code into the Campfire client. The client creates the password, 24-word Recovery Key, and PQ keypair locally.
+10. Paste the printed invite code into your Campfire client. The client creates the password, 24-word Recovery Key, and PQ keypair locally.
 
 **Note:** `docker-compose.yml` sets `security_opt: [no-new-privileges:true]` on all services. It runs `api` with `read_only: true` and `tmpfs: [/tmp:noexec,nosuid,nodev]`. Only `/data` is writable.
 
@@ -133,7 +151,7 @@ Build `campfire-web/dist` first if you want Caddy to serve the Web/PWA client at
 cp -n .env.example .env
 ```
 
-**Note:** If port `443` is busy, set `CAMPFIRE_HTTPS_PORT=8443` in `.env`. Also set `CAMPFIRE_LIVEKIT_PUBLIC_URL=wss://localhost:8443/livekit`.
+**Note:** If port `443` is busy, set `CAMPFIRE_HTTPS_PORT=8443` and `CAMPFIRE_LIVEKIT_PUBLIC_URL=wss://localhost:8443/livekit` in `.env`.
 
 2. Build and start the development stack:
 
@@ -147,7 +165,7 @@ docker compose -f docker-compose.dev.yml up -d --build
 docker compose -f docker-compose.dev.yml exec api alembic upgrade head
 ```
 
-4. Check PQ-Hybrid TLS 1.3 (`X25519MLKEM768`), API info, health, and CSP headers:
+4. Check PQ-hybrid TLS 1.3 (`X25519MLKEM768`), API info, health, and CSP headers:
 
 ```bash
 openssl s_client -connect 127.0.0.1:443 -servername localhost -brief </dev/null
@@ -156,13 +174,13 @@ curl -sk https://localhost/healthz | python3 -m json.tool
 curl -skI https://localhost/ | grep -i content-security-policy
 ```
 
-5. Optional: Extract Caddy's internal root CA once for local browser, SDK, or companion tests:
+5. Optional: Extract Caddy's internal root CA once for local client, SDK, or companion tests:
 
 ```bash
 docker compose -f docker-compose.dev.yml cp caddy:/data/caddy/pki/authorities/local/root.crt /tmp/campfire-caddy-root.crt
 ```
 
-6. Stop and remove the development stack and volumes when done:
+6. Stop and remove the development stack and volumes when finished:
 
 ```bash
 docker compose -f docker-compose.dev.yml down -v
@@ -214,7 +232,7 @@ curl -fsS https://<CAMPFIRE_DOMAIN>/healthz
 curl -fsS https://<CAMPFIRE_DOMAIN>/api/v1/info
 ```
 
-5. If you serve `campfire-web`, pull `main` and rebuild `campfire-web` as described in [`../campfire-web/README.md`](../campfire-web/README.md).
+5. If you serve `campfire-web`, pull and rebuild `campfire-web` as described in [`../campfire-web/README.md`](../campfire-web/README.md).
 
 ---
 
@@ -236,7 +254,7 @@ curl -fsS https://<CAMPFIRE_DOMAIN>/api/v1/info
 | **`80/tcp`** | Public VPS | HTTP-01 ACME certificates and HTTPS redirect (not needed on Tailscale or LAN). |
 | **`7882/udp`** | Yes | LiveKit single-port UDP media mux for WebRTC audio, video, and data. |
 | **`7881/tcp`** | Yes | LiveKit WebRTC TCP fallback for restrictive networks. |
-| `3478/udp` | Optional | Embedded STUN/TURN UDP when behind symmetric NAT. |
+| `3478/udp` | Optional | Embedded STUN/TURN UDP when behind symmetric NAT or relaying federated calls. |
 | `5349/tcp` | Optional | TURN-over-TLS fallback for strict firewalls. |
 
 Do not publish PostgreSQL (`5432/tcp`), FastAPI (`8000/tcp`), or LiveKit HTTP (`7880/tcp`). Keep them on the internal Docker bridge networks (`edge_net` and `internal_db_net`). Caddy returns `403 Forbidden` for external requests to `/api/v1/webhooks/*`.
@@ -306,7 +324,7 @@ docker compose up -d api
 unset OLD_CAMPFIRE_SECRET_KEY NEW_CAMPFIRE_SECRET_KEY
 ```
 
-**Note:** Rotation re-encrypts `server_identity.key.enc` without changing the server Hybrid `Ed25519 + ML-DSA-65` fingerprint. It leaves client-E2EE `moderation_logs.notes_encrypted` blobs unchanged. Active HS384 JWT access tokens stop working, and clients refresh them with opaque refresh tokens. Existing TOTP backup codes (`user_mfa_backup_codes`) cannot be re-hashed; affected users must make new backup codes.
+**Note:** Rotation re-encrypts `server_identity.key.enc` without changing the server Hybrid `Ed25519 + ML-DSA-65` fingerprint. It leaves client-E2EE `moderation_logs.notes_encrypted` blobs unchanged. Active HS384 JWT access tokens stop working, and clients refresh them with opaque refresh tokens. Existing TOTP backup codes (`user_mfa_backup_codes`) cannot be re-hashed; affected users must create new backup codes.
 
 ### Create and Restore Offline PQ Backups (`scripts/pq_backup.sh`)
 
@@ -349,7 +367,7 @@ docker compose --env-file .env.example config -q
 
 **Note:** Use `.venv/bin/python -m ...` or `uv run python -m ...` to avoid stale console-script paths after moving the repository.
 
-Run Phase 1 API and zero-plaintext tests against PostgreSQL 16 (after `uv run alembic upgrade head`):
+Run PostgreSQL integration tests against PostgreSQL 16 (after `uv run alembic upgrade head`):
 
 ```bash
 CAMPFIRE_TEST_DATABASE_URL="postgresql+psycopg://campfire:campfire@localhost:5432/campfire_test" \
@@ -394,19 +412,6 @@ uv run python scripts/e2ee_load_bot.py \
 
 ---
 
-## Features and Hardening Summary
-
-- **Encrypted Storage (`CAMPFIRE_UPLOADS_DIR=/data/uploads`):** Stores `.enc` attachments, `.preview.enc` thumbnails, custom emojis, `.cfroom` packs, and jukebox tracks outside web roots (`0600`, `nosniff`, `CSP: default-src 'none'`, `Content-Disposition: attachment`). Upload routes allow `55 MB`; other `/api/*` routes allow `2 MB`.
-- **Curated Rooms, Avatars, Friends, and Group DMs (Phases 5.1 and 6):** Seeds `#general` and **2D Woodland Campfire (`retro_forest_camp_2d_v1`)**. Admins can add **2D Medieval Tavern**, **3D Forest Camp**, or validated `.cfroom` rooms. Includes profile avatars, local and federated Friends, E2EE 1:1 and Group DMs, and an E2EE jukebox.
-- **DM Calling, Federated Attachments, and P2P Signaling (Phase 9.8):** Adds LiveKit voice and video calling for 1:1, Group, and Federated DMs with automatic 256-bit `MEK` derivation. Adds blind-proxied federated DM attachments and ephemeral PQ-signed `campfire-p2p-file-v1` signaling (`CFP2`).
-- **Scoped Bots and Opt-In AI Agent Rails (Phases 5.5 and 7):** Uses `users.is_bot = true` accounts with PQ device keys, slash-command manifests, and per-channel grants. Bots cannot call `/api/v1/users`, `/api/v1/federation/directory`, DMs, Friends, or LiveKit joins.
-- **Post-Quantum Federation and Discovery (Phases 8 and 9):** Supports `.well-known/campfire-server`, Hybrid `Ed25519 + ML-DSA-65` S2S signed HTTP, federated Friends, and store-and-forward E2EE DMs. Includes scope-locked Guest Passports (`gch` JWT scope), PQ-signed Server Cards, 1–2 hop peer gossip, and opt-in `campfire-nexus` check-in and zero-PII telemetry.
-- **Scalability and Isolation (Phase 9.1):** Enforces `is_remote=False` on local listings and counts. Adds cursor pagination (`?paginated=true&limit=200`) and `ETag`/`304` on `/channels/{id}/keys`. Isolates `_ARGON2_EXECUTOR` (`max_workers=2`, returning `503 Retry-After: 2` when full) from `_PQC_SIG_EXECUTOR`.
-- **Caddy WebAssembly PQC CSP (Phase 9.5):** `Caddyfile` and `Caddyfile.dev` allow `script-src 'self' 'wasm-unsafe-eval'; worker-src 'self';` for `campfire-web`'s PQ WASM worker. They do not allow `'unsafe-inline'` or `'unsafe-eval'`.
-- **MFA, Provisioning, and Optional SMTP:** Supports RFC 6238 TOTP, 10 single-use backup codes, `require_mfa_for_staff`, `pending_claim` links, 3-tier RBAC, and optional encrypted SMTP resets.
-
----
-
 ## Security and Licensing
 
 - **Copyright:** Copyright © Varda Labs, LLC.
@@ -416,5 +421,5 @@ uv run python scripts/e2ee_load_bot.py \
 
 ## Documentation
 
-- [`PROTOCOL.md`](./PROTOCOL.md) — Normative v0.12 wire specification for REST, WebSocket, `CampfireCrypto` v1, DM calls, federated attachments, `CFP2` P2P signaling, AI, Federation, and Discovery.
+- [`PROTOCOL.md`](./PROTOCOL.md) — Normative v0.25 wire specification for REST, WebSocket, `CampfireCrypto` v1, PQXDH + SPQR, PQ-TreeKEM v2, Constellation, Relayed Calls, Federation, and Discovery.
 - [`docs/adr/ADR-005-pqc-cryptography.md`](./docs/adr/ADR-005-pqc-cryptography.md) — Post-quantum cryptography design, OpenSSL 3.5+ notes, and LiveKit SFrame analysis.
