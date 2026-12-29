@@ -1929,7 +1929,7 @@ async def s2s_dm_call_signal(
         get_dm_calls_manager,
     )
 
-    verified = await verify_s2s_request(request, db, require_peered=True)
+    verified = await verify_s2s_request(request, db, require_peered=False)
     try:
         body = json.loads(verified.raw_body.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -2054,6 +2054,12 @@ async def s2s_dm_call_signal(
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Caller account is banned on this server",
+        )
+    if await is_pair_blocked(db, target.id, remote_user.id):
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Call blocked",
         )
 
     # Ensure deterministic federated DM channel exists locally when receiving a ring.
@@ -2534,6 +2540,250 @@ async def mint_passport(
 # ---------------------------------------------------------------------------
 # 4. Guest Passport Exchange & Scoped Channel Enter/Leave
 # ---------------------------------------------------------------------------
+
+
+@router.post("/api/v1/federation/dm/call/join-proxy")
+async def s2s_dm_call_join_proxy(
+    request: Request,
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> dict[str, Any]:
+    """Mint a LiveKit join payload over S2S for a non-peered federated 1:1 DM call."""
+    from campfire_server.rooms.livekit_service import (
+        LIVEKIT_TOKEN_TTL_SECONDS,
+        LiveKitNotConfiguredError,
+    )
+    from campfire_server.rooms.state import DEFAULT_RESERVATION_TTL_S
+    from campfire_server.routers.dm_calls import (
+        _build_turn_only_ice_servers,
+        get_dm_calls_manager,
+    )
+    from campfire_server.routers.federation import _parse_required_str as _pstr
+
+    verified = await verify_s2s_request(request, db, require_peered=False)
+    try:
+        body = json.loads(verified.raw_body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid JSON payload",
+        ) from exc
+    if not isinstance(body, dict):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Payload must be a JSON object",
+        )
+
+    dm_id = _parse_required_uuid(body, "dm_id")
+    call_id = _parse_required_uuid(body, "call_id")
+    from_handle = _pstr(body, "from_handle").lower()
+    to_username = _pstr(body, "to_username").lower()
+    guest_uid = _parse_required_uuid(body, "user_id")
+    guest_username = _pstr(body, "username").lower()
+    guest_display = str(body.get("display_name") or guest_username)
+    device_id = _parse_required_uuid(body, "device_id")
+    ik_sig_pub_b64 = _pstr(body, "ik_sig_pub")
+    dk_kem_pub_b64 = _pstr(body, "dk_kem_pub")
+    device_self_sig_b64 = _pstr(body, "device_self_sig")
+    fingerprint_sha384 = str(body.get("fingerprint_sha384") or "").strip().lower()
+
+    cfg: Settings = request.app.state.settings
+    local_domain = cfg.home_domain.strip().lower()
+    from_username, from_domain, canonical_from = parse_canonical_handle(from_handle, local_domain)
+    if from_domain != verified.origin_domain or guest_username != from_username:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="from_handle/username must match signed X-Campfire-Origin-Domain",
+        )
+    allowed, deny_reason = await check_dm_domain_allowed(
+        db, from_domain, trust_tier=verified.trust_tier
+    )
+    if not allowed:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=deny_reason or "federation_denied",
+        )
+
+    peer_row = await db.get(FederatedPeer, from_domain)
+    is_peered = peer_row is not None and peer_row.status == "peered"
+    if not is_peered and not _build_turn_only_ice_servers(cfg, guest_uid):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="relayed_calls_require_turn_relay",
+        )
+
+    target = (
+        await db.execute(
+            select(User).where(
+                User.username == to_username,
+                User.is_remote.is_(False),
+                User.is_bot.is_(False),
+                User.status == "active",
+                User.is_banned.is_(False),
+            )
+        )
+    ).scalar_one_or_none()
+    if target is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN
+            if verified.trust_tier == "lease"
+            else status.HTTP_404_NOT_FOUND,
+            detail=(
+                "peer_not_trusted"
+                if verified.trust_tier == "lease"
+                else "Target user not found"
+            ),
+        )
+    if verified.trust_tier == "lease":
+        from campfire_server.federation.constellation import has_active_dm_lease
+
+        if not await has_active_dm_lease(db, target.id, canonical_from, from_domain):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="peer_not_trusted",
+            )
+
+    target_handle = format_handle(target.username, local_domain)
+    expected_dm_id = make_federated_dm_id(canonical_from, target_handle)
+    if dm_id != expected_dm_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Federated dm_id does not match deterministic pair UUID",
+        )
+
+    edge = (
+        await db.execute(
+            select(Friendship).where(
+                Friendship.user_id == target.id,
+                Friendship.peer_handle == canonical_from,
+            )
+        )
+    ).scalar_one_or_none()
+    if edge is None or edge.status != "accepted":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Federated DM calls require an accepted friendship",
+        )
+
+    dm_calls = get_dm_calls_manager(request.app.state)
+    active_call = dm_calls.get_call(dm_id)
+    if (
+        active_call is None
+        or active_call.call_id != call_id
+        or not active_call.is_federated
+        or active_call.host_domain != local_domain
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Matching active host call not found",
+        )
+
+    guest_user = await upsert_shadow_user_and_keys(
+        db,
+        remote_user_id=guest_uid,
+        remote_username=from_username,
+        remote_domain=from_domain,
+        display_name=guest_display,
+        devices=[
+            {
+                "device_id": str(device_id),
+                "ik_sig_pub": ik_sig_pub_b64,
+                "dk_kem_pub": dk_kem_pub_b64,
+                "device_self_sig": device_self_sig_b64,
+                "fingerprint_sha384": fingerprint_sha384 or None,
+            }
+        ],
+    )
+    if guest_user.is_banned or guest_user.status != "active":
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Caller account is banned on this server",
+        )
+    if await is_pair_blocked(db, target.id, guest_user.id):
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Call blocked",
+        )
+
+    grant = await db.get(FederatedGuestGrant, (guest_user.id, dm_id))
+    now = datetime.now(UTC)
+    if grant is None or ensure_utc(grant.expires_at) <= now:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Active guest grant required for proxied call join",
+        )
+
+    channel = await db.get(Channel, dm_id)
+    if channel is None:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="DM channel not found",
+        )
+    current_key_epoch = int(channel.current_key_epoch)
+    scene_id = channel.scene_id
+    guest_key = await db.get(UserIdentityKey, device_id)
+    ik_fp = guest_key.fingerprint_sha384 if guest_key is not None else fingerprint_sha384
+    guest_user_id = guest_user.id
+    guest_display_name = guest_user.display_name
+    guest_role = guest_user.role
+    await db.commit()
+    await db.close()
+
+    room_state: RoomStateManager = request.app.state.room_state
+    lk_service: LiveKitServiceProtocol = request.app.state.livekit_service
+    reserved = await room_state.reserve_slot(
+        dm_id, guest_user_id, 2, ttl_s=DEFAULT_RESERVATION_TTL_S
+    )
+    if not reserved:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Campfire Full (2/2)",
+        )
+    room_name = build_room_name(dm_id)
+    try:
+        await lk_service.ensure_room_max_participants(room_name, 2)
+    except Exception as exc:
+        logger.warning(
+            "failed ensuring proxied DM call LiveKit room max_participants",
+            extra={"room_name": room_name, "error": type(exc).__name__},
+        )
+    try:
+        token = lk_service.mint_join_token(
+            channel_id=dm_id,
+            user_id=guest_user_id,
+            device_id=device_id,
+            display_name=guest_display_name,
+            ik_fingerprint=ik_fp,
+            role=guest_role,
+            avatar_recipe="",
+            seat_id="",
+            toast_active=False,
+            home_domain=from_domain,
+            is_guest=True,
+            allow_stream_broadcast=True,
+            ttl_seconds=LIVEKIT_TOKEN_TTL_SECONDS,
+        )
+    except LiveKitNotConfiguredError as exc:
+        await room_state.release_reservation(dm_id, guest_user_id)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="LiveKit credentials are not configured",
+        ) from exc
+
+    snapshot = await room_state.snapshot(dm_id, 2, scene_id=scene_id)
+    return {
+        "livekit_url": cfg.livekit_public_url,
+        "token": token,
+        "room_name": room_name,
+        "expires_in_seconds": LIVEKIT_TOKEN_TTL_SECONDS,
+        "reservation_expires_in_seconds": int(DEFAULT_RESERVATION_TTL_S),
+        "current_key_epoch": current_key_epoch,
+        "room_snapshot": snapshot,
+        "relay_only": not is_peered,
+    }
 
 
 @router.post("/api/v1/federation/guest/exchange", response_model=GuestExchangeResponse)
