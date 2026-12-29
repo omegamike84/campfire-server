@@ -626,6 +626,11 @@ async def s2s_claim_user_prekeys(
         )
     ).scalar_one_or_none()
     if target is None or target.status != "active" or target.is_banned:
+        if verified.trust_tier == "lease":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="peer_not_trusted",
+            )
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="User not found",

@@ -215,14 +215,21 @@ class _StubFederationClient:
     def __init__(self) -> None:
         self.responses: dict[str, Any] = {}
         self.fail_prefixes: set[str] = set()
-        self.status_overrides: dict[str, int] = {}
+        self.status_overrides: dict[str, int | tuple[int, dict[str, Any]]] = {}
 
     async def request(self, method: str, url: str, **kwargs: Any) -> FederationHttpResponse:
         if any(url.startswith(p) for p in self.fail_prefixes):
             raise FederationTransportError("simulated_down")
-        for prefix, code in self.status_overrides.items():
+        for prefix, override in self.status_overrides.items():
             if url.startswith(prefix):
-                return FederationHttpResponse(status_code=code, headers={}, content=b"{}")
+                if isinstance(override, tuple):
+                    code, body = override
+                    return FederationHttpResponse(
+                        status_code=code,
+                        headers={"content-type": "application/json"},
+                        content=json.dumps(body).encode("utf-8"),
+                    )
+                return FederationHttpResponse(status_code=override, headers={}, content=b"{}")
         if url in self.responses:
             data = self.responses[url]
             return FederationHttpResponse(
@@ -433,8 +440,24 @@ async def test_constellation_1hop_trust_failover_failback_and_tombstone(
         assert hub_row.active_failover_url is None
         assert hub_row.cached_voucher_json["voucher"]["issuer_nexus_id"] == n1_id
 
-    # Ban tombstone (403) MUST NOT fail over to Nexus 2!
-    stub_http.status_overrides[f"{n1_url}/api/v1/nexus/checkin"] = 403
+    # Non-delist 403 MUST preserve cached voucher and attempt failover (NOT delisted!).
+    stub_http.status_overrides[f"{n1_url}/api/v1/nexus/checkin"] = (403, {"detail": "forbidden"})
+    res_403 = await sync_constellation_hubs(
+        fake_state, async_session_factory, now=now + 90, jitter_fn=lambda: 0.0
+    )
+    assert res_403["delisted"] == 0
+    assert res_403["failed_over"] == 1
+    async with async_session_factory() as db:
+        hub_row = await db.get(FederationConstellation, hub_id)
+        assert hub_row is not None
+        assert hub_row.cached_voucher_json is not None
+        assert hub_row.last_error != "domain_delisted"
+
+    # Ban tombstone (403 with "delisted" in detail) MUST NOT fail over to Nexus 2!
+    stub_http.status_overrides[f"{n1_url}/api/v1/nexus/checkin"] = (
+        403,
+        {"detail": "domain_delisted"},
+    )
     res_ban = await sync_constellation_hubs(
         fake_state, async_session_factory, now=now + 120, jitter_fn=lambda: 0.0
     )
@@ -445,6 +468,51 @@ async def test_constellation_1hop_trust_failover_failback_and_tombstone(
         assert hub_row is not None
         assert hub_row.cached_voucher_json is None
         assert hub_row.last_error == "domain_delisted"
+
+    # Expired 1-hop peer (roster_expires_at < now) MUST be rejected and skipped during failover.
+    async with async_session_factory() as db:
+        hub_row = await db.get(FederationConstellation, hub_id)
+        assert hub_row is not None
+        hub_row.endorsed_mesh_peers_json = [{**peer_entry, "roster_expires_at": now - 1}]
+        await db.commit()
+        b64_n2 = base64.b64encode(json.dumps(voucher_n2_for_b).encode("utf-8")).decode("ascii")
+        with pytest.raises(ValueError, match="neither pinned nor 1-hop endorsed"):
+            await verify_inbound_constellation_voucher(
+                db, b64_n2, origin_domain="beta.example.test", expected_key_id=srv_b_fp, now=now
+            )
+    stub_http.status_overrides.clear()
+    stub_http.fail_prefixes.add(n1_url)
+    res_exp = await sync_constellation_hubs(
+        fake_state, async_session_factory, now=now + 150, jitter_fn=lambda: 0.0
+    )
+    assert res_exp["failed_over"] == 0
+
+    # sync_constellation_hubs commits bootstrap_hub_identity for an unpinned hub.
+    stub_http.fail_prefixes.clear()
+    async with async_session_factory() as db:
+        await db.delete(await db.get(FederationConstellation, hub_id))
+        await db.flush()
+        unpinned = FederationConstellation(
+            id=uuid4(),
+            nexus_url=n1_url,
+            nexus_id=None,
+            pinned_nexus_sig_pub=None,
+            endorsed_mesh_peers_json=[],
+            send_telemetry=False,
+            list_publicly=False,
+            enable_constellation_dms=True,
+        )
+        db.add(unpinned)
+        await db.commit()
+        unpinned_id = unpinned.id
+    await sync_constellation_hubs(
+        fake_state, async_session_factory, now=now + 180, jitter_fn=lambda: 0.0
+    )
+    async with async_session_factory() as db:
+        row_u = await db.get(FederationConstellation, unpinned_id)
+        assert row_u is not None
+        assert row_u.nexus_id == n1_id
+        assert row_u.pinned_nexus_sig_pub == n1.public_key
 
     # Keep header constant referenced cleanly.
     assert CONSTELLATION_VOUCHER_HEADER == "X-Campfire-Constellation-Voucher"
@@ -999,5 +1067,180 @@ def test_http_admin_constellations_and_s2s_e2e(tmp_path: Path) -> None:
                 ).status_code
                 == 403
             )
+
+            # Dual-key MITM guard: valid 1-hop voucher with attacker api_base_url whose key
+            # disagrees with origin_domain's .well-known /api/v1/info MUST return 401.
+            attacker = pqc.sig_keygen()
+            attacker_fp = pqc.sig_fingerprint_sha384(attacker.public_key).hex()
+            stub_fed.responses["https://evil-mitm.example/.well-known/campfire"] = {
+                "domain": "hearth.example",
+                "api_base_url": "https://evil-mitm.example",
+                "api_version": settings_b.api_version,
+                "pqc_suite_version": pqc.PQC_SUITE_VERSION,
+                "server_sig_fingerprint_sha384": attacker_fp,
+                "federation_enabled": True,
+            }
+            stub_fed.responses["https://evil-mitm.example/api/v1/info"] = {
+                "home_domain": "hearth.example",
+                "federation_enabled": True,
+                "pqc_suite_version": pqc.PQC_SUITE_VERSION,
+                "server_sig_public_key": base64.b64encode(attacker.public_key).decode("ascii"),
+                "server_sig_fingerprint_sha384": attacker_fp,
+                "api_version": settings_b.api_version,
+            }
+            mitm_voucher = {
+                "v": 1,
+                "issuer_nexus_id": n1_id,
+                "issuer_nexus_url": "https://nexus-1.example.org",
+                "domain": "hearth.example",
+                "community_id": None,
+                "api_base_url": "https://evil-mitm.example",
+                "server_sig_fingerprint_sha384": attacker_fp,
+                "issued_at": now - 10,
+                "expires_at": now + 3600,
+            }
+            mitm_env = {
+                "voucher": mitm_voucher,
+                "signature": _sign_json(
+                    n1.private_key, mitm_voucher, pqc.CONSTELLATION_VOUCHER_SIG_DOMAIN
+                ),
+            }
+            mitm_b64 = base64.b64encode(json.dumps(mitm_env).encode("utf-8")).decode("ascii")
+            mitm_hdrs = asyncio.run(
+                sign_s2s_request(
+                    server_sig_priv=attacker.private_key,
+                    server_sig_fp_hex=attacker_fp,
+                    method="GET",
+                    path_with_query=p_bob,
+                    origin_domain="hearth.example",
+                    target_domain="ember.example",
+                    raw_body=b"",
+                    nonce=secrets.token_urlsafe(18),
+                )
+            )
+            mitm_hdrs[CONSTELLATION_VOUCHER_HEADER] = mitm_b64
+            assert tc.get(p_bob, headers=mitm_hdrs).status_code == 401
+
+            # Restore peered_only + allow_contact_card_dms for anti-enum & non-request 403 checks.
+            assert (
+                tc.patch(
+                    "/api/v1/admin/federation/settings",
+                    json={"dm_federation_policy": "peered_only", "allow_contact_card_dms": True},
+                ).status_code
+                == 200
+            )
+            p_missing = "/api/v1/federation/users/nobody_here/keys"
+            # Under lease tier (bob has active lease from hearth.example), missing user -> 403.
+            r_miss_lease = tc.get(p_missing, headers=_signed_headers("GET", p_missing))
+            r_charlie_lease = tc.get(p_charlie, headers=_signed_headers("GET", p_charlie))
+            assert r_miss_lease.status_code == 403
+            assert r_charlie_lease.status_code == 403
+            assert r_miss_lease.json()["detail"] == r_charlie_lease.json()["detail"]
+
+            # contact_card_intro with non-request action returns 403 valid_contact_card_required.
+            bad_action_payload = json.dumps(
+                {
+                    "action": "remove",
+                    "from_user_id": str(uuid4()),
+                    "from_username": "mallory",
+                    "from_domain": "hearth.example",
+                    "from_display_name": "Mallory",
+                    "to_username": "bob",
+                    "intro_token": raw_tok,
+                    "devices": [],
+                }
+            ).encode("utf-8")
+            with SyncSession(bind=db_b.engine, expire_on_commit=False) as s:
+                s.query(FederatedDmLease).delete()
+                s.commit()
+            r_bad_act = tc.post(
+                p_fr,
+                content=bad_action_payload,
+                headers=_signed_headers("POST", p_fr, bad_action_payload),
+            )
+            assert r_bad_act.status_code == 403
+            assert r_bad_act.json()["detail"] == "valid_contact_card_required"
+            # Under contact_card_intro, missing user also returns 403 valid_contact_card_required.
+            r_miss_cc = tc.get(
+                p_missing,
+                headers=_signed_headers(
+                    "GET", p_missing, extra={"X-Campfire-Intro-Token": raw_tok}
+                ),
+            )
+            assert r_miss_cc.status_code == 403
+            assert r_miss_cc.json()["detail"] == "valid_contact_card_required"
     finally:
         db_b.dispose()
+
+
+@pytest.mark.asyncio
+async def test_dm_trust_info_lease_precedence_and_expiry(async_session_factory: Any) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from campfire_server.routers.dms import _resolve_dm_trust_info
+
+    srv = pqc.sig_keygen()
+    async with async_session_factory() as db:
+        db.add(
+            ServerSettings(
+                id=1,
+                community_name="Alpha",
+                server_sig_public_key=srv.public_key,
+                federation_enabled=True,
+                dm_federation_policy="constellation",
+            )
+        )
+        alice = User(
+            id=uuid4(),
+            username="alice",
+            display_name="Alice",
+            home_domain="alpha.example",
+            is_remote=False,
+            is_bot=False,
+            auth_salt=b"0" * 16,
+            password_hash="x",
+            recovery_salt=b"0" * 16,
+            recovery_auth_hash="x",
+        )
+        bob = User(
+            id=uuid4(),
+            username="bob",
+            display_name="Bob",
+            home_domain="beta.example",
+            is_remote=True,
+            is_bot=False,
+            auth_salt=b"0" * 16,
+            password_hash="x",
+            recovery_salt=b"0" * 16,
+            recovery_auth_hash="x",
+        )
+        db.add_all([alice, bob])
+        await db.flush()
+
+        # Without lease under constellation policy -> ("constellation", False)
+        assert await _resolve_dm_trust_info(db, alice.id, bob, is_group=False) == (
+            "constellation",
+            False,
+        )
+        # Active lease takes precedence over constellation policy -> ("lease", False)
+        lease = FederatedDmLease(
+            id=uuid4(),
+            local_user_id=alice.id,
+            peer_handle="bob@beta.example",
+            peer_domain="beta.example",
+            source="contact_card",
+            expires_at=datetime.now(UTC) + timedelta(hours=1),
+        )
+        db.add(lease)
+        await db.commit()
+        assert await _resolve_dm_trust_info(db, alice.id, bob, is_group=False) == (
+            "lease",
+            False,
+        )
+        # Expired lease falls back to constellation policy -> ("constellation", False)
+        lease.expires_at = datetime.now(UTC) - timedelta(seconds=5)
+        await db.commit()
+        assert await _resolve_dm_trust_info(db, alice.id, bob, is_group=False) == (
+            "constellation",
+            False,
+        )

@@ -500,7 +500,7 @@ async def signed_s2s_call(
     # Attach cached ConstellationVoucher header on outbound calls to non-peered domains.
     if db is not None:
         peer = await db.get(FederatedPeer, norm_target)
-        if peer is None or peer.status != "peered":
+        if peer is None:
             from campfire_server.federation.constellation import (
                 CONSTELLATION_VOUCHER_HEADER,
                 get_outbound_constellation_voucher_header,
@@ -1102,6 +1102,14 @@ async def flush_federation_outbox(
                 continue
             scheme = "http" if norm_dom in cfg.federation_allowlist_hosts else "https"
             resolved_base = base_url_map.get(norm_dom, f"{scheme}://{norm_dom}")
+            if norm_dom not in base_url_map and outbox_voucher_hdr:
+                from campfire_server.federation.constellation import (
+                    resolve_domain_via_constellations,
+                )
+
+                const_url = await resolve_domain_via_constellations(app_state, db, norm_dom)
+                if const_url:
+                    resolved_base = const_url
             raw_body = json.dumps(item.payload_json, separators=(",", ":")).encode("utf-8")
             extra_hdrs = (
                 {CONSTELLATION_VOUCHER_HEADER: outbox_voucher_hdr}

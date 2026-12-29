@@ -406,10 +406,12 @@ async def verify_s2s_request(
                     detail=f"Invalid constellation voucher: {exc}",
                 ) from exc
             resolved_base_url = str(voucher.get("api_base_url") or "").strip() or None
+            # Dual-key MITM guard: ALWAYS anchor origin verification at origin_domain
+            # (never trust the voucher-supplied api_base_url to locate the origin key).
             discovered = await discover_and_verify_peer(
                 request,
                 domain=origin_domain,
-                base_url=resolved_base_url,
+                base_url=None,
                 use_cache=True,
             )
             if not hmac.compare_digest(discovered.fingerprint_sha384.lower(), key_id):

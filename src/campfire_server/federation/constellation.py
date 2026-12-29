@@ -118,7 +118,12 @@ async def bootstrap_hub_identity(
         roster_env = info.get("mesh_roster")
         if isinstance(roster_env, dict):
             roster = verify_constellation_mesh_roster(roster_env, pub_bytes, now=ts)
-            hub.endorsed_mesh_peers_json = list(roster.get("peers") or [])
+            r_exp = int(roster.get("expires_at") or (ts + 7 * 86400))
+            hub.endorsed_mesh_peers_json = [
+                {**dict(p), "roster_expires_at": r_exp}
+                for p in (roster.get("peers") or [])
+                if isinstance(p, dict)
+            ]
         hub.last_error = None
         return True
     except (FederationTransportError, ValueError, KeyError, TypeError) as exc:
@@ -170,8 +175,17 @@ async def _checkin_against_target(
             return "failed", None, None, f"checkin_transport:{str(exc)[:160]}"
 
         if resp.status_code == 403:
-            # Never fail over on a ban/delist tombstone.
-            return "delisted", None, None, "domain_delisted"
+            # Never fail over on a ban/delist tombstone (only actual delist, not config 403s).
+            detail_low = ""
+            try:
+                err_obj = json.loads((resp.content or b"{}").decode("utf-8"))
+                if isinstance(err_obj, dict):
+                    detail_low = str(err_obj.get("detail") or "").lower()
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                detail_low = ""
+            if "delisted" in detail_low:
+                return "delisted", None, None, "domain_delisted"
+            return "failed", None, None, f"checkin_http_403:{detail_low[:100] or 'forbidden'}"
         if resp.status_code >= 500 or resp.status_code in (408, 429):
             return "failed", None, None, f"checkin_http_{resp.status_code}"
         if resp.status_code != 200:
@@ -202,7 +216,12 @@ async def _checkin_against_target(
         if isinstance(roster_env, dict):
             try:
                 roster = verify_constellation_mesh_roster(roster_env, target_sig_pub, now=now)
-                endorsed = list(roster.get("peers") or [])
+                r_exp = int(roster.get("expires_at") or (now + 7 * 86400))
+                endorsed = [
+                    {**dict(p), "roster_expires_at": r_exp}
+                    for p in (roster.get("peers") or [])
+                    if isinstance(p, dict)
+                ]
             except ValueError:
                 endorsed = None
     else:
@@ -273,9 +292,9 @@ async def sync_constellation_hubs(
             # Ensure primary identity is pinned if not yet bootstrapped.
             if hub.pinned_nexus_sig_pub is None or hub.nexus_id is None:
                 ok_boot = await bootstrap_hub_identity(app_state, hub, now=ts)
+                await db.commit()
                 if not ok_boot and not hub.endorsed_mesh_peers_json:
                     summary["errors"].append(f"{hub.nexus_url}:{hub.last_error}")
-                    await db.commit()
                     continue
 
             primary_url = hub.nexus_url
@@ -355,6 +374,9 @@ async def sync_constellation_hubs(
 
         for peer in endorsed_snapshot:
             if not isinstance(peer, dict) or not peer.get("accept_failover"):
+                continue
+            r_exp = peer.get("roster_expires_at")
+            if isinstance(r_exp, int) and not isinstance(r_exp, bool) and r_exp < ts:
                 continue
             try:
                 peer_url = validate_nexus_hub_url(str(peer.get("url") or ""), cfg)
@@ -489,6 +511,7 @@ async def verify_inbound_constellation_voucher(
         )
     ).scalars().all()
 
+    ts = int(time.time()) if now is None else int(now)
     issuer_pub: bytes | None = None
     for hub in hubs:
         # Hop 0: directly pinned hub.
@@ -497,9 +520,12 @@ async def verify_inbound_constellation_voucher(
         ):
             issuer_pub = bytes(hub.pinned_nexus_sig_pub)
             break
-        # Strict Hop 1: peer directly endorsed in this pinned hub's signed roster.
+        # Strict Hop 1: peer directly endorsed in this pinned hub's signed roster (unexpired).
         for peer in hub.endorsed_mesh_peers_json or []:
             if not isinstance(peer, dict):
+                continue
+            r_exp = peer.get("roster_expires_at")
+            if isinstance(r_exp, int) and not isinstance(r_exp, bool) and r_exp < ts:
                 continue
             pid = str(peer.get("nexus_id") or "").strip().lower()
             if pid and hmac.compare_digest(pid, issuer_id):
@@ -518,7 +544,6 @@ async def verify_inbound_constellation_voucher(
     if issuer_pub is None:
         raise ValueError("Voucher issuer is neither pinned nor 1-hop endorsed")
 
-    ts = int(time.time()) if now is None else int(now)
     voucher = verify_constellation_voucher(envelope, issuer_pub, now=ts)
     if voucher["domain"].strip().lower() != origin_domain.strip().lower():
         raise ValueError("Voucher domain does not match X-Campfire-Origin-Domain")
@@ -548,11 +573,13 @@ async def resolve_domain_via_constellations(
         )
     ).scalars().all()
     for hub in hubs:
+        from urllib.parse import quote
+
         base_url = (hub.active_failover_url or hub.nexus_url).rstrip("/")
         try:
             resp = await client.request(
                 "GET",
-                f"{base_url}/api/v1/nexus/resolve/{norm_domain}",
+                f"{base_url}/api/v1/nexus/resolve/{quote(norm_domain, safe='')}",
                 headers={"Accept": "application/json"},
                 allowlist=cfg.federation_allowlist_hosts,
             )

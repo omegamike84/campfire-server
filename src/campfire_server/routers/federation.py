@@ -463,6 +463,16 @@ async def s2s_get_user_keys(
         )
     ).scalar_one_or_none()
     if user is None or user.status != "active" or user.is_banned:
+        if verified.trust_tier == "contact_card_intro":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="valid_contact_card_required",
+            )
+        if verified.trust_tier == "lease":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="peer_not_trusted",
+            )
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="User not found",
@@ -647,6 +657,16 @@ async def s2s_receive_friend_request(
             detail=reason or "federation_denied",
         )
     if target is None:
+        if verified.trust_tier == "contact_card_intro":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="valid_contact_card_required",
+            )
+        if verified.trust_tier == "lease":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="peer_not_trusted",
+            )
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Target user not found",
@@ -667,6 +687,22 @@ async def s2s_receive_friend_request(
         return {"ok": True, "status": "ignored"}
 
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
+
+    if verified.trust_tier == "contact_card_intro":
+        if action != "request" or existing_edge is not None:
+            await db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="valid_contact_card_required",
+            )
+        from campfire_server.federation.constellation import peek_valid_contact_card
+
+        if not await peek_valid_contact_card(db, target.id, intro_tok):
+            await db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="valid_contact_card_required",
+            )
 
     if action == "remove":
         if existing_edge is not None:
@@ -869,6 +905,11 @@ async def s2s_deliver_dm(
             detail=reason or "federation_denied",
         )
     if recipient is None:
+        if verified.trust_tier == "lease":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="peer_not_trusted",
+            )
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Recipient user not found",
@@ -1603,6 +1644,11 @@ async def s2s_ack_dm(
         )
     ).scalar_one_or_none()
     if local_author is None:
+        if verified.trust_tier == "lease":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="peer_not_trusted",
+            )
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Local DM user not found",
@@ -1926,6 +1972,16 @@ async def s2s_dm_call_signal(
         )
     ).scalar_one_or_none()
     if target is None:
+        if verified.trust_tier == "contact_card_intro":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="valid_contact_card_required",
+            )
+        if verified.trust_tier == "lease":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="peer_not_trusted",
+            )
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Target user not found",
@@ -2220,6 +2276,11 @@ async def s2s_dm_p2p_signal(
                 detail="peer_not_trusted",
             )
     if recipient is None:
+        if verified.trust_tier == "lease":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="peer_not_trusted",
+            )
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Recipient user not found",

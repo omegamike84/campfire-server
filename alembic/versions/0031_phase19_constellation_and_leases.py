@@ -176,13 +176,19 @@ def upgrade() -> None:
 
             clean_url = str(row["nexus_url"]).strip().rstrip("/")
             now_ts = datetime.now(UTC)
+            insert_stmt = sa.text(
+                "INSERT INTO federation_constellations "
+                "(id, nexus_url, endorsed_mesh_peers_json, send_telemetry, list_publicly, "
+                "enable_constellation_dms, created_at, updated_at) "
+                "VALUES (:id, :url, :peers, :tel, :pub, :dms, :now_ts, :now_ts)"
+                if is_sqlite
+                else "INSERT INTO federation_constellations "
+                "(id, nexus_url, endorsed_mesh_peers_json, send_telemetry, list_publicly, "
+                "enable_constellation_dms, created_at, updated_at) "
+                "VALUES (:id, :url, CAST(:peers AS jsonb), :tel, :pub, :dms, :now_ts, :now_ts)"
+            )
             bind.execute(
-                sa.text(
-                    "INSERT INTO federation_constellations "
-                    "(id, nexus_url, endorsed_mesh_peers_json, send_telemetry, list_publicly, "
-                    "enable_constellation_dms, created_at, updated_at) "
-                    "VALUES (:id, :url, :peers, :tel, :pub, :dms, :now_ts, :now_ts)"
-                ),
+                insert_stmt,
                 {
                     "id": str(uuid4()) if is_sqlite else uuid4(),
                     "url": clean_url,
