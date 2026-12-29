@@ -790,7 +790,26 @@ def test_retention_ratchet_headers_and_reaper(tmp_path: Path) -> None:
             blob_path = settings.uploads_dir / f"{att_id}.enc"
             assert blob_path.is_file()
 
-            # Message with ratchet_header > 4096 B rejected 422.
+            # Message with ratchet_header ~5.5 KiB (pqxdh_init) accepted; > 8192 B rejected 422.
+            pqxdh_msg_id = str(uuid4())
+            p_nonce = os.urandom(12)
+            p_ct = os.urandom(32)
+            r_pqxdh = client.post(
+                f"/api/v1/channels/{ch_id}/messages",
+                json={
+                    "id": pqxdh_msg_id,
+                    "sender_device_id": alice["device_id"],
+                    "epoch": 1,
+                    "nonce": _b64(p_nonce),
+                    "ciphertext": _b64(p_ct),
+                    "sender_sig": _sign_message(alice, str(ch_id), pqxdh_msg_id, 1, p_ct, p_nonce),
+                    "chain_index": 0,
+                    "ratchet_header": {"pqxdh_init": {"pad": "x" * 5500}},
+                },
+                headers=alice["headers"],
+            )
+            assert r_pqxdh.status_code == 201, r_pqxdh.text
+
             big_msg_id = str(uuid4())
             nonce = os.urandom(12)
             ct = os.urandom(32)
@@ -804,7 +823,7 @@ def test_retention_ratchet_headers_and_reaper(tmp_path: Path) -> None:
                     "ciphertext": _b64(ct),
                     "sender_sig": _sign_message(alice, str(ch_id), big_msg_id, 1, ct, nonce),
                     "chain_index": 0,
-                    "ratchet_header": {"pad": "x" * 4100},
+                    "ratchet_header": {"pad": "x" * 8200},
                 },
                 headers=alice["headers"],
             )
@@ -1085,8 +1104,12 @@ def test_federated_dm_deliver_persists_ratchet_and_ttl(tmp_path: Path) -> None:
             bad_rh_type["ratchet_header"] = "not-a-dict"
             assert _send_fed(bad_rh_type).status_code == 400
 
+            pqxdh_rh, _, _ = _base_payload(str(uuid4()))
+            pqxdh_rh["ratchet_header"] = {"pqxdh_init": {"pad": "x" * 5500}}
+            assert _send_fed(pqxdh_rh).status_code == 200
+
             bad_rh_size, _, _ = _base_payload(str(uuid4()))
-            bad_rh_size["ratchet_header"] = {"pad": "x" * 4100}
+            bad_rh_size["ratchet_header"] = {"pad": "x" * 8200}
             assert _send_fed(bad_rh_size).status_code == 422
 
             # First valid message creates the federated DM thread.

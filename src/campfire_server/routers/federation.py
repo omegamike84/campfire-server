@@ -134,7 +134,7 @@ DmPolicyType = Literal["local_only", "peered_only", "constellation", "open"]
 PeerStatusType = Literal["peered", "suspended"]
 DomainRuleType = Literal["allow", "block"]
 _MAX_CIPHERTEXT_BYTES = 64 * 1024
-_MAX_RATCHET_HEADER_BYTES = 4096
+_MAX_RATCHET_HEADER_BYTES = 8192
 _MIN_WRAPPED_CEK_BYTES = AES256GCM_NONCE_LEN + AES256GCM_TAG_LEN
 _MAX_WRAPPED_CEK_BYTES = 256
 _MAX_FEDERATED_EPOCH_JUMP = 16
@@ -1308,7 +1308,7 @@ async def s2s_deliver_dm(
         if len(ratchet_header_json.encode("utf-8")) > _MAX_RATCHET_HEADER_BYTES:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail="ratchet_header exceeds maximum serialized size (4096 bytes)",
+                detail="ratchet_header exceeds maximum serialized size (8192 bytes)",
             )
         ratchet_header = raw_ratchet_header
 

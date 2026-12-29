@@ -1,6 +1,6 @@
-# Campfire Protocol Specification — v0.24 (Phase 19 — Constellation Supernode Mesh & Ephemeral Cross-Server DMs)
+# Campfire Protocol Specification — v0.25 (Phase 20 — PQXDH Handshake, Multi-Hub Negotiation & Relayed Calls)
 
-> **Status:** Draft v0.24 (Phase 19: Peered `campfire-nexus` Constellation Mesh, 1-hop `ConstellationMeshRoster`, `ConstellationVoucher`, automatic failover/failback, zero-supernode PQ Contact Card pair leases, and non-peered ICE privacy guardrails)
+> **Status:** Draft v0.25 (Phase 20: two-sided `ratchet_header.pqxdh_init` with `8192 B` header cap, `constellation_nexus_ids` 1-RTT voucher negotiation, PQ-signed Nexus mesh locator attestations & LWW `relisted_at`, and zero-IP-disclosure relayed 1:1 federated voice/video calls)
 > **Suite Version:** `mlkem768-mldsa65-aes256gcm-v1`
 > **Transport Baseline:** TLS 1.3 with Post-Quantum Hybrid Key Exchange (`X25519MLKEM768`)
 
