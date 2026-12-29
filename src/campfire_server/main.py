@@ -171,6 +171,7 @@ class ServerInfoResponse(BaseModel):
         "local_only", "peered_only", "constellation", "open"
     ] = "peered_only"
     allow_contact_card_dms: bool = False
+    constellation_nexus_ids: list[str] = Field(default_factory=list)
     require_invite: bool
     max_stream_bitrate_kbps: int = 6000
     max_concurrent_streams: int = 4
@@ -1087,13 +1088,20 @@ def create_app(
     @app.get("/api/v1/info", response_model=ServerInfoResponse, tags=["discovery"])
     async def get_server_info() -> ServerInfoResponse:
         server_cfg: ServerSettings | None = None
+        adv_nexus_ids: list[str] = []
         db_factory = getattr(app.state, "db_session_factory", None)
         if db_factory is not None:
             try:
                 async with db_factory() as db_session:
                     server_cfg = await db_session.get(ServerSettings, 1)
+                    from campfire_server.federation.constellation import (
+                        get_advertised_constellation_nexus_ids,
+                    )
+
+                    adv_nexus_ids = await get_advertised_constellation_nexus_ids(db_session)
             except (SQLAlchemyError, OSError):
                 server_cfg = None
+                adv_nexus_ids = []
 
         caps = list(cfg.capabilities)
         for cap in (
@@ -1196,6 +1204,7 @@ def create_app(
             allow_contact_card_dms=(
                 bool(server_cfg.allow_contact_card_dms) if server_cfg is not None else False
             ),
+            constellation_nexus_ids=adv_nexus_ids,
             require_invite=server_cfg.require_invite if server_cfg else cfg.require_invite,
             max_stream_bitrate_kbps=server_cfg.max_stream_bitrate_kbps if server_cfg else 6000,
             max_concurrent_streams=server_cfg.max_concurrent_streams if server_cfg else 4,

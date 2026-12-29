@@ -79,6 +79,7 @@ class DiscoveredPeerInfo:
     server_sig_public_key: bytes
     fingerprint_sha384: str
     pqc_suite_version: str
+    constellation_nexus_ids: tuple[str, ...] = ()
 
 
 @dataclass(slots=True)
@@ -363,6 +364,12 @@ async def discover_and_verify_peer(
             )
 
     community_name = str(info.get("community_name") or norm_domain).strip()[:120] or norm_domain
+    raw_nexus_ids = info.get("constellation_nexus_ids")
+    adv_nexus_ids: tuple[str, ...] = ()
+    if isinstance(raw_nexus_ids, list):
+        adv_nexus_ids = tuple(
+            str(x).strip().lower() for x in raw_nexus_ids[:32] if isinstance(x, str) and x.strip()
+        )
     discovered = DiscoveredPeerInfo(
         domain=norm_domain,
         base_url=api_base_url.rstrip("/"),
@@ -370,6 +377,7 @@ async def discover_and_verify_peer(
         server_sig_public_key=sig_pub,
         fingerprint_sha384=computed_fp,
         pqc_suite_version=pqc_suite,
+        constellation_nexus_ids=adv_nexus_ids,
     )
     if use_cache:
         _cache_put_discovery(cache, cache_key, discovered, DISCOVERY_CACHE_POS_TTL_SECONDS)
@@ -472,6 +480,22 @@ async def resolve_peer_base_url(
     return f"{scheme}://{norm_domain}"
 
 
+def get_cached_peer_constellation_ids(app_state: Any, domain: str) -> set[str] | None:
+    """Return cached advertised constellation_nexus_ids for ``domain`` if available."""
+    cache = _get_discovery_cache(app_state)
+    norm_domain = domain.strip().lower().rstrip(".")
+    now = time.monotonic()
+    for (cached_dom, _), (exp, val) in cache.items():
+        if (
+            cached_dom == norm_domain
+            and exp > now
+            and isinstance(val, DiscoveredPeerInfo)
+            and val.constellation_nexus_ids
+        ):
+            return set(val.constellation_nexus_ids)
+    return None
+
+
 async def signed_s2s_call(
     request_or_state: Any,
     db: AsyncSession,
@@ -521,7 +545,9 @@ async def signed_s2s_call(
                 get_outbound_constellation_voucher_header,
             )
 
-            voucher_hdr = await get_outbound_constellation_voucher_header(db)
+            voucher_hdr = await get_outbound_constellation_voucher_header(
+                db, preferred_nexus_ids=get_cached_peer_constellation_ids(app_state, norm_target)
+            )
             if voucher_hdr and CONSTELLATION_VOUCHER_HEADER not in headers:
                 headers[CONSTELLATION_VOUCHER_HEADER] = voucher_hdr
     if body_bytes:
@@ -589,7 +615,9 @@ async def signed_s2s_stream(
                 get_outbound_constellation_voucher_header,
             )
 
-            voucher_hdr = await get_outbound_constellation_voucher_header(db)
+            voucher_hdr = await get_outbound_constellation_voucher_header(
+                db, preferred_nexus_ids=get_cached_peer_constellation_ids(app_state, norm_target)
+            )
             if voucher_hdr and CONSTELLATION_VOUCHER_HEADER not in headers:
                 headers[CONSTELLATION_VOUCHER_HEADER] = voucher_hdr
     if body_bytes:
@@ -1140,6 +1168,7 @@ async def flush_federation_outbox(
                 continue
             scheme = "http" if norm_dom in cfg.federation_allowlist_hosts else "https"
             resolved_base = base_url_map.get(norm_dom, f"{scheme}://{norm_dom}")
+            item_voucher_hdr = outbox_voucher_hdr
             if norm_dom not in base_url_map:
                 try:
                     discovered = await discover_and_verify_peer(
@@ -1150,12 +1179,16 @@ async def flush_federation_outbox(
                     )
                     if discovered.api_base_url:
                         resolved_base = normalize_base_url(discovered.api_base_url)
+                    if discovered.constellation_nexus_ids:
+                        item_voucher_hdr = await get_outbound_constellation_voucher_header(
+                            db, preferred_nexus_ids=set(discovered.constellation_nexus_ids)
+                        ) or outbox_voucher_hdr
                 except Exception as exc:
                     logger.debug(
                         "outbox origin discovery failed, trying Constellation fallback",
                         extra={"domain": norm_dom, "error": type(exc).__name__},
                     )
-                    if outbox_voucher_hdr:
+                    if item_voucher_hdr:
                         from campfire_server.federation.constellation import (
                             resolve_domain_via_constellations,
                         )
@@ -1167,8 +1200,8 @@ async def flush_federation_outbox(
                             resolved_base = const_url
             raw_body = json.dumps(item.payload_json, separators=(",", ":")).encode("utf-8")
             extra_hdrs = (
-                {CONSTELLATION_VOUCHER_HEADER: outbox_voucher_hdr}
-                if (norm_dom not in base_url_map and outbox_voucher_hdr)
+                {CONSTELLATION_VOUCHER_HEADER: item_voucher_hdr}
+                if (norm_dom not in base_url_map and item_voucher_hdr)
                 else None
             )
             claimed.append(

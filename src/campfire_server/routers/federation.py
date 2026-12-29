@@ -212,6 +212,7 @@ class WellKnownFederationResponse(BaseModel):
     pqc_suite_version: str
     server_sig_fingerprint_sha384: str
     federation_enabled: bool
+    constellation_nexus_ids: list[str] = Field(default_factory=list)
 
 
 class FederationSettingsPublic(BaseModel):
@@ -427,6 +428,9 @@ async def well_known_campfire_server(
     cfg: Settings = request.app.state.settings
     server_cfg = await db.get(ServerSettings, 1)
     fed_enabled = bool(server_cfg.federation_enabled) if server_cfg is not None else True
+    from campfire_server.federation.constellation import get_advertised_constellation_nexus_ids
+
+    adv_nexus_ids = await get_advertised_constellation_nexus_ids(db)
     return WellKnownFederationResponse(
         domain=cfg.home_domain.strip().lower(),
         api_base_url=_public_api_base(cfg),
@@ -434,6 +438,7 @@ async def well_known_campfire_server(
         pqc_suite_version=PQC_SUITE_VERSION,
         server_sig_fingerprint_sha384=request.app.state.server_sig_fingerprint_sha384,
         federation_enabled=fed_enabled,
+        constellation_nexus_ids=adv_nexus_ids,
     )
 
 

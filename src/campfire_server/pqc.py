@@ -3092,10 +3092,44 @@ async def verify_treekem_commit_sig_async(
 
 CONSTELLATION_VOUCHER_SIG_DOMAIN: Final[bytes] = b"campfire-constellation-voucher-v1|"
 CONSTELLATION_ROSTER_SIG_DOMAIN: Final[bytes] = b"campfire-constellation-roster-v1|"
+CONSTELLATION_LOCATOR_ATTESTATION_SIG_DOMAIN: Final[bytes] = b"campfire-constellation-locator-v1|"
 MAX_CONSTELLATION_VOUCHER_TTL_SECONDS: Final[int] = 43200
 MAX_MESH_ROSTER_TTL_SECONDS: Final[int] = 7 * 86400
 MAX_MESH_ROSTER_PEERS: Final[int] = 16
 _CONSTELLATION_HEX96_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{96}$")
+
+
+def sign_locator_attestation(
+    *,
+    server_priv: bytes,
+    server_sig_pub: bytes,
+    domain: str,
+    community_id: str | None,
+    api_base_url: str,
+    issued_at: int,
+    expires_at: int,
+) -> dict[str, Any]:
+    """Sign a compact PQ server locator attestation for Nexus mesh sync."""
+    fp = sig_fingerprint_sha384(server_sig_pub).hex().lower()
+    att: dict[str, Any] = {
+        "v": 1,
+        "domain": domain.strip().lower(),
+        "community_id": community_id.strip().lower() if community_id else None,
+        "api_base_url": api_base_url.strip().rstrip("/"),
+        "server_sig_pub": base64.b64encode(server_sig_pub).decode("ascii"),
+        "server_sig_fingerprint_sha384": fp,
+        "issued_at": int(issued_at),
+        "expires_at": int(expires_at),
+    }
+    sig = sig_sign(
+        server_priv,
+        _constellation_canonical_ascii(att),
+        domain_prefix=CONSTELLATION_LOCATOR_ATTESTATION_SIG_DOMAIN,
+    )
+    return {
+        "attestation": att,
+        "signature": base64.b64encode(sig).decode("ascii"),
+    }
 
 
 def _constellation_canonical_ascii(obj: Any) -> bytes:

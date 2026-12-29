@@ -34,6 +34,7 @@ from campfire_server.federation.transport import (
 )
 from campfire_server.pqc import (
     HYBRID_SIG_PUB_LEN,
+    sign_locator_attestation,
     verify_constellation_mesh_roster,
     verify_constellation_voucher,
 )
@@ -163,6 +164,18 @@ async def _checkin_against_target(
             "list_publicly": bool(list_publicly),
             "allow_constellation_dms": bool(enable_constellation_dms),
         }
+        if enable_constellation_dms and getattr(app_state, "server_identity", None) is not None:
+            sid = app_state.server_identity
+            att_exp = now + 21600
+            body["locator_attestation"] = sign_locator_attestation(
+                server_priv=sid.private_key,
+                server_sig_pub=sid.public_key,
+                domain=cfg.home_domain,
+                community_id=envelope["card"].get("community_id"),
+                api_base_url=str(envelope["card"].get("api_base_url") or ""),
+                issued_at=now,
+                expires_at=att_exp,
+            )
         try:
             resp = await client.request(
                 "POST",
@@ -456,12 +469,47 @@ async def has_enabled_constellation_hub(db: AsyncSession) -> bool:
     return int(count) > 0
 
 
-async def get_outbound_constellation_voucher_header(
+async def get_advertised_constellation_nexus_ids(
     db: AsyncSession,
     *,
     now: int | None = None,
+) -> list[str]:
+    """Return sorted unique pinned + unexpired 1-hop endorsed nexus_ids (capped at 32)."""
+    ts = int(time.time()) if now is None else int(now)
+    hubs = (
+        await db.execute(
+            select(FederationConstellation)
+            .where(FederationConstellation.enable_constellation_dms.is_(True))
+            .order_by(FederationConstellation.created_at.asc())
+        )
+    ).scalars().all()
+    ids: set[str] = set()
+    for hub in hubs:
+        if hub.nexus_id:
+            ids.add(hub.nexus_id.strip().lower())
+        for peer in hub.endorsed_mesh_peers_json or []:
+            if not isinstance(peer, dict):
+                continue
+            r_exp = peer.get("roster_expires_at")
+            if isinstance(r_exp, int) and not isinstance(r_exp, bool) and r_exp < ts:
+                continue
+            pid = str(peer.get("nexus_id") or "").strip().lower()
+            if pid:
+                ids.add(pid)
+    return sorted(ids)[:32]
+
+
+async def get_outbound_constellation_voucher_header(
+    db: AsyncSession,
+    *,
+    preferred_nexus_ids: set[str] | None = None,
+    now: int | None = None,
 ) -> str | None:
-    """Return compact base64-encoded cached ConstellationVoucher header value if fresh."""
+    """Return compact base64-encoded cached ConstellationVoucher header value if fresh.
+
+    When ``preferred_nexus_ids`` is supplied (e.g. advertised by peer ``/api/v1/info`` or
+    ``/.well-known/campfire-server``), selects an intersecting hub voucher in 1 RTT.
+    """
     ts = int(time.time()) if now is None else int(now)
     now_dt = datetime.fromtimestamp(ts, tz=UTC)
     hubs = (
@@ -474,6 +522,8 @@ async def get_outbound_constellation_voucher_header(
             .order_by(FederationConstellation.created_at.asc())
         )
     ).scalars().all()
+    pref = {p.strip().lower() for p in preferred_nexus_ids if p} if preferred_nexus_ids else set()
+    fresh_candidates: list[tuple[str, str]] = []
     for hub in hubs:
         exp = ensure_utc(hub.voucher_expires_at) if hub.voucher_expires_at else None
         if exp is not None and exp <= now_dt:
@@ -482,9 +532,22 @@ async def get_outbound_constellation_voucher_header(
             "utf-8"
         )
         encoded = base64.b64encode(raw).decode("ascii")
-        if len(encoded) <= MAX_VOUCHER_HEADER_BYTES:
-            return encoded
-    return None
+        if len(encoded) > MAX_VOUCHER_HEADER_BYTES:
+            continue
+        voucher_issuer = ""
+        if isinstance(hub.cached_voucher_json, dict) and isinstance(
+            hub.cached_voucher_json.get("voucher"), dict
+        ):
+            voucher_issuer = str(
+                hub.cached_voucher_json["voucher"].get("issuer_nexus_id") or ""
+            ).strip().lower()
+        issuer_id = voucher_issuer or (hub.nexus_id or "").strip().lower()
+        fresh_candidates.append((issuer_id, encoded))
+    if pref:
+        for issuer_id, encoded in fresh_candidates:
+            if issuer_id in pref:
+                return encoded
+    return fresh_candidates[0][1] if fresh_candidates else None
 
 
 async def verify_inbound_constellation_voucher(
