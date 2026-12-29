@@ -1,6 +1,6 @@
-# Campfire Protocol Specification — v0.22 (Phase 16.6 — Cutover Hardening, Indexes & Ratchet Enforcement)
+# Campfire Protocol Specification — v0.23 (Phase 18 — Enumeration-Safe Recovery Salt Lookup)
 
-> **Status:** Draft v0.22 (Phase 16.6: `require_ratchet_for_deniable_dm`, `1 MiB/min` ciphertext byte budget, Alembic `0030`, `enable_treekem_v2` rollout)
+> **Status:** Draft v0.23 (Phase 18: `POST /api/v1/auth/recovery/params` enumeration-safe zero-salt recovery lookup)
 > **Suite Version:** `mlkem768-mldsa65-aes256gcm-v1`
 > **Transport Baseline:** TLS 1.3 with Post-Quantum Hybrid Key Exchange (`X25519MLKEM768`)
 
@@ -1926,5 +1926,35 @@ Normative cross-language vectors live in `campfire-sdk/vectors/pqc_privacy_v1_ve
 * `CAMPFIRE_ENABLE_TREEKEM_V2` (default `true`): gates both `"treekem_v2"` advertisement in `GET /api/v1/info` and `POST /api/v1/channels/{channel_id}/keys/tree/commit` (`403` when disabled).
 * `CAMPFIRE_ENABLE_DENIABLE_DM_V1` (default `true`): gates `"deniable_dm_v1"` advertisement in `GET /api/v1/info` and unsigned `sender_sig: null` acceptance on local POST/edit and federated S2S `dm/deliver` (`403` when disabled).
 * `CAMPFIRE_REQUIRE_RATCHET_FOR_DENIABLE_DM` (default `true`): when enabled, accepting `sender_sig: null` on a 1:1 DM `default` message (local POST, edit, S2S `dm/deliver`, or `repitch_community`) requires a non-empty `ratchet_header` (`422` otherwise) so deniable messages are always bound to an active `PQXDH + SPQR` ratchet session rather than static CEKs.
+
+---
+
+## 24. Phase 18 — Enumeration-Safe Recovery Salt Lookup
+
+### 24.1 `POST /api/v1/auth/recovery/params`
+
+Allows clients to execute zero-SMTP password recovery using only a `username` and 24-word BIP-39 mnemonic without requiring users to manually save a base64 `recovery_salt`.
+
+* **Rate limit:** `30` requests per `60s` per client bucket (`auth_recovery_params`).
+* **Request (`extra="forbid"`):**
+  ```json
+  { "username": "alice" }
+  ```
+* **Response (`200 OK`):**
+  ```json
+  {
+    "recovery_salt": "<base64 16 B salt>",
+    "kdf_params_json": {
+      "alg": "argon2id",
+      "memory_kib": 65536,
+      "time_cost": 3,
+      "parallelism": 4
+    }
+  }
+  ```
+* **Enumeration resistance:** Always returns HTTP `200 OK` with an identical schema.
+  * For active, non-remote accounts with a stored `recovery_salt`, returns the real `recovery_salt` and `UserKeyBackup.kdf_params_json`.
+  * For unknown, inactive, disabled, remote, or saltless accounts, returns a deterministic 16-byte dummy salt computed as `HMAC-SHA384(derive_server_subkey(secret_key, "dummy_recovery_salt"), lower(username))[:16]` paired with `DEFAULT_KDF_PARAMS`. Because the subkey purpose `"dummy_recovery_salt"` is distinct from `"dummy_auth_salt"`, login and recovery dummy salts cannot be correlated.
+
 
 

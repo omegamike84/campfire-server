@@ -35,6 +35,7 @@ JWT_ALGORITHM: Final[str] = "HS384"
 JWT_ACCESS_PURPOSE: Final[str] = "jwt_access"
 JWT_HMAC_KEY_LEN: Final[int] = 48  # RFC 7518 Section 3.2 minimum for HS384
 DUMMY_AUTH_SALT_PURPOSE: Final[str] = "dummy_auth_salt"
+DUMMY_RECOVERY_SALT_PURPOSE: Final[str] = "dummy_recovery_salt"
 DEVICE_SELF_SIG_DOMAIN: Final[bytes] = b"campfire-device-sig-v1|"
 
 DEFAULT_KDF_PARAMS: Final[dict[str, Any]] = {
@@ -144,6 +145,17 @@ def compute_dummy_auth_salt(secret_key_bytes: bytes, username_lower: str) -> byt
     ``HMAC-SHA384(derive_server_subkey(secret_key, "dummy_auth_salt"), username_lower)[:16]``
     """
     subkey = derive_server_subkey(secret_key_bytes, DUMMY_AUTH_SALT_PURPOSE)
+    digest = hmac.new(subkey, username_lower.encode("utf-8"), hashlib.sha384).digest()
+    return digest[:ARGON2_SALT_LEN]
+
+
+def compute_dummy_recovery_salt(secret_key_bytes: bytes, username_lower: str) -> bytes:
+    """Derive a deterministic 16-byte dummy recovery salt for unknown/inactive usernames.
+
+    Uses a dedicated server subkey purpose (``dummy_recovery_salt``) distinct from
+    ``dummy_auth_salt`` so login and recovery salts cannot be correlated.
+    """
+    subkey = derive_server_subkey(secret_key_bytes, DUMMY_RECOVERY_SALT_PURPOSE)
     digest = hmac.new(subkey, username_lower.encode("utf-8"), hashlib.sha384).digest()
     return digest[:ARGON2_SALT_LEN]
 
