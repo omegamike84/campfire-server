@@ -79,6 +79,7 @@ class DiscoveredPeerInfo:
     server_sig_public_key: bytes
     fingerprint_sha384: str
     pqc_suite_version: str
+    constellation_nexus_ids: tuple[str, ...] = ()
 
 
 @dataclass(slots=True)
@@ -363,6 +364,12 @@ async def discover_and_verify_peer(
             )
 
     community_name = str(info.get("community_name") or norm_domain).strip()[:120] or norm_domain
+    raw_nexus_ids = info.get("constellation_nexus_ids")
+    adv_nexus_ids: tuple[str, ...] = ()
+    if isinstance(raw_nexus_ids, list):
+        adv_nexus_ids = tuple(
+            str(x).strip().lower() for x in raw_nexus_ids[:32] if isinstance(x, str) and x.strip()
+        )
     discovered = DiscoveredPeerInfo(
         domain=norm_domain,
         base_url=api_base_url.rstrip("/"),
@@ -370,6 +377,7 @@ async def discover_and_verify_peer(
         server_sig_public_key=sig_pub,
         fingerprint_sha384=computed_fp,
         pqc_suite_version=pqc_suite,
+        constellation_nexus_ids=adv_nexus_ids,
     )
     if use_cache:
         _cache_put_discovery(cache, cache_key, discovered, DISCOVERY_CACHE_POS_TTL_SECONDS)
@@ -379,8 +387,13 @@ async def discover_and_verify_peer(
 async def check_dm_domain_allowed(
     db: AsyncSession,
     domain: str,
+    *,
+    trust_tier: str | None = None,
+    local_user_id: UUID | None = None,
+    peer_handle: str | None = None,
+    has_intro_token: bool = False,
 ) -> tuple[bool, str | None]:
-    """Check ``federation_enabled``, domain block/allow rules, peer status & DM policy."""
+    """Check ``federation_enabled``, domain block/allow rules, peer status, DM policy & leases."""
     server_cfg = await db.get(ServerSettings, 1)
     if server_cfg is None or not server_cfg.federation_enabled:
         return False, "federation_disabled"
@@ -394,29 +407,93 @@ async def check_dm_domain_allowed(
     if peer is not None and peer.status == "suspended":
         return False, "peer_suspended"
 
-    policy = server_cfg.dm_federation_policy
+    policy = (server_cfg.dm_federation_policy or "peered_only").strip().lower()
     if policy == "local_only":
         return False, "federated_dms_disabled"
-    if policy == "peered_only":
-        is_peered = peer is not None and peer.status == "peered"
-        is_allow_rule = rule is not None and rule.rule == "allow"
-        if not is_peered and not is_allow_rule:
-            return False, "peer_not_trusted"
-    # 'open' allows any non-blocked, non-suspended domain
-    return True, None
+
+    is_peered = peer is not None and peer.status == "peered"
+    is_allow_rule = rule is not None and rule.rule == "allow"
+    if is_peered or is_allow_rule:
+        return True, None
+    if policy == "open":
+        return True, None
+
+    from campfire_server.federation.constellation import (
+        has_active_dm_lease,
+        has_enabled_constellation_hub,
+    )
+
+    if policy == "constellation":
+        if trust_tier == "constellation":
+            return True, None
+        if trust_tier is None and await has_enabled_constellation_hub(db):
+            return True, None
+
+    if bool(server_cfg.allow_contact_card_dms):
+        if has_intro_token or trust_tier == "contact_card_intro":
+            return True, None
+        if (
+            local_user_id is not None
+            and peer_handle
+            and await has_active_dm_lease(db, local_user_id, peer_handle, norm_domain)
+        ):
+            return True, None
+        if trust_tier == "lease" and local_user_id is None and peer_handle is None:
+            return True, None
+
+    return False, "peer_not_trusted"
 
 
 async def resolve_peer_base_url(
     db: AsyncSession,
     cfg: Settings,
     domain: str,
+    *,
+    app_state: Any | None = None,
 ) -> str:
     norm_domain = domain.strip().lower().rstrip(".")
     peer = await db.get(FederatedPeer, norm_domain)
     if peer is not None and peer.base_url:
         return normalize_base_url(peer.base_url)
+    # Origin-anchored .well-known discovery FIRST (zero Nexus queries + delegation support).
+    if app_state is not None:
+        try:
+            discovered = await discover_and_verify_peer(
+                app_state,
+                domain=norm_domain,
+                base_url=None,
+                use_cache=True,
+            )
+            if discovered.api_base_url:
+                return normalize_base_url(discovered.api_base_url)
+        except Exception as exc:
+            logger.debug(
+                "origin .well-known discovery failed, trying Constellation fallback",
+                extra={"domain": norm_domain, "error": type(exc).__name__},
+            )
+        from campfire_server.federation.constellation import resolve_domain_via_constellations
+
+        resolved = await resolve_domain_via_constellations(app_state, db, norm_domain)
+        if resolved:
+            return normalize_base_url(resolved)
     scheme = "http" if norm_domain in cfg.federation_allowlist_hosts else "https"
     return f"{scheme}://{norm_domain}"
+
+
+def get_cached_peer_constellation_ids(app_state: Any, domain: str) -> set[str] | None:
+    """Return cached advertised constellation_nexus_ids for ``domain`` if available."""
+    cache = _get_discovery_cache(app_state)
+    norm_domain = domain.strip().lower().rstrip(".")
+    now = time.monotonic()
+    for (cached_dom, _), (exp, val) in cache.items():
+        if (
+            cached_dom == norm_domain
+            and exp > now
+            and isinstance(val, DiscoveredPeerInfo)
+            and val.constellation_nexus_ids
+        ):
+            return set(val.constellation_nexus_ids)
+    return None
 
 
 async def signed_s2s_call(
@@ -429,6 +506,7 @@ async def signed_s2s_call(
     body_bytes: bytes = b"",
     base_url_override: str | None = None,
     max_bytes: int | None = None,
+    extra_headers: dict[str, str] | None = None,
 ) -> Any:
     """Issue a signed S2S HTTP call to ``target_domain``."""
     state = getattr(request_or_state, "app", None)
@@ -442,7 +520,7 @@ async def signed_s2s_call(
     base_url = (
         normalize_base_url(base_url_override)
         if base_url_override
-        else await resolve_peer_base_url(db, cfg, norm_target)
+        else await resolve_peer_base_url(db, cfg, norm_target, app_state=app_state)
     )
     path_with_query = endpoint_path if endpoint_path.startswith("/") else f"/{endpoint_path}"
     full_url = f"{base_url}{path_with_query}"
@@ -456,6 +534,22 @@ async def signed_s2s_call(
         raw_body=body_bytes,
     )
     headers = {**sig_headers}
+    if extra_headers:
+        headers.update(extra_headers)
+    # Attach cached ConstellationVoucher header on outbound calls to non-peered domains.
+    if db is not None:
+        peer = await db.get(FederatedPeer, norm_target)
+        if peer is None:
+            from campfire_server.federation.constellation import (
+                CONSTELLATION_VOUCHER_HEADER,
+                get_outbound_constellation_voucher_header,
+            )
+
+            voucher_hdr = await get_outbound_constellation_voucher_header(
+                db, preferred_nexus_ids=get_cached_peer_constellation_ids(app_state, norm_target)
+            )
+            if voucher_hdr and CONSTELLATION_VOUCHER_HEADER not in headers:
+                headers[CONSTELLATION_VOUCHER_HEADER] = voucher_hdr
     if body_bytes:
         headers["Content-Type"] = "application/json"
 
@@ -499,7 +593,7 @@ async def signed_s2s_stream(
     base_url = (
         normalize_base_url(base_url_override)
         if base_url_override
-        else await resolve_peer_base_url(db, cfg, norm_target)
+        else await resolve_peer_base_url(db, cfg, norm_target, app_state=app_state)
     )
     path_with_query = endpoint_path if endpoint_path.startswith("/") else f"/{endpoint_path}"
     full_url = f"{base_url}{path_with_query}"
@@ -513,6 +607,19 @@ async def signed_s2s_stream(
         raw_body=body_bytes,
     )
     headers = {**sig_headers}
+    if db is not None:
+        peer = await db.get(FederatedPeer, norm_target)
+        if peer is None:
+            from campfire_server.federation.constellation import (
+                CONSTELLATION_VOUCHER_HEADER,
+                get_outbound_constellation_voucher_header,
+            )
+
+            voucher_hdr = await get_outbound_constellation_voucher_header(
+                db, preferred_nexus_ids=get_cached_peer_constellation_ids(app_state, norm_target)
+            )
+            if voucher_hdr and CONSTELLATION_VOUCHER_HEADER not in headers:
+                headers[CONSTELLATION_VOUCHER_HEADER] = voucher_hdr
     if body_bytes:
         headers["Content-Type"] = "application/json"
 
@@ -726,11 +833,17 @@ async def fetch_and_sync_remote_user(
     *,
     remote_username: str,
     remote_domain: str,
+    intro_token: str | None = None,
 ) -> tuple[User, list[dict[str, Any]]]:
     """Fetch remote user profile + verified PQ device keys via signed S2S call."""
     norm_user = remote_username.strip().lower()
     norm_domain = remote_domain.strip().lower()
     endpoint = f"/api/v1/federation/users/{norm_user}/keys"
+    extra_headers: dict[str, str] | None = None
+    if intro_token and intro_token.strip():
+        from campfire_server.federation.constellation import INTRO_TOKEN_HEADER
+
+        extra_headers = {INTRO_TOKEN_HEADER: intro_token.strip()}
     try:
         resp = await signed_s2s_call(
             request,
@@ -738,6 +851,7 @@ async def fetch_and_sync_remote_user(
             target_domain=norm_domain,
             method="GET",
             endpoint_path=endpoint,
+            extra_headers=extra_headers,
         )
     except FederationTransportError as exc:
         raise HTTPException(
@@ -774,11 +888,23 @@ async def fetch_and_sync_remote_user(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail="Remote user key lookup missing devices list",
         )
+    resp_user = str(data.get("username") or norm_user).strip().lower()
+    resp_domain = str(data.get("home_domain") or norm_domain).strip().lower().rstrip(".")
+    cfg: Settings = request.app.state.settings
+    if (
+        resp_user != norm_user
+        or resp_domain != norm_domain
+        or resp_domain == cfg.home_domain.lower()
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Remote user identity domain mismatch",
+        )
     user = await upsert_shadow_user_and_keys(
         db,
         remote_user_id=UUID(str(data["user_id"])),
-        remote_username=str(data.get("username") or norm_user),
-        remote_domain=str(data.get("home_domain") or norm_domain),
+        remote_username=resp_user,
+        remote_domain=resp_domain,
         display_name=str(data.get("display_name") or norm_user),
         devices=devices,
         avatar_sha256=data.get("avatar_sha256"),
@@ -1013,6 +1139,13 @@ async def flush_federation_outbox(
             if url
         }
 
+        from campfire_server.federation.constellation import (
+            CONSTELLATION_VOUCHER_HEADER,
+            get_outbound_constellation_voucher_header,
+        )
+
+        outbox_voucher_hdr = await get_outbound_constellation_voucher_header(db)
+
         for item in items:
             norm_dom = item.target_domain.strip().lower().rstrip(".")
             if is_postgres:
@@ -1035,7 +1168,42 @@ async def flush_federation_outbox(
                 continue
             scheme = "http" if norm_dom in cfg.federation_allowlist_hosts else "https"
             resolved_base = base_url_map.get(norm_dom, f"{scheme}://{norm_dom}")
+            item_voucher_hdr = outbox_voucher_hdr
+            if norm_dom not in base_url_map:
+                try:
+                    discovered = await discover_and_verify_peer(
+                        app_state,
+                        domain=norm_dom,
+                        base_url=None,
+                        use_cache=True,
+                    )
+                    if discovered.api_base_url:
+                        resolved_base = normalize_base_url(discovered.api_base_url)
+                    if discovered.constellation_nexus_ids:
+                        item_voucher_hdr = await get_outbound_constellation_voucher_header(
+                            db, preferred_nexus_ids=set(discovered.constellation_nexus_ids)
+                        ) or outbox_voucher_hdr
+                except Exception as exc:
+                    logger.debug(
+                        "outbox origin discovery failed, trying Constellation fallback",
+                        extra={"domain": norm_dom, "error": type(exc).__name__},
+                    )
+                    if item_voucher_hdr:
+                        from campfire_server.federation.constellation import (
+                            resolve_domain_via_constellations,
+                        )
+
+                        const_url = await resolve_domain_via_constellations(
+                            app_state, db, norm_dom
+                        )
+                        if const_url:
+                            resolved_base = const_url
             raw_body = json.dumps(item.payload_json, separators=(",", ":")).encode("utf-8")
+            extra_hdrs = (
+                {CONSTELLATION_VOUCHER_HEADER: item_voucher_hdr}
+                if (norm_dom not in base_url_map and item_voucher_hdr)
+                else None
+            )
             claimed.append(
                 (
                     item.id,
@@ -1045,6 +1213,7 @@ async def flush_federation_outbox(
                     int(item.attempts),
                     int(item.max_attempts),
                     resolved_base,
+                    extra_hdrs,
                 )
             )
         await db.commit()
@@ -1056,11 +1225,18 @@ async def flush_federation_outbox(
     sem = asyncio.Semaphore(OUTBOX_DELIVERY_CONCURRENCY)
 
     async def _deliver_one(
-        entry: tuple[UUID, str, str, bytes, int, int, str],
+        entry: tuple[UUID, str, str, bytes, int, int, str, dict[str, str] | None],
     ) -> tuple[UUID, str, int, str | None, datetime | None]:
-        item_id, target_domain, endpoint_path, raw_body, prev_attempts, max_attempts, base_url = (
-            entry
-        )
+        (
+            item_id,
+            target_domain,
+            endpoint_path,
+            raw_body,
+            prev_attempts,
+            max_attempts,
+            base_url,
+            extra_hdrs,
+        ) = entry
         next_attempts = prev_attempts + 1
         async with sem:
             try:
@@ -1072,6 +1248,7 @@ async def flush_federation_outbox(
                     endpoint_path=endpoint_path,
                     body_bytes=raw_body,
                     base_url_override=base_url,
+                    extra_headers=extra_hdrs,
                 )
                 status_code = resp.status_code
                 if 200 <= status_code < 300:

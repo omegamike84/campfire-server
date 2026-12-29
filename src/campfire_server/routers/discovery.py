@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from typing import Any
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials
@@ -16,6 +17,7 @@ from campfire_server.db.models import (
     Channel,
     FederatedDomainRule,
     FederatedPeer,
+    FederationConstellation,
     FederationDirectoryCard,
     ServerSettings,
 )
@@ -434,3 +436,236 @@ async def trigger_nexus_checkin(
         request.app.state.db_session_factory,
     )
     return NexusCheckinResponse(**summary)
+
+
+# ---------------------------------------------------------------------------
+# Phase 19: Multi-Nexus Constellation Hubs (max 5, 3-way opt-in)
+# ---------------------------------------------------------------------------
+
+
+class ConstellationHubPublic(BaseModel):
+    id: UUID
+    nexus_url: str
+    nexus_id: str | None = None
+    endorsed_mesh_peers_count: int = 0
+    active_failover_url: str | None = None
+    active_failover_nexus_id: str | None = None
+    send_telemetry: bool = False
+    list_publicly: bool = False
+    enable_constellation_dms: bool = False
+    has_cached_voucher: bool = False
+    voucher_expires_at: datetime | None = None
+    last_synced_at: datetime | None = None
+    last_error: str | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class CreateConstellationHubRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    nexus_url: str = Field(min_length=1, max_length=512)
+    send_telemetry: bool = False
+    list_publicly: bool = False
+    enable_constellation_dms: bool = False
+    bootstrap: bool = True
+
+
+class UpdateConstellationHubRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    send_telemetry: bool | None = None
+    list_publicly: bool | None = None
+    enable_constellation_dms: bool | None = None
+
+
+class ConstellationSyncResponse(BaseModel):
+    synced: int = 0
+    failed_over: int = 0
+    failed_back: int = 0
+    delisted: int = 0
+    errors: list[str] = Field(default_factory=list)
+
+
+def _hub_to_public(hub: FederationConstellation) -> ConstellationHubPublic:
+    return ConstellationHubPublic(
+        id=hub.id,
+        nexus_url=hub.nexus_url,
+        nexus_id=hub.nexus_id,
+        endorsed_mesh_peers_count=len(hub.endorsed_mesh_peers_json or []),
+        active_failover_url=hub.active_failover_url,
+        active_failover_nexus_id=hub.active_failover_nexus_id,
+        send_telemetry=bool(hub.send_telemetry),
+        list_publicly=bool(hub.list_publicly),
+        enable_constellation_dms=bool(hub.enable_constellation_dms),
+        has_cached_voucher=bool(hub.cached_voucher_json),
+        voucher_expires_at=hub.voucher_expires_at,
+        last_synced_at=hub.last_synced_at,
+        last_error=hub.last_error,
+        created_at=hub.created_at,
+        updated_at=hub.updated_at,
+    )
+
+
+@router.get("/api/v1/admin/constellations", response_model=list[ConstellationHubPublic])
+async def list_constellation_hubs(
+    _auth: AuthContext = Depends(require_role("owner", "admin")),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> list[ConstellationHubPublic]:
+    rows = (
+        await db.execute(
+            select(FederationConstellation).order_by(FederationConstellation.created_at.asc())
+        )
+    ).scalars().all()
+    return [_hub_to_public(r) for r in rows]
+
+
+@router.post(
+    "/api/v1/admin/constellations",
+    response_model=ConstellationHubPublic,
+    status_code=status.HTTP_201_CREATED,
+)
+async def add_constellation_hub(
+    payload: CreateConstellationHubRequest,
+    request: Request,
+    _auth: AuthContext = Depends(require_role("owner", "admin")),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> ConstellationHubPublic:
+    from campfire_server.federation.constellation import (
+        MAX_CONSTELLATION_HUBS,
+        bootstrap_hub_identity,
+        validate_nexus_hub_url,
+    )
+
+    cfg: Settings = request.app.state.settings
+    try:
+        clean_url = validate_nexus_hub_url(payload.nexus_url, cfg)
+    except (SsrfValidationError, ValueError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"Invalid nexus_url: {exc}",
+        ) from exc
+
+    existing = (
+        await db.execute(
+            select(FederationConstellation).where(FederationConstellation.nexus_url == clean_url)
+        )
+    ).scalar_one_or_none()
+    if existing is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Constellation hub URL already configured",
+        )
+
+    current_count = (
+        await db.execute(select(func.count()).select_from(FederationConstellation))
+    ).scalar_one()
+    if int(current_count) >= MAX_CONSTELLATION_HUBS:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Maximum of {MAX_CONSTELLATION_HUBS} Constellation hubs reached",
+        )
+
+    now = datetime.now(UTC)
+    hub = FederationConstellation(
+        id=uuid4(),
+        nexus_url=clean_url,
+        endorsed_mesh_peers_json=[],
+        send_telemetry=bool(payload.send_telemetry),
+        list_publicly=bool(payload.list_publicly),
+        enable_constellation_dms=bool(payload.enable_constellation_dms),
+        created_at=now,
+        updated_at=now,
+    )
+    if payload.bootstrap:
+        await bootstrap_hub_identity(request.app.state, hub)
+    db.add(hub)
+    await db.commit()
+    await db.refresh(hub)
+    hub_id = hub.id
+    if (
+        payload.bootstrap
+        and (hub.send_telemetry or hub.list_publicly or hub.enable_constellation_dms)
+        and getattr(request.app.state, "db_session_factory", None) is not None
+    ):
+        from campfire_server.federation.constellation import sync_constellation_hubs
+
+        await sync_constellation_hubs(request.app.state, request.app.state.db_session_factory)
+        hub = await db.get(FederationConstellation, hub_id) or hub
+    return _hub_to_public(hub)
+
+
+@router.patch(
+    "/api/v1/admin/constellations/{hub_id}",
+    response_model=ConstellationHubPublic,
+)
+async def update_constellation_hub(
+    hub_id: UUID,
+    payload: UpdateConstellationHubRequest,
+    request: Request,
+    _auth: AuthContext = Depends(require_role("owner", "admin")),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> ConstellationHubPublic:
+    hub = await db.get(FederationConstellation, hub_id)
+    if hub is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Constellation hub not found",
+        )
+    fields = payload.model_fields_set
+    should_sync = False
+    if "send_telemetry" in fields and payload.send_telemetry is not None:
+        hub.send_telemetry = payload.send_telemetry
+        should_sync = should_sync or payload.send_telemetry
+    if "list_publicly" in fields and payload.list_publicly is not None:
+        hub.list_publicly = payload.list_publicly
+        should_sync = should_sync or payload.list_publicly
+    if "enable_constellation_dms" in fields and payload.enable_constellation_dms is not None:
+        hub.enable_constellation_dms = payload.enable_constellation_dms
+        if not payload.enable_constellation_dms:
+            hub.cached_voucher_json = None
+            hub.voucher_expires_at = None
+        else:
+            should_sync = True
+    hub.updated_at = datetime.now(UTC)
+    await db.commit()
+    await db.refresh(hub)
+    if should_sync and getattr(request.app.state, "db_session_factory", None) is not None:
+        from campfire_server.federation.constellation import sync_constellation_hubs
+
+        await sync_constellation_hubs(request.app.state, request.app.state.db_session_factory)
+        hub = await db.get(FederationConstellation, hub_id) or hub
+    return _hub_to_public(hub)
+
+
+@router.delete(
+    "/api/v1/admin/constellations/{hub_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+async def delete_constellation_hub(
+    hub_id: UUID,
+    _auth: AuthContext = Depends(require_role("owner", "admin")),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> None:
+    hub = await db.get(FederationConstellation, hub_id)
+    if hub is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Constellation hub not found",
+        )
+    await db.delete(hub)
+    await db.commit()
+
+
+@router.post("/api/v1/admin/constellations/sync", response_model=ConstellationSyncResponse)
+async def trigger_constellation_sync(
+    request: Request,
+    _auth: AuthContext = Depends(require_role("owner", "admin")),  # noqa: B008
+) -> ConstellationSyncResponse:
+    from campfire_server.federation.constellation import sync_constellation_hubs
+
+    summary = await sync_constellation_hubs(
+        request.app.state,
+        request.app.state.db_session_factory,
+    )
+    return ConstellationSyncResponse(**summary)

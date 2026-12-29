@@ -87,7 +87,7 @@ router = APIRouter(prefix="/api/v1/channels/{channel_id}/messages", tags=["messa
 
 _MAX_CIPHERTEXT_BYTES = 64 * 1024  # 64 KiB encrypted message envelope cap
 _MAX_MESSAGE_BYTES_PER_MINUTE = 1024 * 1024  # 1 MiB/min/user anti-stuffing byte budget
-_MAX_RATCHET_HEADER_BYTES = 4096
+_MAX_RATCHET_HEADER_BYTES = 8192
 _IMPORT_SIG_VERIFY_CONCURRENCY = 4
 _MIN_IMPORT_CREATED_AT = datetime(1990, 1, 1, tzinfo=UTC)
 _MAX_IMPORT_FUTURE_SKEW = timedelta(minutes=5)
@@ -427,7 +427,7 @@ async def post_message(
         if len(ratchet_header_json.encode("utf-8")) > _MAX_RATCHET_HEADER_BYTES:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail="ratchet_header exceeds maximum serialized size (4096 bytes)",
+                detail="ratchet_header exceeds maximum serialized size (8192 bytes)",
             )
 
     cfg: Settings = request.app.state.settings

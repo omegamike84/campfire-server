@@ -11,7 +11,7 @@ import secrets
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any, Final
+from typing import Any, Final, Literal
 from uuid import UUID, uuid4, uuid5
 
 from fastapi import HTTPException, Request, status
@@ -191,6 +191,10 @@ class VerifiedS2SRequest:
     key_id: str
     peer: FederatedPeer | None
     raw_body: bytes
+    trust_tier: Literal["peered", "constellation", "lease", "contact_card_intro", "open"] = (
+        "peered"
+    )
+    voucher_api_base_url: str | None = None
 
 
 async def _read_bounded_s2s_body(request: Request, max_bytes: int = S2S_MAX_BODY_BYTES) -> bytes:
@@ -233,6 +237,7 @@ async def verify_s2s_request(
     db: AsyncSession,
     *,
     require_peered: bool = False,
+    allow_contact_card_intro: bool = False,
 ) -> VerifiedS2SRequest:
     """Verify an inbound S2S request fail-closed (rate limit, size, skew, replay, PQ sig)."""
     # 1. Per-IP rate limit before reading body, DB lookup, or discovery.
@@ -349,6 +354,8 @@ async def verify_s2s_request(
             detail="Origin domain is blocked",
         )
 
+    trust_tier: Literal["peered", "constellation", "lease", "contact_card_intro", "open"] = "peered"
+    voucher_api_base_url: str | None = None
     peer = await db.get(FederatedPeer, origin_domain)
     if peer is not None:
         if peer.status != "peered":
@@ -363,26 +370,109 @@ async def verify_s2s_request(
             )
         origin_pub_key = peer.server_sig_public_key
     else:
-        if require_peered or server_cfg.dm_federation_policy != "open":
+        if require_peered:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Origin domain is not a trusted peer",
             )
-        # In 'open' policy only, perform SSRF-hardened discovery of the origin server key.
+        policy = (server_cfg.dm_federation_policy or "peered_only").strip().lower()
+        if policy == "local_only":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="federated_dms_disabled",
+            )
+
+        from campfire_server.federation.constellation import (
+            CONSTELLATION_VOUCHER_HEADER,
+            INTRO_TOKEN_HEADER,
+            has_any_active_lease_for_domain,
+            verify_inbound_constellation_voucher,
+        )
         from campfire_server.federation.service import discover_and_verify_peer
 
-        discovered = await discover_and_verify_peer(
-            request,
-            domain=origin_domain,
-            base_url=None,
-            use_cache=True,
-        )
-        if not hmac.compare_digest(discovered.fingerprint_sha384.lower(), key_id):
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Federation key ID does not match discovered origin key",
+        voucher_hdr = (request.headers.get(CONSTELLATION_VOUCHER_HEADER) or "").strip()
+        resolved_base_url: str | None = None
+        if voucher_hdr and policy in ("constellation", "open"):
+            try:
+                voucher = await verify_inbound_constellation_voucher(
+                    db,
+                    voucher_hdr,
+                    origin_domain=origin_domain,
+                    expected_key_id=key_id,
+                )
+            except ValueError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=f"Invalid constellation voucher: {exc}",
+                ) from exc
+            resolved_base_url = str(voucher.get("api_base_url") or "").strip() or None
+            # Dual-key MITM guard: ALWAYS anchor origin verification at origin_domain
+            # (never trust the voucher-supplied api_base_url to locate the origin key).
+            discovered = await discover_and_verify_peer(
+                request,
+                domain=origin_domain,
+                base_url=None,
+                use_cache=True,
             )
-        origin_pub_key = discovered.server_sig_public_key
+            if not hmac.compare_digest(discovered.fingerprint_sha384.lower(), key_id):
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Dual-key check failed: voucher key disagrees with origin",
+                )
+            origin_pub_key = discovered.server_sig_public_key
+            trust_tier = "constellation"
+            voucher_api_base_url = resolved_base_url
+        elif policy == "open":
+            discovered = await discover_and_verify_peer(
+                request,
+                domain=origin_domain,
+                base_url=None,
+                use_cache=True,
+            )
+            if not hmac.compare_digest(discovered.fingerprint_sha384.lower(), key_id):
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Federation key ID does not match discovered origin key",
+                )
+            origin_pub_key = discovered.server_sig_public_key
+            trust_tier = "open"
+        elif bool(server_cfg.allow_contact_card_dms):
+            has_lease = await has_any_active_lease_for_domain(db, origin_domain)
+            has_intro = False
+            if not has_lease and allow_contact_card_intro:
+                if (request.headers.get(INTRO_TOKEN_HEADER) or "").strip():
+                    has_intro = True
+                elif raw_body:
+                    try:
+                        parsed_body = json.loads(raw_body.decode("utf-8"))
+                        if isinstance(parsed_body, dict):
+                            tok = parsed_body.get("intro_token")
+                            has_intro = isinstance(tok, str) and bool(tok.strip())
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        has_intro = False
+            if not has_lease and not has_intro:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Origin domain is not a trusted peer",
+                )
+            discovered = await discover_and_verify_peer(
+                request,
+                domain=origin_domain,
+                base_url=None,
+                use_cache=True,
+            )
+            if not hmac.compare_digest(discovered.fingerprint_sha384.lower(), key_id):
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Federation key ID does not match discovered origin key",
+                )
+            origin_pub_key = discovered.server_sig_public_key
+            trust_tier = "lease" if has_lease else "contact_card_intro"
+        else:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Origin domain is not a trusted peer",
+            )
 
     canonical = build_s2s_canonical_bytes(
         method=request.method,
@@ -428,6 +518,8 @@ async def verify_s2s_request(
         key_id=key_id,
         peer=peer,
         raw_body=raw_body,
+        trust_tier=trust_tier,
+        voucher_api_base_url=voucher_api_base_url,
     )
 
 

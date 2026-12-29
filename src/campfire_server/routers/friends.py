@@ -20,8 +20,11 @@ from campfire_server.db.models import (
     ChannelMember,
     DmParticipant,
     DmThread,
+    FederatedDmLease,
     FederatedGuestGrant,
+    FederatedPeer,
     Friendship,
+    ServerSettings,
     User,
     UserIdentityKey,
     effective_username,
@@ -256,7 +259,13 @@ async def send_friend_request(
     local_domain = cfg.home_domain.strip().lower()
     username, domain, peer_handle = parse_canonical_handle(payload.handle, local_domain)
     if domain != local_domain:
-        allowed, deny_reason = await check_dm_domain_allowed(db, domain)
+        allowed, deny_reason = await check_dm_domain_allowed(
+            db,
+            domain,
+            local_user_id=auth.user.id,
+            peer_handle=peer_handle,
+            has_intro_token=bool(payload.intro_token and payload.intro_token.strip()),
+        )
         if not allowed:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -287,6 +296,7 @@ async def send_friend_request(
             db,
             remote_username=username,
             remote_domain=domain,
+            intro_token=payload.intro_token,
         )
         if caller_row is not None:
             if caller_row.status == "accepted":
@@ -318,6 +328,21 @@ async def send_friend_request(
             )
             db.add(caller_row)
             action = "request"
+
+        if payload.intro_token and payload.intro_token.strip():
+            s_cfg = await db.get(ServerSettings, 1)
+            fp_row = await db.get(FederatedPeer, domain)
+            is_peered = fp_row is not None and fp_row.status == "peered"
+            if s_cfg is not None and bool(s_cfg.allow_contact_card_dms) and not is_peered:
+                from campfire_server.federation.constellation import upsert_dm_lease
+
+                await upsert_dm_lease(
+                    db,
+                    caller.id,
+                    peer_handle,
+                    domain,
+                    source="contact_card",
+                )
 
         caller_keys = (
             await db.execute(
@@ -752,6 +777,12 @@ async def remove_friend(
 
     ob_id: UUID | None = None
     if peer_user is not None and peer_user.is_remote:
+        await db.execute(
+            delete(FederatedDmLease).where(
+                FederatedDmLease.local_user_id == auth.user.id,
+                FederatedDmLease.peer_handle == format_user_handle(peer_user).strip().lower(),
+            )
+        )
         ob_row = await enqueue_federation_outbox(
             db,
             target_domain=peer_user.home_domain.lower(),
@@ -862,6 +893,13 @@ async def block_user(
         )
     )
     target_had_non_blocked = (target_del.rowcount or 0) > 0
+    if target.is_remote:
+        await db.execute(
+            delete(FederatedDmLease).where(
+                FederatedDmLease.local_user_id == auth.user.id,
+                FederatedDmLease.peer_handle == target_handle.strip().lower(),
+            )
+        )
 
     # Find any 1:1 DM threads shared by caller and blocked target to terminate active calls.
     shared_dm_rows = (

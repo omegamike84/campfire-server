@@ -3084,3 +3084,192 @@ async def verify_treekem_commit_sig_async(
         signature,
         domain_prefix=TREEKEM_COMMIT_SIG_DOMAIN,
     )
+
+
+# ---------------------------------------------------------------------------
+# Phase 19: Constellation Supernode Mesh Verifiers
+# ---------------------------------------------------------------------------
+
+CONSTELLATION_VOUCHER_SIG_DOMAIN: Final[bytes] = b"campfire-constellation-voucher-v1|"
+CONSTELLATION_ROSTER_SIG_DOMAIN: Final[bytes] = b"campfire-constellation-roster-v1|"
+CONSTELLATION_LOCATOR_ATTESTATION_SIG_DOMAIN: Final[bytes] = b"campfire-constellation-locator-v1|"
+MAX_CONSTELLATION_VOUCHER_TTL_SECONDS: Final[int] = 43200
+MAX_MESH_ROSTER_TTL_SECONDS: Final[int] = 7 * 86400
+MAX_MESH_ROSTER_PEERS: Final[int] = 16
+_CONSTELLATION_HEX96_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{96}$")
+
+
+def sign_locator_attestation(
+    *,
+    server_priv: bytes,
+    server_sig_pub: bytes,
+    domain: str,
+    community_id: str | None,
+    api_base_url: str,
+    issued_at: int,
+    expires_at: int,
+) -> dict[str, Any]:
+    """Sign a compact PQ server locator attestation for Nexus mesh sync."""
+    fp = sig_fingerprint_sha384(server_sig_pub).hex().lower()
+    att: dict[str, Any] = {
+        "v": 1,
+        "domain": domain.strip().lower(),
+        "community_id": community_id.strip().lower() if community_id else None,
+        "api_base_url": api_base_url.strip().rstrip("/"),
+        "server_sig_pub": base64.b64encode(server_sig_pub).decode("ascii"),
+        "server_sig_fingerprint_sha384": fp,
+        "issued_at": int(issued_at),
+        "expires_at": int(expires_at),
+    }
+    sig = sig_sign(
+        server_priv,
+        _constellation_canonical_ascii(att),
+        domain_prefix=CONSTELLATION_LOCATOR_ATTESTATION_SIG_DOMAIN,
+    )
+    return {
+        "attestation": att,
+        "signature": base64.b64encode(sig).decode("ascii"),
+    }
+
+
+def _constellation_canonical_ascii(obj: Any) -> bytes:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+
+
+def _constellation_norm_url(raw: Any, field_name: str) -> str:
+    if not isinstance(raw, str):
+        raise ValueError(f"{field_name} must be a string")
+    cleaned = raw.strip().rstrip("/")
+    if not cleaned or not (cleaned.startswith("https://") or cleaned.startswith("http://")):
+        raise ValueError(f"{field_name} must be a valid http(s) URL")
+    return cleaned
+
+
+def _constellation_b64_exact(raw: Any, expected_len: int, field_name: str) -> bytes:
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"{field_name} must be a non-empty base64 string")
+    decoded = base64.b64decode(raw.strip(), validate=True)
+    if len(decoded) != expected_len:
+        raise ValueError(f"{field_name} must be {expected_len} bytes, got {len(decoded)}")
+    return decoded
+
+
+def verify_constellation_voucher(
+    envelope: dict[str, Any],
+    issuer_sig_pub: bytes,
+    *,
+    now: int,
+    max_clock_skew_seconds: int = 300,
+) -> dict[str, Any]:
+    """Verify a PQ-signed ConstellationVoucher envelope (matches SDK vectors)."""
+    if not isinstance(envelope, dict):
+        raise ValueError("Voucher envelope must be an object")
+    voucher = envelope.get("voucher")
+    sig_b64 = envelope.get("signature")
+    if not isinstance(voucher, dict):
+        raise ValueError("Voucher payload must be an object")
+    if voucher.get("v") != 1:
+        raise ValueError("Unsupported voucher version")
+    issuer_id = voucher.get("issuer_nexus_id")
+    if not isinstance(issuer_id, str) or not _CONSTELLATION_HEX96_RE.fullmatch(issuer_id):
+        raise ValueError("Invalid issuer_nexus_id")
+    if issuer_id != sig_fingerprint_sha384(issuer_sig_pub).hex():
+        raise ValueError("issuer_nexus_id does not match issuer public key")
+    _constellation_norm_url(voucher.get("issuer_nexus_url"), "issuer_nexus_url")
+    _constellation_norm_url(voucher.get("api_base_url"), "api_base_url")
+    domain = voucher.get("domain")
+    if not isinstance(domain, str) or not domain.strip():
+        raise ValueError("Voucher domain must be non-empty")
+    fp = voucher.get("server_sig_fingerprint_sha384")
+    if not isinstance(fp, str) or not _CONSTELLATION_HEX96_RE.fullmatch(fp):
+        raise ValueError("Invalid server_sig_fingerprint_sha384")
+    cid = voucher.get("community_id")
+    if cid is not None and (not isinstance(cid, str) or not _CONSTELLATION_HEX96_RE.fullmatch(cid)):
+        raise ValueError("Invalid community_id")
+    issued_at = voucher.get("issued_at")
+    expires_at = voucher.get("expires_at")
+    if not isinstance(issued_at, int) or isinstance(issued_at, bool):
+        raise ValueError("issued_at must be an integer")
+    if not isinstance(expires_at, int) or isinstance(expires_at, bool):
+        raise ValueError("expires_at must be an integer")
+    if expires_at <= issued_at or expires_at - issued_at > MAX_CONSTELLATION_VOUCHER_TTL_SECONDS:
+        raise ValueError("Invalid voucher TTL bounds")
+    if issued_at > now + max_clock_skew_seconds:
+        raise ValueError("Voucher issued_at is too far in the future")
+    if expires_at < now - max_clock_skew_seconds:
+        raise ValueError("Voucher has expired")
+    sig_bytes = _constellation_b64_exact(sig_b64, HYBRID_SIG_LEN, "voucher.signature")
+    if not sig_verify(
+        issuer_sig_pub,
+        _constellation_canonical_ascii(voucher),
+        sig_bytes,
+        domain_prefix=CONSTELLATION_VOUCHER_SIG_DOMAIN,
+    ):
+        raise ValueError("Invalid ConstellationVoucher hybrid signature")
+    return voucher
+
+
+def verify_constellation_mesh_roster(
+    envelope: dict[str, Any],
+    issuer_sig_pub: bytes,
+    *,
+    now: int,
+    max_clock_skew_seconds: int = 300,
+) -> dict[str, Any]:
+    """Verify a PQ-signed 1-hop ConstellationMeshRoster envelope."""
+    if not isinstance(envelope, dict):
+        raise ValueError("Roster envelope must be an object")
+    roster = envelope.get("roster")
+    sig_b64 = envelope.get("signature")
+    if not isinstance(roster, dict):
+        raise ValueError("Roster payload must be an object")
+    if roster.get("v") != 1:
+        raise ValueError("Unsupported roster version")
+    nexus_id = roster.get("nexus_id")
+    if not isinstance(nexus_id, str) or not _CONSTELLATION_HEX96_RE.fullmatch(nexus_id):
+        raise ValueError("Invalid roster nexus_id")
+    if nexus_id != sig_fingerprint_sha384(issuer_sig_pub).hex():
+        raise ValueError("Roster nexus_id does not match issuer key")
+    _constellation_norm_url(roster.get("nexus_url"), "roster.nexus_url")
+    issued_at = roster.get("issued_at")
+    expires_at = roster.get("expires_at")
+    if not isinstance(issued_at, int) or isinstance(issued_at, bool):
+        raise ValueError("roster.issued_at must be an integer")
+    if not isinstance(expires_at, int) or isinstance(expires_at, bool):
+        raise ValueError("roster.expires_at must be an integer")
+    if expires_at <= issued_at or expires_at - issued_at > MAX_MESH_ROSTER_TTL_SECONDS:
+        raise ValueError("Invalid roster TTL bounds")
+    if issued_at > now + max_clock_skew_seconds:
+        raise ValueError("Roster issued_at is too far in the future")
+    if expires_at < now - max_clock_skew_seconds:
+        raise ValueError("Roster has expired")
+    peers = roster.get("peers")
+    if not isinstance(peers, list) or len(peers) > MAX_MESH_ROSTER_PEERS:
+        raise ValueError("Invalid roster peers list")
+    seen: set[str] = set()
+    for p in peers:
+        if not isinstance(p, dict):
+            raise ValueError("Each roster peer must be an object")
+        pid = p.get("nexus_id")
+        if not isinstance(pid, str) or not _CONSTELLATION_HEX96_RE.fullmatch(pid):
+            raise ValueError("Invalid peer nexus_id in roster")
+        if pid == nexus_id or pid in seen:
+            raise ValueError("Duplicate or self-referencing peer in roster")
+        seen.add(pid)
+        _constellation_norm_url(p.get("url"), "peer.url")
+        pub_raw = _constellation_b64_exact(
+            p.get("nexus_sig_pub"), HYBRID_SIG_PUB_LEN, "peer.nexus_sig_pub"
+        )
+        if sig_fingerprint_sha384(pub_raw).hex() != pid:
+            raise ValueError("Roster peer nexus_id does not match peer pubkey")
+        if not isinstance(p.get("accept_failover"), bool):
+            raise ValueError("peer.accept_failover must be boolean")
+    sig_bytes = _constellation_b64_exact(sig_b64, HYBRID_SIG_LEN, "roster.signature")
+    if not sig_verify(
+        issuer_sig_pub,
+        _constellation_canonical_ascii(roster),
+        sig_bytes,
+        domain_prefix=CONSTELLATION_ROSTER_SIG_DOMAIN,
+    ):
+        raise ValueError("Invalid ConstellationMeshRoster hybrid signature")
+    return roster

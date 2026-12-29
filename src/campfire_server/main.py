@@ -167,7 +167,11 @@ class ServerInfoResponse(BaseModel):
     community_name: str
     home_domain: str = "campfire.local"
     federation_enabled: bool = True
-    dm_federation_policy: Literal["local_only", "peered_only", "open"] = "peered_only"
+    dm_federation_policy: Literal[
+        "local_only", "peered_only", "constellation", "open"
+    ] = "peered_only"
+    allow_contact_card_dms: bool = False
+    constellation_nexus_ids: list[str] = Field(default_factory=list)
     require_invite: bool
     max_stream_bitrate_kbps: int = 6000
     max_concurrent_streams: int = 4
@@ -450,6 +454,18 @@ async def run_maintenance_sweep(
                 break
 
     rooms_pruned = await room_state.prune_idle_rooms() if room_state is not None else 0
+    expired_dm_leases_deleted = 0
+    from campfire_server.db.models import FederatedDmLease
+
+    async with session_factory() as db:
+        lease_res = await db.execute(
+            delete(FederatedDmLease).where(
+                FederatedDmLease.expires_at.is_not(None),
+                FederatedDmLease.expires_at <= now,
+            )
+        )
+        expired_dm_leases_deleted = int(lease_res.rowcount or 0)
+        await db.commit()
     return {
         "sessions_deleted": sessions_deleted,
         "recovery_challenges_deleted": recovery_challenges_deleted,
@@ -460,6 +476,7 @@ async def run_maintenance_sweep(
         "directory_cards_deleted": directory_cards_deleted,
         "expired_sparks_deleted": expired_sparks_deleted,
         "expired_traces_deleted": expired_traces_deleted,
+        "expired_dm_leases_deleted": expired_dm_leases_deleted,
         "orphan_attachments_deleted": orphan_attachments_deleted,
         "rooms_pruned": rooms_pruned,
     }
@@ -662,6 +679,7 @@ def create_app(
         message_reaper_task: asyncio.Task[None] | None = None
         outbox_task: asyncio.Task[None] | None = None
         discovery_task: asyncio.Task[None] | None = None
+        constellation_task: asyncio.Task[None] | None = None
         dm_call_reaper_task: asyncio.Task[None] | None = None
         scale_cleanup_task: asyncio.Task[None] | None = None
 
@@ -765,13 +783,26 @@ def create_app(
                         continue
                     async with db_factory() as db_session:
                         s_cfg = await db_session.get(ServerSettings, 1)
+                        hub_urls: set[str] = set()
+                        if s_cfg is not None and s_cfg.nexus_url:
+                            from campfire_server.db.models import FederationConstellation
+
+                            rows = (
+                                await db_session.execute(select(FederationConstellation.nexus_url))
+                            ).scalars().all()
+                            hub_urls = {str(u).strip().rstrip("/").lower() for u in rows if u}
                     if s_cfg is None:
                         continue
                     if s_cfg.federation_enabled and s_cfg.discovery_gossip_enabled:
                         await sync_peer_directory_gossip(app.state, db_factory)
-                    if s_cfg.nexus_url and (
-                        (s_cfg.federation_enabled and s_cfg.nexus_list_publicly)
-                        or s_cfg.telemetry_opt_in
+                    legacy_url = (s_cfg.nexus_url or "").strip().rstrip("/").lower()
+                    if (
+                        legacy_url
+                        and legacy_url not in hub_urls
+                        and (
+                            (s_cfg.federation_enabled and s_cfg.nexus_list_publicly)
+                            or s_cfg.telemetry_opt_in
+                        )
                     ):
                         await checkin_to_nexus(app.state, db_factory)
                 except asyncio.CancelledError:
@@ -779,6 +810,27 @@ def create_app(
                 except Exception as exc:
                     logger.warning(
                         "discovery periodic task failed",
+                        extra={"error": type(exc).__name__},
+                    )
+
+        async def _constellation_sync_loop() -> None:
+            from campfire_server.federation.constellation import sync_constellation_hubs
+
+            first_tick = True
+            while True:
+                if not first_tick:
+                    await asyncio.sleep(300)
+                first_tick = False
+                try:
+                    db_factory = app.state.db_session_factory
+                    if db_factory is None:
+                        continue
+                    await sync_constellation_hubs(app.state, db_factory)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning(
+                        "constellation sync task failed",
                         extra={"error": type(exc).__name__},
                     )
 
@@ -883,6 +935,10 @@ def create_app(
                     _discovery_loop(),
                     name="campfire-discovery-sync",
                 )
+                constellation_task = asyncio.create_task(
+                    _constellation_sync_loop(),
+                    name="campfire-constellation-sync",
+                )
                 if cfg.scale_backend == "postgres":
                     scale_cleanup_task = asyncio.create_task(
                         _scale_cleanup_loop(),
@@ -908,6 +964,7 @@ def create_app(
                     message_reaper_task,
                     outbox_task,
                     discovery_task,
+                    constellation_task,
                     dm_call_reaper_task,
                     scale_cleanup_task,
                 ):
@@ -1031,13 +1088,20 @@ def create_app(
     @app.get("/api/v1/info", response_model=ServerInfoResponse, tags=["discovery"])
     async def get_server_info() -> ServerInfoResponse:
         server_cfg: ServerSettings | None = None
+        adv_nexus_ids: list[str] = []
         db_factory = getattr(app.state, "db_session_factory", None)
         if db_factory is not None:
             try:
                 async with db_factory() as db_session:
                     server_cfg = await db_session.get(ServerSettings, 1)
+                    from campfire_server.federation.constellation import (
+                        get_advertised_constellation_nexus_ids,
+                    )
+
+                    adv_nexus_ids = await get_advertised_constellation_nexus_ids(db_session)
             except (SQLAlchemyError, OSError):
                 server_cfg = None
+                adv_nexus_ids = []
 
         caps = list(cfg.capabilities)
         for cap in (
@@ -1137,6 +1201,10 @@ def create_app(
             dm_federation_policy=(
                 server_cfg.dm_federation_policy if server_cfg is not None else "peered_only"
             ),  # type: ignore[arg-type]
+            allow_contact_card_dms=(
+                bool(server_cfg.allow_contact_card_dms) if server_cfg is not None else False
+            ),
+            constellation_nexus_ids=adv_nexus_ids,
             require_invite=server_cfg.require_invite if server_cfg else cfg.require_invite,
             max_stream_bitrate_kbps=server_cfg.max_stream_bitrate_kbps if server_cfg else 6000,
             max_concurrent_streams=server_cfg.max_concurrent_streams if server_cfg else 4,

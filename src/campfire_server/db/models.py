@@ -53,7 +53,7 @@ class ServerSettings(Base):
     __table_args__ = (
         CheckConstraint("id = 1", name="singleton_id"),
         CheckConstraint(
-            "dm_federation_policy IN ('local_only','peered_only','open')",
+            "dm_federation_policy IN ('local_only','peered_only','constellation','open')",
             name="dm_federation_policy_valid",
         ),
     )
@@ -122,6 +122,10 @@ class ServerSettings(Base):
         default="peered_only",
         server_default=text("'peered_only'"),
     )
+    # Phase 19: zero-supernode PQ Contact Card pair-scoped DM lease opt-in (default-off)
+    allow_contact_card_dms: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
     # Phase 15: Immortal Communities M-of-N quorum root metadata
     community_id: Mapped[str | None] = mapped_column(String(96), nullable=True, index=True)
     quorum_threshold: Mapped[int | None] = mapped_column(Integer, nullable=True)
@@ -174,7 +178,8 @@ class User(Base):
         CheckConstraint("username = lower(username)", name="username_lowercase"),
         CheckConstraint(
             "inbound_reachability IN "
-            "('friends_only','peered_servers','message_requests','contact_card_only')",
+            "('friends_only','peered_servers','constellation_servers','message_requests',"
+            "'contact_card_only')",
             name="inbound_reachability_valid",
         ),
         Index(
@@ -2100,4 +2105,81 @@ class WsPubsubOverflow(Base):
     origin_worker_id: Mapped[str] = mapped_column(String(64), nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+
+
+class FederationConstellation(Base):
+    """Phase 19 configured Nexus Constellation hub (max 5 per server, 3-way opt-in)."""
+
+    __tablename__ = "federation_constellations"
+    __table_args__ = (
+        UniqueConstraint("nexus_url", name="uq_federation_constellations_nexus_url"),
+        Index("ix_federation_constellations_nexus_id", "nexus_id"),
+    )
+
+    id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
+    nexus_url: Mapped[str] = mapped_column(String(512), nullable=False)
+    nexus_id: Mapped[str | None] = mapped_column(String(96), nullable=True)
+    pinned_nexus_sig_pub: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    endorsed_mesh_peers_json: Mapped[list[dict[str, Any]]] = mapped_column(
+        _JSONB, nullable=False, default=list, server_default=text("'[]'")
+    )
+    active_failover_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    active_failover_nexus_id: Mapped[str | None] = mapped_column(String(96), nullable=True)
+    send_telemetry: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    list_publicly: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    enable_constellation_dms: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    cached_voucher_json: Mapped[dict[str, Any] | None] = mapped_column(_JSONB, nullable=True)
+    voucher_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_synced_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_error: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=_utcnow,
+        onupdate=_utcnow,
+        server_default=func.now(),
+    )
+
+
+class FederatedDmLease(Base):
+    """Phase 19 user-pair-scoped DM authorization lease from PQ Contact Card intro."""
+
+    __tablename__ = "federated_dm_leases"
+    __table_args__ = (
+        UniqueConstraint(
+            "local_user_id",
+            "peer_handle",
+            name="uq_federated_dm_leases_user_peer",
+        ),
+        Index("ix_federated_dm_leases_peer_domain", "peer_domain"),
+    )
+
+    id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
+    local_user_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    peer_handle: Mapped[str] = mapped_column(String(320), nullable=False)
+    peer_domain: Mapped[str] = mapped_column(String(253), nullable=False)
+    source: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="contact_card", server_default=text("'contact_card'")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
+    )
+    expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
     )

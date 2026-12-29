@@ -8,17 +8,30 @@ and relayed purely ephemerally (never persisted to DB).
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import contextlib
 import hashlib
 import hmac
 import json
 import logging
+import secrets
 import time
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
+from urllib.parse import urlsplit, urlunsplit
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import (
+    APIRouter,
+    Depends,
+    HTTPException,
+    Request,
+    WebSocket,
+    WebSocketDisconnect,
+    status,
+)
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import and_, delete, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -72,6 +85,10 @@ from campfire_server.security.deps import (
     get_db,
 )
 from campfire_server.security.rate_limit import check_rate_limit
+from campfire_server.security.ssrf import (
+    SsrfValidationError,
+    validate_and_resolve_federation_url,
+)
 from campfire_server.security.tokens import b64_encode, decode_b64_bytes
 from campfire_server.ws_hub import AppWsHub
 
@@ -90,6 +107,8 @@ P2pSignalType = Literal[
 ]
 _MIN_P2P_CIPHERTEXT_BYTES = AES256GCM_TAG_LEN  # 16 B
 _MAX_P2P_CIPHERTEXT_BYTES = 32 * 1024  # 32 KiB
+_CALL_WS_RELAY_TTL_SECONDS = 60.0
+_CALL_WS_RELAY_MAX_ENTRIES = 256
 
 
 class DmCallStatePublic(BaseModel):
@@ -122,11 +141,25 @@ class DmCallAcceptRequest(BaseModel):
     call_id: UUID
 
 
+class IceServerEntry(BaseModel):
+    urls: list[str]
+    username: str | None = None
+    credential: str | None = None
+
+
+class IceServersResponse(BaseModel):
+    ice_servers: list[IceServerEntry]
+
+
 class FederatedCallJoinInfo(BaseModel):
     host_domain: str
     host_api_base_url: str
-    passport: str
+    passport: str = ""
     dm_id: UUID
+    relay_only: bool = False
+    proxied_join: dict[str, Any] | None = None
+    relay_ice_servers: list[IceServerEntry] = Field(default_factory=list)
+    proxied_ws_path: str | None = None
 
 
 class DmCallAcceptResponse(BaseModel):
@@ -172,14 +205,170 @@ class DmP2pSignalResponse(BaseModel):
     relayed: Literal["local", "federated"]
 
 
-class IceServerEntry(BaseModel):
-    urls: list[str]
-    username: str | None = None
-    credential: str | None = None
+def _build_turn_only_ice_servers(cfg: Settings, user_id: UUID) -> list[IceServerEntry]:
+    """Mint TURN/TURNS-only coturn HMAC-SHA1 ICE entries; empty if TURN is unconfigured."""
+    raw_turn_urls = _split_csv_urls(cfg.p2p_turn_urls)
+    turn_urls = [u for u in raw_turn_urls if u.lower().startswith(("turn:", "turns:"))]
+    turn_secret = cfg.p2p_turn_secret.get_secret_value().strip()
+    if not turn_urls or not turn_secret:
+        return []
+    exp = int(time.time()) + int(cfg.p2p_turn_ttl_seconds)
+    username = f"{exp}:{user_id}"
+    mac = hmac.new(
+        turn_secret.encode("utf-8"),
+        username.encode("utf-8"),
+        hashlib.sha1,
+    ).digest()
+    credential = base64.b64encode(mac).decode("ascii")
+    return [IceServerEntry(urls=turn_urls, username=username, credential=credential)]
 
 
-class IceServersResponse(BaseModel):
-    ice_servers: list[IceServerEntry]
+def _validate_remote_livekit_ws_url(
+    raw_url: str,
+    *,
+    allowlist: tuple[str, ...],
+    resolve_dns: bool = False,
+) -> tuple[str, tuple[str, ...]]:
+    """Validate a remote LiveKit ``wss://`` (or allowlisted ``ws://``) URL via SSRF guard."""
+    cleaned = (raw_url or "").strip()
+    if not cleaned:
+        raise SsrfValidationError("Remote LiveKit URL cannot be empty")
+    parsed = urlsplit(cleaned)
+    ws_scheme = parsed.scheme.lower()
+    if ws_scheme not in ("ws", "wss"):
+        raise SsrfValidationError("Remote LiveKit URL must use wss:// (or allowlisted ws://)")
+    http_scheme = "https" if ws_scheme == "wss" else "http"
+    mapped = urlunsplit((http_scheme, parsed.netloc, parsed.path, parsed.query, parsed.fragment))
+    norm_http, resolved_ips = validate_and_resolve_federation_url(
+        mapped,
+        allowlist=allowlist,
+        resolve_dns=resolve_dns,
+    )
+    norm_parsed = urlsplit(norm_http)
+    norm_ws = urlunsplit(
+        (ws_scheme, norm_parsed.netloc, norm_parsed.path.rstrip("/"), "", "")
+    )
+    return norm_ws, resolved_ips
+
+
+def _build_safe_relay_target_url(base_ws_url: str, subpath: str, query: str) -> str:
+    """Safely join LiveKit WS ``subpath`` and ``query`` without changing origin."""
+    raw_sub = (subpath or "").lstrip("/")
+    if (
+        "\\" in raw_sub
+        or ".." in raw_sub.split("/")
+        or "@" in raw_sub
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_sub)
+    ):
+        raise ValueError("Invalid WebSocket relay subpath")
+    if query and any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in query):
+        raise ValueError("Invalid WebSocket relay query")
+    base = urlsplit(base_ws_url)
+    base_path = base.path.rstrip("/")
+    joined_path = f"{base_path}/{raw_sub}" if raw_sub else (base_path or "/")
+    target = urlunsplit((base.scheme, base.netloc, joined_path, query, ""))
+    check = urlsplit(target)
+    if (
+        check.scheme.lower() != base.scheme.lower()
+        or (check.hostname or "").lower() != (base.hostname or "").lower()
+        or check.port != base.port
+    ):
+        raise ValueError("WebSocket relay origin mismatch")
+    return target
+
+
+@dataclass
+class CallWsRelayEntry:
+    relay_id: str
+    dm_id: UUID
+    call_id: UUID
+    user_id: UUID
+    remote_ws_url: str
+    host_domain: str
+    expires_at: float
+    used: bool = False
+    active_sockets: set[Any] = field(default_factory=set)
+
+
+class CallWsRelayRegistry:
+    """In-memory single-use LiveKit WS relay tickets for non-peered federated 1:1 DM calls."""
+
+    def __init__(
+        self,
+        *,
+        ttl_seconds: float = _CALL_WS_RELAY_TTL_SECONDS,
+        max_entries: int = _CALL_WS_RELAY_MAX_ENTRIES,
+    ) -> None:
+        self._ttl_seconds = ttl_seconds
+        self._max_entries = max_entries
+        self._entries: dict[str, CallWsRelayEntry] = {}
+
+    def _prune_expired(self, now: float) -> None:
+        expired = [
+            rid
+            for rid, entry in self._entries.items()
+            if entry.expires_at <= now and not entry.active_sockets
+        ]
+        for rid in expired:
+            self._entries.pop(rid, None)
+
+    def register(
+        self,
+        *,
+        dm_id: UUID,
+        call_id: UUID,
+        user_id: UUID,
+        remote_ws_url: str,
+        host_domain: str,
+    ) -> CallWsRelayEntry:
+        now = time.monotonic()
+        self._prune_expired(now)
+        if len(self._entries) >= self._max_entries:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="WebSocket relay capacity reached",
+            )
+        relay_id = secrets.token_urlsafe(32)
+        entry = CallWsRelayEntry(
+            relay_id=relay_id,
+            dm_id=dm_id,
+            call_id=call_id,
+            user_id=user_id,
+            remote_ws_url=remote_ws_url,
+            host_domain=host_domain,
+            expires_at=now + self._ttl_seconds,
+        )
+        self._entries[relay_id] = entry
+        return entry
+
+    def claim(self, relay_id: str, dm_id: UUID) -> CallWsRelayEntry | None:
+        now = time.monotonic()
+        entry = self._entries.get(relay_id)
+        if entry is None:
+            return None
+        if entry.dm_id != dm_id or entry.used or entry.expires_at <= now:
+            if entry.expires_at <= now and not entry.active_sockets:
+                self._entries.pop(relay_id, None)
+            return None
+        entry.used = True
+        return entry
+
+    def discard(self, relay_id: str) -> None:
+        self._entries.pop(relay_id, None)
+
+    def purge_dm(self, dm_id: UUID) -> list[CallWsRelayEntry]:
+        removed: list[CallWsRelayEntry] = []
+        for rid in [k for k, v in self._entries.items() if v.dm_id == dm_id]:
+            removed.append(self._entries.pop(rid))
+        return removed
+
+
+def get_call_ws_relay_registry(app_state: Any) -> CallWsRelayRegistry:
+    reg = getattr(app_state, "call_ws_relays", None)
+    if reg is None:
+        reg = CallWsRelayRegistry()
+        app_state.call_ws_relays = reg
+    return reg
 
 
 def _public_api_base(cfg: Settings) -> str:
@@ -347,7 +536,14 @@ async def cleanup_ended_dm_call(
     actor_id: UUID | None = None,
     notify_remote: bool = False,
 ) -> None:
-    """Revoke guest grants, evict LiveKit + room_state, emit WS end events & optional S2S."""
+    """Revoke guest grants, close WS relays, evict LiveKit + emit WS end events & optional S2S."""
+    relay_reg: CallWsRelayRegistry | None = getattr(app_state, "call_ws_relays", None)
+    if relay_reg is not None:
+        for entry in relay_reg.purge_dm(call.dm_id):
+            for sock in list(entry.active_sockets):
+                with contextlib.suppress(Exception):
+                    await sock.close(code=1000)
+            entry.active_sockets.clear()
     ws_hub: AppWsHub | None = getattr(app_state, "ws_hub", None)
     evict_ids = set(call.accepted_user_ids) | set(call.ringing_user_ids) | set(local_user_ids)
     await evict_users_from_dm_room(app_state, call.dm_id, evict_ids)
@@ -480,17 +676,23 @@ async def ring_dm_call(
         remote_domain = remote_peer.home_domain.strip().lower()
         remote_username = effective_username(remote_peer).lower()
         remote_uid = remote_peer.id
-        allowed, deny_reason = await check_dm_domain_allowed(db, remote_domain)
+        allowed, deny_reason = await check_dm_domain_allowed(
+            db,
+            remote_domain,
+            local_user_id=auth.user.id,
+            peer_handle=format_user_handle(remote_peer),
+        )
         if not allowed:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=deny_reason or "federation_denied",
             )
         peer = await db.get(FederatedPeer, remote_domain)
-        if peer is None or peer.status != "peered":
+        is_peered = peer is not None and peer.status == "peered"
+        if not is_peered and not _build_turn_only_ice_servers(cfg, auth.user.id):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail="Federated DM calls require an active peered server",
+                detail="relayed_calls_require_turn_relay",
             )
         now = datetime.now(UTC)
         existing_grant = await db.get(FederatedGuestGrant, (remote_peer.id, dm_id))
@@ -670,6 +872,9 @@ async def accept_dm_call(
 
     federated_join: FederatedCallJoinInfo | None = None
     is_remote_hosted = current.is_federated and current.host_domain != local_domain
+    is_relayed_call = False
+    relay_ice_servers: list[IceServerEntry] = []
+    proxy_join_body: dict[str, Any] | None = None
     remote_target_domain = ""
     remote_to_username = ""
     if is_remote_hosted:
@@ -679,38 +884,68 @@ async def accept_dm_call(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="federation_disabled",
             )
-        allowed, deny_reason = await check_dm_domain_allowed(db, current.host_domain)
+        allowed, deny_reason = await check_dm_domain_allowed(
+            db,
+            current.host_domain,
+            local_user_id=auth.user.id,
+            peer_handle=format_user_handle(other_remote) if other_remote is not None else None,
+        )
         if not allowed:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=deny_reason or "federation_denied",
             )
+        peer = await db.get(FederatedPeer, current.host_domain)
+        is_peered = peer is not None and peer.status == "peered"
         device_key = await require_active_device(db, auth.user.id, auth.device_id)
         remote_target_domain = current.host_domain
         if other_remote is not None:
             remote_to_username = effective_username(other_remote).lower()
-        passport_token, _iat, _exp, _jti = await mint_guest_passport(
-            server_sig_priv=request.app.state.server_identity.private_key,
-            server_sig_fp_hex=request.app.state.server_sig_fingerprint_sha384,
-            iss=local_domain,
-            aud=current.host_domain,
-            sub=auth.user.id,
-            username=auth.user.username,
-            display_name=auth.user.display_name,
-            device_id=device_key.device_id,
-            ik_sig_pub=device_key.ik_sig_pub,
-            dk_kem_pub=device_key.dk_kem_pub,
-            device_self_sig=device_key.device_self_sig,
-            fingerprint_sha384=device_key.fingerprint_sha384,
-            ttl_seconds=PASSPORT_MAX_TTL_SECONDS,
-            channel_id=dm_id,
-        )
-        federated_join = FederatedCallJoinInfo(
-            host_domain=current.host_domain,
-            host_api_base_url=current.host_api_base_url,
-            passport=passport_token,
-            dm_id=dm_id,
-        )
+        if is_peered:
+            passport_token, _iat, _exp, _jti = await mint_guest_passport(
+                server_sig_priv=request.app.state.server_identity.private_key,
+                server_sig_fp_hex=request.app.state.server_sig_fingerprint_sha384,
+                iss=local_domain,
+                aud=current.host_domain,
+                sub=auth.user.id,
+                username=auth.user.username,
+                display_name=auth.user.display_name,
+                device_id=device_key.device_id,
+                ik_sig_pub=device_key.ik_sig_pub,
+                dk_kem_pub=device_key.dk_kem_pub,
+                device_self_sig=device_key.device_self_sig,
+                fingerprint_sha384=device_key.fingerprint_sha384,
+                ttl_seconds=PASSPORT_MAX_TTL_SECONDS,
+                channel_id=dm_id,
+            )
+            federated_join = FederatedCallJoinInfo(
+                host_domain=current.host_domain,
+                host_api_base_url=current.host_api_base_url,
+                passport=passport_token,
+                dm_id=dm_id,
+            )
+        else:
+            relay_ice_servers = _build_turn_only_ice_servers(cfg, auth.user.id)
+            if not relay_ice_servers:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="relayed_calls_require_turn_relay",
+                )
+            is_relayed_call = True
+            proxy_join_body = {
+                "dm_id": str(dm_id),
+                "call_id": str(current.call_id),
+                "from_handle": caller_handle,
+                "to_username": remote_to_username,
+                "user_id": str(auth.user.id),
+                "username": auth.user.username,
+                "display_name": auth.user.display_name,
+                "device_id": str(device_key.device_id),
+                "ik_sig_pub": b64_encode(device_key.ik_sig_pub),
+                "dk_kem_pub": b64_encode(device_key.dk_kem_pub),
+                "device_self_sig": b64_encode(device_key.device_self_sig),
+                "fingerprint_sha384": device_key.fingerprint_sha384,
+            }
     elif current.is_federated and other_remote is not None:
         remote_target_domain = other_remote.home_domain.strip().lower()
         remote_to_username = effective_username(other_remote).lower()
@@ -776,6 +1011,83 @@ async def accept_dm_call(
             raise HTTPException(
                 status_code=s2s_error_status,
                 detail=s2s_error_detail,
+            )
+
+        if is_relayed_call and proxy_join_body is not None:
+            try:
+                async with session_factory() as s2s_db:
+                    proxy_bytes = json.dumps(proxy_join_body, separators=(",", ":")).encode("utf-8")
+                    proxy_resp = await signed_s2s_call(
+                        request.app.state,
+                        s2s_db,
+                        target_domain=remote_target_domain,
+                        method="POST",
+                        endpoint_path="/api/v1/federation/dm/call/join-proxy",
+                        body_bytes=proxy_bytes,
+                    )
+                if not (200 <= proxy_resp.status_code < 300):
+                    err_code = (
+                        proxy_resp.status_code
+                        if proxy_resp.status_code in (403, 404, 409)
+                        else status.HTTP_502_BAD_GATEWAY
+                    )
+                    raise HTTPException(
+                        status_code=err_code,
+                        detail=(
+                            "Remote host rejected proxied call join "
+                            f"(HTTP {proxy_resp.status_code})"
+                        ),
+                    )
+                remote_join = json.loads(proxy_resp.content.decode("utf-8"))
+                remote_lk_url = str(remote_join.get("livekit_url") or "").strip()
+                norm_remote_lk, _ = _validate_remote_livekit_ws_url(
+                    remote_lk_url,
+                    allowlist=cfg.federation_allowlist_hosts,
+                    resolve_dns=False,
+                )
+                if not str(remote_join.get("token") or "").strip():
+                    raise ValueError("Missing LiveKit token from remote join-proxy")
+            except HTTPException:
+                await dm_calls.revert_accept(dm_id, auth.user.id, prev=prev_call)
+                raise
+            except (SsrfValidationError, ValueError, json.JSONDecodeError) as exc:
+                await dm_calls.revert_accept(dm_id, auth.user.id, prev=prev_call)
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail=f"Invalid remote join-proxy response: {exc}",
+                ) from exc
+            except Exception as exc:
+                await dm_calls.revert_accept(dm_id, auth.user.id, prev=prev_call)
+                raise HTTPException(
+                    status_code=status.HTTP_502_BAD_GATEWAY,
+                    detail=f"Failed contacting remote join-proxy: {type(exc).__name__}",
+                ) from exc
+
+            relay_entry = get_call_ws_relay_registry(request.app.state).register(
+                dm_id=dm_id,
+                call_id=call.call_id,
+                user_id=auth.user.id,
+                remote_ws_url=norm_remote_lk,
+                host_domain=current.host_domain,
+            )
+            proxied_ws_path = f"/api/v1/dms/{dm_id}/call/ws-relay/{relay_entry.relay_id}"
+            relay_ice_dicts = [e.model_dump() for e in relay_ice_servers]
+            sanitized_join = {
+                **remote_join,
+                "livekit_url": "",
+                "relay_only": True,
+                "relay_ice_servers": relay_ice_dicts,
+                "proxied_ws_path": proxied_ws_path,
+            }
+            federated_join = FederatedCallJoinInfo(
+                host_domain=current.host_domain,
+                host_api_base_url=current.host_api_base_url,
+                passport="",
+                dm_id=dm_id,
+                relay_only=True,
+                proxied_join=sanitized_join,
+                relay_ice_servers=relay_ice_servers,
+                proxied_ws_path=proxied_ws_path,
             )
 
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
@@ -1059,7 +1371,12 @@ async def relay_p2p_signal(
     if target_user.is_remote:
         remote_domain = target_user.home_domain.strip().lower()
         remote_username = effective_username(target_user).lower()
-        allowed, deny_reason = await check_dm_domain_allowed(db, remote_domain)
+        allowed, deny_reason = await check_dm_domain_allowed(
+            db,
+            remote_domain,
+            local_user_id=auth.user.id,
+            peer_handle=format_user_handle(target_user),
+        )
         if not allowed:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -1158,3 +1475,121 @@ async def get_p2p_ice_servers(
             )
         )
     return IceServersResponse(ice_servers=servers)
+
+
+# ---------------------------------------------------------------------------
+# Zero-IP-Disclosure Home-Server LiveKit WebSocket Relay
+# ---------------------------------------------------------------------------
+
+
+async def _handle_call_ws_relay(
+    websocket: WebSocket,
+    dm_id: UUID,
+    relay_id: str,
+    subpath: str = "",
+) -> None:
+    cfg: Settings = websocket.app.state.settings
+    relay_reg = get_call_ws_relay_registry(websocket.app.state)
+    entry = relay_reg.claim(relay_id, dm_id)
+    if entry is None:
+        await websocket.close(code=4401)
+        return
+
+    dm_calls = get_dm_calls_manager(websocket.app.state)
+    active_call = dm_calls.get_call(dm_id)
+    if active_call is None or active_call.call_id != entry.call_id:
+        relay_reg.discard(relay_id)
+        await websocket.close(code=4404)
+        return
+
+    connector = getattr(websocket.app.state, "ws_relay_connector", None)
+    try:
+        norm_base, _ = _validate_remote_livekit_ws_url(
+            entry.remote_ws_url,
+            allowlist=cfg.federation_allowlist_hosts,
+            resolve_dns=connector is None,
+        )
+        target_url = _build_safe_relay_target_url(
+            norm_base, subpath, websocket.url.query or ""
+        )
+    except (SsrfValidationError, ValueError):
+        relay_reg.discard(relay_id)
+        await websocket.close(code=4403)
+        return
+
+    await websocket.accept()
+    entry.active_sockets.add(websocket)
+    upstream: Any = None
+    try:
+        if connector is not None:
+            upstream = await connector(target_url)
+        else:
+            import websockets
+
+            upstream = await websockets.connect(
+                target_url,
+                open_timeout=10,
+                max_size=2 * 1024 * 1024,
+            )
+        entry.active_sockets.add(upstream)
+
+        async def _client_to_upstream() -> None:
+            while True:
+                msg = await websocket.receive()
+                if msg.get("type") == "websocket.disconnect":
+                    return
+                if "text" in msg and msg["text"] is not None:
+                    await upstream.send(msg["text"])
+                elif "bytes" in msg and msg["bytes"] is not None:
+                    await upstream.send(msg["bytes"])
+
+        async def _upstream_to_client() -> None:
+            async for data in upstream:
+                if isinstance(data, bytes):
+                    await websocket.send_bytes(data)
+                else:
+                    await websocket.send_text(str(data))
+
+        t1 = asyncio.create_task(_client_to_upstream())
+        t2 = asyncio.create_task(_upstream_to_client())
+        done, pending = await asyncio.wait({t1, t2}, return_when=asyncio.FIRST_COMPLETED)
+        for task in pending:
+            task.cancel()
+        for task in pending:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+        for task in done:
+            with contextlib.suppress(WebSocketDisconnect, Exception):
+                task.result()
+    except (WebSocketDisconnect, Exception):
+        logger.debug("call WS relay session closed", extra={"dm_id": str(dm_id)})
+    finally:
+        entry.active_sockets.discard(websocket)
+        if upstream is not None:
+            entry.active_sockets.discard(upstream)
+            with contextlib.suppress(Exception):
+                await upstream.close()
+        with contextlib.suppress(Exception):
+            await websocket.close()
+        relay_reg.discard(relay_id)
+
+
+@router.websocket("/dms/{dm_id}/call/ws-relay/{relay_id}")
+async def call_ws_relay_root(
+    websocket: WebSocket,
+    dm_id: UUID,
+    relay_id: str,
+) -> None:
+    """Single-use home-server WebSocket relay for non-peered federated 1:1 DM calls."""
+    await _handle_call_ws_relay(websocket, dm_id, relay_id, subpath="")
+
+
+@router.websocket("/dms/{dm_id}/call/ws-relay/{relay_id}/{subpath:path}")
+async def call_ws_relay_subpath(
+    websocket: WebSocket,
+    dm_id: UUID,
+    relay_id: str,
+    subpath: str,
+) -> None:
+    """Single-use home-server WebSocket relay forwarding LiveKit signaling subpaths."""
+    await _handle_call_ws_relay(websocket, dm_id, relay_id, subpath=subpath)

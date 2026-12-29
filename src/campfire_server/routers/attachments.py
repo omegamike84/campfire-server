@@ -34,6 +34,7 @@ from campfire_server.db.models import (
     Message,
     ServerSettings,
     User,
+    format_user_handle,
 )
 from campfire_server.federation.service import (
     check_dm_domain_allowed,
@@ -720,7 +721,18 @@ async def download_attachment(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="federation_disabled",
             )
-        allowed, deny_reason = await check_dm_domain_allowed(db, origin_domain)
+        uploader_user = await db.get(User, row.uploader_id) if row.uploader_id else None
+        peer_handle_opt = (
+            format_user_handle(uploader_user)
+            if uploader_user and uploader_user.is_remote
+            else None
+        )
+        allowed, deny_reason = await check_dm_domain_allowed(
+            db,
+            origin_domain,
+            local_user_id=auth.user.id if channel.type == "dm" else None,
+            peer_handle=peer_handle_opt if channel.type == "dm" else None,
+        )
         if not allowed:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -846,7 +858,18 @@ async def download_attachment_preview(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="federation_disabled",
             )
-        allowed, deny_reason = await check_dm_domain_allowed(db, origin_domain)
+        uploader_user = await db.get(User, row.uploader_id) if row.uploader_id else None
+        peer_handle_opt = (
+            format_user_handle(uploader_user)
+            if uploader_user and uploader_user.is_remote
+            else None
+        )
+        allowed, deny_reason = await check_dm_domain_allowed(
+            db,
+            origin_domain,
+            local_user_id=auth.user.id if channel.type == "dm" else None,
+            peer_handle=peer_handle_opt if channel.type == "dm" else None,
+        )
         if not allowed:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,

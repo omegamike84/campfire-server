@@ -154,6 +154,8 @@ class JoinChannelResponse(BaseModel):
     reservation_expires_in_seconds: int
     current_key_epoch: int
     room_snapshot: dict[str, Any]
+    relay_only: bool = False
+    relay_ice_servers: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class LeaveChannelResponse(BaseModel):
@@ -651,6 +653,40 @@ async def join_channel(
     device_key = await require_active_device(db, auth.user.id, auth.device_id)
     is_guest = bool(auth.role == "guest" or auth.user.is_remote)
     home_domain = auth.user.home_domain.strip().lower()
+    relay_only = False
+    relay_ice_servers: list[dict[str, Any]] = []
+    if is_dm_call and not is_guest and active_call is not None and active_call.is_federated:
+        cfg_dm: Settings = request.app.state.settings
+        local_dom = cfg_dm.home_domain.strip().lower()
+        if active_call.host_domain and active_call.host_domain != local_dom:
+            remote_dom = active_call.host_domain.strip().lower()
+        else:
+            dm_remote_rows = (
+                await db.execute(
+                    select(User.home_domain)
+                    .join(DmParticipant, DmParticipant.user_id == User.id)
+                    .where(
+                        DmParticipant.dm_thread_id == channel.id,
+                        User.is_remote.is_(True),
+                        User.id != auth.user.id,
+                    )
+                    .limit(1)
+                )
+            ).scalars().all()
+            remote_dom = dm_remote_rows[0].strip().lower() if dm_remote_rows else ""
+        if remote_dom:
+            peer_dm = await db.get(FederatedPeer, remote_dom)
+            if peer_dm is None or peer_dm.status != "peered":
+                from campfire_server.routers.dm_calls import _build_turn_only_ice_servers
+
+                turn_entries = _build_turn_only_ice_servers(cfg_dm, auth.user.id)
+                if not turn_entries:
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="relayed_calls_require_turn_relay",
+                    )
+                relay_only = True
+                relay_ice_servers = [entry.model_dump() for entry in turn_entries]
     guest_allow_stream = False
     peer_max_guests: int | None = None
     peer_guest_uuid_set: set[str] = set()
@@ -921,6 +957,8 @@ async def join_channel(
         reservation_expires_in_seconds=int(DEFAULT_RESERVATION_TTL_S),
         current_key_epoch=current_key_epoch,
         room_snapshot=snapshot,
+        relay_only=relay_only,
+        relay_ice_servers=relay_ice_servers,
     )
 
 

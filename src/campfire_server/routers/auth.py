@@ -101,6 +101,7 @@ from campfire_server.security.tokens import (
     b64_encode,
     build_device_self_sig_message,
     compute_dummy_auth_salt,
+    compute_dummy_recovery_salt,
     create_access_token,
     decode_b64_bytes,
     ensure_utc,
@@ -169,6 +170,17 @@ class LoginChallengeRequest(BaseModel):
 
 class LoginChallengeResponse(BaseModel):
     auth_salt: str
+    kdf_params_json: dict[str, object]
+
+
+class RecoveryParamsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    username: Annotated[str, Field(min_length=1, max_length=64)]
+
+
+class RecoveryParamsResponse(BaseModel):
+    recovery_salt: str
     kdf_params_json: dict[str, object]
 
 
@@ -937,6 +949,50 @@ async def login_challenge(
     dummy_salt = compute_dummy_auth_salt(settings.secret_key_bytes, username_lower)
     return LoginChallengeResponse(
         auth_salt=b64_encode(dummy_salt),
+        kdf_params_json=dict(DEFAULT_KDF_PARAMS),
+    )
+
+
+@router.post("/recovery/params", response_model=RecoveryParamsResponse)
+async def recovery_params(
+    payload: RecoveryParamsRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> RecoveryParamsResponse:
+    check_rate_limit(request, "auth_recovery_params", limit=30, window_seconds=60)
+    settings: Settings = request.app.state.settings
+    username_lower = payload.username.strip().lower()
+
+    row = (
+        await db.execute(
+            select(User, UserKeyBackup)
+            .outerjoin(UserKeyBackup, UserKeyBackup.user_id == User.id)
+            .where(User.username == username_lower)
+        )
+    ).first()
+    # Always compute dummy salt to equalize latency across existing and unknown accounts.
+    dummy_salt = compute_dummy_recovery_salt(settings.secret_key_bytes, username_lower)
+    if row is not None:
+        user, backup = row
+        salt_bytes = bytes(user.recovery_salt) if user.recovery_salt else b""
+        if (
+            user.status == "active"
+            and not user.is_remote
+            and not user.is_banned
+            and not user.is_bot
+            and salt_bytes
+            and any(b != 0 for b in salt_bytes)
+        ):
+            kdf_params = (
+                dict(backup.kdf_params_json) if backup is not None else dict(DEFAULT_KDF_PARAMS)
+            )
+            return RecoveryParamsResponse(
+                recovery_salt=b64_encode(salt_bytes),
+                kdf_params_json=kdf_params,
+            )
+
+    return RecoveryParamsResponse(
+        recovery_salt=b64_encode(dummy_salt),
         kdf_params_json=dict(DEFAULT_KDF_PARAMS),
     )
 
