@@ -963,21 +963,26 @@ async def recovery_params(
     settings: Settings = request.app.state.settings
     username_lower = payload.username.strip().lower()
 
-    user = (
-        await db.execute(select(User).where(User.username == username_lower))
-    ).scalar_one_or_none()
-    if user is not None and user.status == "active" and not user.is_remote and user.recovery_salt:
-        backup = await db.get(UserKeyBackup, user.id)
-        kdf_params = (
-            dict(backup.kdf_params_json) if backup is not None else dict(DEFAULT_KDF_PARAMS)
+    row = (
+        await db.execute(
+            select(User, UserKeyBackup)
+            .outerjoin(UserKeyBackup, UserKeyBackup.user_id == User.id)
+            .where(User.username == username_lower)
         )
-        return RecoveryParamsResponse(
-            recovery_salt=b64_encode(user.recovery_salt),
-            kdf_params_json=kdf_params,
-        )
-
-    # Deterministic dummy salt (dedicated purpose) prevents account enumeration.
+    ).first()
+    # Always compute dummy salt to equalize latency across existing and unknown accounts.
     dummy_salt = compute_dummy_recovery_salt(settings.secret_key_bytes, username_lower)
+    if row is not None:
+        user, backup = row
+        if user.status == "active" and not user.is_remote and user.recovery_salt:
+            kdf_params = (
+                dict(backup.kdf_params_json) if backup is not None else dict(DEFAULT_KDF_PARAMS)
+            )
+            return RecoveryParamsResponse(
+                recovery_salt=b64_encode(user.recovery_salt),
+                kdf_params_json=kdf_params,
+            )
+
     return RecoveryParamsResponse(
         recovery_salt=b64_encode(dummy_salt),
         kdf_params_json=dict(DEFAULT_KDF_PARAMS),
