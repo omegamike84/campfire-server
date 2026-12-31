@@ -624,7 +624,7 @@ async def get_dm_call(
     ensure_not_guest(auth, "Guests cannot access DM calls")
     await _load_dm_context(db, dm_id, auth.user.id)
     dm_calls = get_dm_calls_manager(request.app.state)
-    call = dm_calls.get_call(dm_id)
+    call = await dm_calls.aget_call(dm_id)
     return _to_state_public(call) if call is not None else None
 
 
@@ -858,7 +858,7 @@ async def accept_dm_call(
     caller_handle = format_user_handle(auth.user)
 
     dm_calls = get_dm_calls_manager(request.app.state)
-    current = dm_calls.get_call(dm_id)
+    current = await dm_calls.aget_call(dm_id)
     if current is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -1496,7 +1496,7 @@ async def _handle_call_ws_relay(
         return
 
     dm_calls = get_dm_calls_manager(websocket.app.state)
-    active_call = dm_calls.get_call(dm_id)
+    active_call = await dm_calls.aget_call(dm_id)
     if active_call is None or active_call.call_id != entry.call_id:
         relay_reg.discard(relay_id)
         await websocket.close(code=4404)

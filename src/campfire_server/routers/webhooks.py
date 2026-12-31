@@ -144,7 +144,7 @@ async def receive_livekit_webhook(request: Request) -> dict[str, str]:
                 "channel_id": str(channel_id),
                 "occupant_count": occupant_count,
                 "max_occupants": max_occupants,
-                "occupants": room_state.occupant_summaries(channel_id),
+                "occupants": await room_state.aoccupant_summaries(channel_id),
             },
         )
         session_factory = getattr(request.app.state, "db_session_factory", None)
@@ -287,7 +287,7 @@ async def receive_livekit_webhook(request: Request) -> dict[str, str]:
                 "channel_id": str(channel_id),
                 "occupant_count": result.occupant_count,
                 "max_occupants": max_occupants,
-                "occupants": room_state.occupant_summaries(channel_id),
+                "occupants": await room_state.aoccupant_summaries(channel_id),
             },
         )
         if result.occupant_count == 0:
@@ -296,7 +296,7 @@ async def receive_livekit_webhook(request: Request) -> dict[str, str]:
             await get_campfire_lit_tracker(request.app.state).reset_channel(channel_id)
             dm_calls_mgr = getattr(request.app.state, "dm_calls", None)
             if dm_calls_mgr is not None:
-                active_call = dm_calls_mgr.get_call(channel_id)
+                active_call = await dm_calls_mgr.aget_call(channel_id)
                 if active_call is not None and active_call.status != "ringing":
                     ended_call = await dm_calls_mgr.force_end_call(channel_id)
                     if ended_call is not None:

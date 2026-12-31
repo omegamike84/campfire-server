@@ -545,7 +545,7 @@ async def get_channel_keys(
             detail="Channel not found",
         )
     room_state = getattr(request.app.state, "room_state", None)
-    if room_state is not None and room_state.is_kicked_excluded(channel.id, auth.user.id):
+    if room_state is not None and await room_state.ais_kicked_excluded(channel.id, auth.user.id):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You were recently kicked from this channel and cannot fetch its keys yet",
@@ -636,7 +636,7 @@ async def get_channel_keys(
         )
 
     excluded_ids = (
-        room_state.excluded_user_ids(channel.id)
+        await room_state.aexcluded_user_ids(channel.id)
         if room_state is not None and not channel.is_private and channel.type != "dm"
         else set()
     )

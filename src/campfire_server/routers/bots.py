@@ -696,7 +696,9 @@ async def upsert_bot_bridge(
         for ch, target_members, bot_names, ai_badges, bridges in channel_broadcasts:
             ch_public = _channel_to_public(
                 ch,
-                occupant_count=room_state.occupancy_count(ch.id) if room_state is not None else 0,
+                occupant_count=(
+                    await room_state.aoccupancy_count(ch.id) if room_state is not None else 0
+                ),
                 bot_names=bot_names,
                 ai_agents=ai_badges,
                 active_bridges=bridges,
@@ -827,7 +829,9 @@ async def delete_bot_bridge(
         for ch, target_members, bot_names, ai_badges, bridges in channel_broadcasts:
             ch_public = _channel_to_public(
                 ch,
-                occupant_count=room_state.occupancy_count(ch.id) if room_state is not None else 0,
+                occupant_count=(
+                    await room_state.aoccupancy_count(ch.id) if room_state is not None else 0
+                ),
                 bot_names=bot_names,
                 ai_agents=ai_badges,
                 active_bridges=bridges,
@@ -1088,7 +1092,9 @@ async def grant_bot_channel(
     room_state = getattr(request.app.state, "room_state", None)
     ch_public = _channel_to_public(
         channel,
-        occupant_count=room_state.occupancy_count(channel.id) if room_state is not None else 0,
+        occupant_count=(
+            await room_state.aoccupancy_count(channel.id) if room_state is not None else 0
+        ),
         bot_names=bots_by_channel.get(channel.id),
         ai_agents=ai_by_channel.get(channel.id),
         active_bridges=bridges_by_channel.get(channel.id),
@@ -1182,7 +1188,9 @@ async def revoke_bot_channel(
     room_state = getattr(request.app.state, "room_state", None)
     ch_public = _channel_to_public(
         channel,
-        occupant_count=room_state.occupancy_count(channel.id) if room_state is not None else 0,
+        occupant_count=(
+            await room_state.aoccupancy_count(channel.id) if room_state is not None else 0
+        ),
         bot_names=bots_by_channel.get(channel.id),
         ai_agents=ai_by_channel.get(channel.id),
         active_bridges=bridges_by_channel.get(channel.id),
@@ -1346,7 +1354,9 @@ async def delete_bot(
         for ch, target_members, bot_names, ai_badges, bridges in channel_broadcasts:
             ch_public = _channel_to_public(
                 ch,
-                occupant_count=room_state.occupancy_count(ch.id) if room_state is not None else 0,
+                occupant_count=(
+                    await room_state.aoccupancy_count(ch.id) if room_state is not None else 0
+                ),
                 bot_names=bot_names,
                 ai_agents=ai_badges,
                 active_bridges=bridges,

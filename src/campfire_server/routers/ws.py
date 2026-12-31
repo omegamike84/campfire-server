@@ -444,8 +444,8 @@ async def _broadcast_presence_update(
     room_peers: set[str] = set()
     room_state = getattr(app.state, "room_state", None)  # type: ignore[attr-defined]
     if room_state is not None:
-        for ch_key in room_state.active_channel_ids_for_user(user_id):
-            room_peers.update(room_state.occupant_ids(ch_key))
+        for ch_key in await room_state.aactive_channel_ids_for_user(user_id):
+            room_peers.update(await room_state.aoccupant_ids(ch_key))
 
     channel_peers = hub.channel_peer_user_ids(user_id)
 
@@ -598,8 +598,8 @@ async def _broadcast_activity_update(
         room_peers: set[str] = set()
         room_state = getattr(app.state, "room_state", None)  # type: ignore[attr-defined]
         if room_state is not None:
-            for ch_key in room_state.active_channel_ids_for_user(user_id):
-                room_peers.update(room_state.occupant_ids(ch_key))
+            for ch_key in await room_state.aactive_channel_ids_for_user(user_id):
+                room_peers.update(await room_state.aoccupant_ids(ch_key))
         channel_peers = hub.channel_peer_user_ids(user_id)
         candidates.update(related)
         candidates.update(room_peers)

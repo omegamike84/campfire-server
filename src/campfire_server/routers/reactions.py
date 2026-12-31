@@ -186,7 +186,7 @@ async def add_reaction(
         guest_min_epoch = int(grant.min_epoch)
     await ensure_dm_not_blocked(db, channel, auth.user.id)
     room_state = getattr(request.app.state, "room_state", None)
-    if room_state is not None and room_state.is_kicked_excluded(channel.id, auth.user.id):
+    if room_state is not None and await room_state.ais_kicked_excluded(channel.id, auth.user.id):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You were recently kicked from this channel and cannot react yet",
@@ -330,7 +330,7 @@ async def remove_reaction(
         guest_min_epoch = int(grant.min_epoch)
     await ensure_dm_not_blocked(db, channel, auth.user.id)
     room_state = getattr(request.app.state, "room_state", None)
-    if room_state is not None and room_state.is_kicked_excluded(channel.id, auth.user.id):
+    if room_state is not None and await room_state.ais_kicked_excluded(channel.id, auth.user.id):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You were recently kicked from this channel and cannot remove reactions yet",

@@ -580,20 +580,8 @@ def test_wave_h1_treekem_flag_and_scale_backend_wiring(tmp_path: Path) -> None:
     finally:
         eng_def.dispose()
 
-    # scale_backend="postgres" requires explicit experimental_scale=True until Phase 21.
-    pg_gated_cfg = Settings(
-        dev_mode=False,
-        secret_key=secrets.token_hex(32),
-        livekit_api_key=TEST_LK_KEY,
-        livekit_api_secret=TEST_LK_SECRET,
-        uploads_dir=tmp_path / "uploads_pg",
-        home_domain="camp16.local",
-        scale_backend="postgres",
-    )
-    with pytest.raises(ValueError, match="CAMPFIRE_EXPERIMENTAL_SCALE"):
-        create_app(settings=pg_gated_cfg, livekit_service=_FakeLiveKitService())
-
-    # scale_backend="postgres" wires distributed limiter, room backend & WS fanout.
+    # Phase 21: scale_backend="postgres" wires distributed limiter, room/call backends,
+    # leader election & WS fanout WITHOUT requiring experimental_scale=True.
     eng_pg, _sf_pg, af_pg = _make_sqlite_async_factory(tmp_path, "scale_wire.db")
     pg_cfg = Settings(
         dev_mode=False,
@@ -603,7 +591,6 @@ def test_wave_h1_treekem_flag_and_scale_backend_wiring(tmp_path: Path) -> None:
         uploads_dir=tmp_path / "uploads_pg",
         home_domain="camp16.local",
         scale_backend="postgres",
-        experimental_scale=True,
     )
     pg_app = create_app(
         settings=pg_cfg,
@@ -611,8 +598,13 @@ def test_wave_h1_treekem_flag_and_scale_backend_wiring(tmp_path: Path) -> None:
         livekit_service=_FakeLiveKitService(),
     )
     try:
+        from campfire_server.scale import PostgresLeaderElection
+
         assert isinstance(pg_app.state.distributed_rate_limiter, PostgresRateLimiter)
         assert isinstance(pg_app.state.room_backend, PostgresRoomBackend)
+        assert isinstance(pg_app.state.leader_election, PostgresLeaderElection)
+        assert pg_app.state.room_state._backend is pg_app.state.room_backend
+        assert pg_app.state.dm_calls._backend is pg_app.state.room_backend
         assert isinstance(pg_app.state.ws_hub._fanout_backend, PostgresWsFanout)
     finally:
         eng_pg.dispose()

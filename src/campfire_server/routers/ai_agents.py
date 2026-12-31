@@ -1052,7 +1052,9 @@ async def update_ai_agent(
         for ch, target_members, bot_names, ai_badges, bridges in channel_broadcasts:
             ch_public = _channel_to_public(
                 ch,
-                occupant_count=room_state.occupancy_count(ch.id) if room_state is not None else 0,
+                occupant_count=(
+                    await room_state.aoccupancy_count(ch.id) if room_state is not None else 0
+                ),
                 bot_names=bot_names,
                 ai_agents=ai_badges,
                 active_bridges=bridges,
@@ -1193,7 +1195,9 @@ async def delete_ai_agent(
         for ch, target_members, bot_names, ai_badges, bridges in channel_broadcasts:
             ch_public = _channel_to_public(
                 ch,
-                occupant_count=room_state.occupancy_count(ch.id) if room_state is not None else 0,
+                occupant_count=(
+                    await room_state.aoccupancy_count(ch.id) if room_state is not None else 0
+                ),
                 bot_names=bot_names,
                 ai_agents=ai_badges,
                 active_bridges=bridges,

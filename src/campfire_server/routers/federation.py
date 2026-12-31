@@ -200,6 +200,51 @@ def _get_guest_channel_scopes(app_state: Any) -> dict[str, tuple[UUID, datetime]
     return scopes
 
 
+async def _set_guest_channel_scope(
+    app_state: Any,
+    session_id: UUID,
+    channel_id: UUID,
+    expires_at: datetime,
+) -> None:
+    room_backend = getattr(app_state, "room_backend", None)
+    skey = str(session_id).lower()
+    if room_backend is not None:
+        payload = {
+            "channel_id": str(channel_id),
+            "expires_at": ensure_utc(expires_at).isoformat(),
+        }
+
+        def _mut(_state: dict[str, Any]) -> tuple[dict[str, Any], None]:
+            return payload, None
+
+        await room_backend.update_room_atomic(f"gscope:{skey}", _mut)
+        return
+    scopes = _get_guest_channel_scopes(app_state)
+    scopes[skey] = (channel_id, expires_at)
+
+
+async def _get_guest_channel_scope(app_state: Any, session_id: UUID | None) -> UUID | None:
+    if session_id is None:
+        return None
+    skey = str(session_id).lower()
+    room_backend = getattr(app_state, "room_backend", None)
+    if room_backend is not None:
+        raw = await room_backend.get_room(f"gscope:{skey}")
+        if not raw or "channel_id" not in raw or "expires_at" not in raw:
+            return None
+        try:
+            exp = ensure_utc(datetime.fromisoformat(str(raw["expires_at"])))
+            if exp <= datetime.now(UTC):
+                await room_backend.delete_room(f"gscope:{skey}")
+                return None
+            return UUID(str(raw["channel_id"]))
+        except (ValueError, TypeError):
+            return None
+    scopes = _get_guest_channel_scopes(app_state)
+    entry = scopes.get(skey)
+    return entry[0] if entry is not None else None
+
+
 # ---------------------------------------------------------------------------
 # Pydantic Schemas
 # ---------------------------------------------------------------------------
@@ -2204,7 +2249,7 @@ async def s2s_dm_call_signal(
             actor_id=remote_uid,
             notify_remote=False,
         )
-    elif dm_calls.get_call(expected_dm_id) is None and session_factory is not None:
+    elif await dm_calls.aget_call(expected_dm_id) is None and session_factory is not None:
         from campfire_server.routers.dm_calls import revoke_dm_guest_grants
 
         async with session_factory() as rb_db:
@@ -2665,7 +2710,7 @@ async def s2s_dm_call_join_proxy(
         )
 
     dm_calls = get_dm_calls_manager(request.app.state)
-    active_call = dm_calls.get_call(dm_id)
+    active_call = await dm_calls.aget_call(dm_id)
     if (
         active_call is None
         or active_call.call_id != call_id
@@ -2928,8 +2973,9 @@ async def exchange_guest_passport(
     await db.commit()
 
     if passport_channel_id is not None:
-        scopes = _get_guest_channel_scopes(request.app.state)
-        scopes[str(session.id).lower()] = (passport_channel_id, expires_at)
+        await _set_guest_channel_scope(
+            request.app.state, session.id, passport_channel_id, expires_at
+        )
 
     access_ttl = min(cfg.jwt_access_ttl_seconds, GUEST_GRANT_TTL_SECONDS)
     access_token, _jti = create_access_token(
@@ -2953,7 +2999,7 @@ async def exchange_guest_passport(
                 grant = await db.get(FederatedGuestGrant, (guest_user.id, dm_ch.id))
                 dm_calls_mgr: DmCallManager | None = getattr(request.app.state, "dm_calls", None)
                 active_call = (
-                    dm_calls_mgr.get_call(dm_ch.id) if dm_calls_mgr is not None else None
+                    await dm_calls_mgr.aget_call(dm_ch.id) if dm_calls_mgr is not None else None
                 )
                 other_part = (
                     await db.execute(
@@ -3021,9 +3067,9 @@ async def guest_enter_channel(
             detail="Only federated guests may call guest/enter",
         )
     # Enforce optional passport channel_id scoping (persisted in JWT `gch` claim).
-    scopes = _get_guest_channel_scopes(request.app.state)
-    scope_entry = scopes.get(str(auth.session_id).lower()) if auth.session_id else None
-    scoped_ch_id = auth.scoped_channel_id or (scope_entry[0] if scope_entry is not None else None)
+    scoped_ch_id = auth.scoped_channel_id or await _get_guest_channel_scope(
+        request.app.state, auth.session_id
+    )
     if scoped_ch_id is not None and scoped_ch_id != channel_id:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -3481,7 +3527,7 @@ async def admin_update_peer(
                 )
             ).scalars().all()
             for puid in peer_uids:
-                for ch_str in room_state.active_channel_ids_for_user(puid):
+                for ch_str in await room_state.aactive_channel_ids_for_user(puid):
                     try:
                         streaming_peer_uids.append((UUID(ch_str), puid))
                     except ValueError:

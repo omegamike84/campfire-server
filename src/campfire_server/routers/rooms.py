@@ -624,7 +624,7 @@ async def join_channel(
                 detail="DM thread not found",
             )
         dm_calls_mgr: DmCallManager | None = getattr(request.app.state, "dm_calls", None)
-        active_call = dm_calls_mgr.get_call(channel.id) if dm_calls_mgr is not None else None
+        active_call = await dm_calls_mgr.aget_call(channel.id) if dm_calls_mgr is not None else None
         if active_call is None:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -645,7 +645,7 @@ async def join_channel(
             detail="Cannot join a text channel",
         )
     room_state: RoomStateManager = request.app.state.room_state
-    if room_state.is_kicked_excluded(channel.id, auth.user.id):
+    if await room_state.ais_kicked_excluded(channel.id, auth.user.id):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You were recently kicked from this channel and cannot rejoin yet",
@@ -840,7 +840,7 @@ async def join_channel(
             guest_cap_lock = _asyncio.Lock()
             request.app.state.peer_guest_join_lock = guest_cap_lock
         async with guest_cap_lock:
-            active_across_all = room_state.all_active_occupant_ids()
+            active_across_all = await room_state.aall_active_occupant_ids()
             user_key = str(user_id).lower()
             if user_key not in active_across_all:
                 active_peer_guests = active_across_all & peer_guest_uuid_set
@@ -942,7 +942,7 @@ async def join_channel(
                     ember_res[1],
                 )
 
-            effective_count = len(room_state.occupant_ids(ch_id))
+            effective_count = len(await room_state.aoccupant_ids(ch_id))
             if effective_count >= 2:
                 await evaluate_campfire_lit_trigger(
                     request.app.state,
@@ -1118,13 +1118,13 @@ async def leave_channel(
                 "channel_id": str(ch_id),
                 "occupant_count": result.occupant_count,
                 "max_occupants": max_occupants,
-                "occupants": room_state.occupant_summaries(ch_id),
+                "occupants": await room_state.aoccupant_summaries(ch_id),
             },
         )
     if ch_type == "dm" and result.occupant_count == 0:
         dm_calls_mgr: DmCallManager | None = getattr(request.app.state, "dm_calls", None)
         if dm_calls_mgr is not None:
-            active_call = dm_calls_mgr.get_call(ch_id)
+            active_call = await dm_calls_mgr.aget_call(ch_id)
             if active_call is not None and active_call.status != "ringing":
                 ended_call = await dm_calls_mgr.force_end_call(ch_id)
                 if ended_call is not None:
@@ -1195,7 +1195,7 @@ async def claim_seat(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=f"No seat manifest available for scene '{scene_id}'",
         )
-    if room_state.is_kicked_excluded(ch_id, user_id):
+    if await room_state.ais_kicked_excluded(ch_id, user_id):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You were recently kicked from this channel and cannot claim a seat yet",
@@ -1783,7 +1783,7 @@ async def kick_member(
                     "channel_id": str(ev_id),
                     "occupant_count": ev_leave.occupant_count,
                     "max_occupants": ev_max_occ,
-                    "occupants": room_state.occupant_summaries(ev_id),
+                    "occupants": await room_state.aoccupant_summaries(ev_id),
                 },
                 exclude_user_id=target_id,
             )
@@ -2016,7 +2016,7 @@ async def start_stream(
         )
     if channel.type == "dm":
         dm_calls_mgr: DmCallManager | None = getattr(request.app.state, "dm_calls", None)
-        active_call = dm_calls_mgr.get_call(channel.id) if dm_calls_mgr is not None else None
+        active_call = await dm_calls_mgr.aget_call(channel.id) if dm_calls_mgr is not None else None
         if active_call is None:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -2232,7 +2232,7 @@ async def stop_stream(
         )
     if channel.type == "dm":
         dm_calls_mgr: DmCallManager | None = getattr(request.app.state, "dm_calls", None)
-        active_call = dm_calls_mgr.get_call(channel.id) if dm_calls_mgr is not None else None
+        active_call = await dm_calls_mgr.aget_call(channel.id) if dm_calls_mgr is not None else None
         if active_call is None:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -2693,7 +2693,7 @@ async def enter_booth(
     lk_service: LiveKitServiceProtocol = request.app.state.livekit_service
     ws_hub: AppWsHub = request.app.state.ws_hub
 
-    if room_state.is_kicked_excluded(ch_id, user_id):
+    if await room_state.ais_kicked_excluded(ch_id, user_id):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You were recently kicked from this channel and cannot enter a booth yet",
@@ -2833,7 +2833,7 @@ async def upload_booth_envelopes(
     room_state: RoomStateManager = request.app.state.room_state
     ws_hub: AppWsHub = request.app.state.ws_hub
 
-    if room_state.is_kicked_excluded(ch_id, auth.user.id):
+    if await room_state.ais_kicked_excluded(ch_id, auth.user.id):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You were recently kicked from this channel and cannot upload booth envelopes",
@@ -3835,7 +3835,7 @@ async def open_table(
     room_state: RoomStateManager = request.app.state.room_state
     ws_hub: AppWsHub = request.app.state.ws_hub
 
-    if room_state.is_kicked_excluded(ch_id, user_id):
+    if await room_state.ais_kicked_excluded(ch_id, user_id):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You were recently kicked from this channel and cannot open a table yet",
@@ -3926,7 +3926,7 @@ async def seat_table(
     room_state: RoomStateManager = request.app.state.room_state
     ws_hub: AppWsHub = request.app.state.ws_hub
 
-    if room_state.is_kicked_excluded(ch_id, user_id):
+    if await room_state.ais_kicked_excluded(ch_id, user_id):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You were recently kicked from this channel and cannot join a table yet",
@@ -4093,7 +4093,7 @@ async def upload_table_envelope(
     room_state: RoomStateManager = request.app.state.room_state
     ws_hub: AppWsHub = request.app.state.ws_hub
 
-    if room_state.is_kicked_excluded(ch_id, auth.user.id):
+    if await room_state.ais_kicked_excluded(ch_id, auth.user.id):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You were recently kicked from this channel and cannot send table envelopes",
@@ -4278,7 +4278,7 @@ async def upload_table_slices(
     room_state: RoomStateManager = request.app.state.room_state
     ws_hub: AppWsHub = request.app.state.ws_hub
 
-    if room_state.is_kicked_excluded(ch_id, auth.user.id):
+    if await room_state.ais_kicked_excluded(ch_id, auth.user.id):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You were recently kicked from this channel and cannot send table slices",

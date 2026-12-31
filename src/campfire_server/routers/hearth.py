@@ -594,7 +594,7 @@ async def get_hearth_status(
         for ch_id, ch in accessible_ch_map.items():
             if ch.type not in _LIT_CHANNEL_TYPES:
                 continue
-            occ = room_state.occupancy_count(ch_id)
+            occ = await room_state.aoccupancy_count(ch_id)
             if occ >= CAMPFIRE_LIT_MIN_OCCUPANTS:
                 warmth, tier = compute_decayed_ember_warmth(
                     float(ch.ember_score or 0.0),

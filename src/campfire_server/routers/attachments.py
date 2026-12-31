@@ -383,9 +383,9 @@ async def _stream_request_to_temp_file(
     return tmp_path, total_bytes
 
 
-def _ensure_not_kicked(request: Request, channel_id: UUID, user_id: UUID) -> None:
+async def _ensure_not_kicked(request: Request, channel_id: UUID, user_id: UUID) -> None:
     room_state = getattr(request.app.state, "room_state", None)
-    if room_state is not None and room_state.is_kicked_excluded(channel_id, user_id):
+    if room_state is not None and await room_state.ais_kicked_excluded(channel_id, user_id):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You were recently kicked from this channel and cannot access attachments yet",
@@ -454,7 +454,7 @@ async def upload_attachment(
         )
     await ensure_dm_not_blocked(db, channel, auth.user.id)
     target_channel_id = channel.id
-    _ensure_not_kicked(request, target_channel_id, auth.user.id)
+    await _ensure_not_kicked(request, target_channel_id, auth.user.id)
 
     att_id = _parse_requested_attachment_id(x_attachment_id, attachment_id)
     existing = await db.get(Attachment, att_id)
@@ -565,7 +565,7 @@ async def upload_attachment_preview(
             detail="Active guest grant required to upload attachment previews",
         )
     await ensure_dm_not_blocked(db, channel, auth.user.id)
-    _ensure_not_kicked(request, channel.id, auth.user.id)
+    await _ensure_not_kicked(request, channel.id, auth.user.id)
     if row.uploader_id != auth.user.id:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -706,7 +706,7 @@ async def download_attachment(
                     detail="Attachment belongs to an epoch before guest grant min_epoch",
                 )
     await ensure_dm_not_blocked(db, channel, auth.user.id)
-    _ensure_not_kicked(request, channel.id, auth.user.id)
+    await _ensure_not_kicked(request, channel.id, auth.user.id)
 
     if row.origin_domain is not None:
         if row.message_id is None:
@@ -843,7 +843,7 @@ async def download_attachment_preview(
                     detail="Attachment preview belongs to an epoch before guest grant min_epoch",
                 )
     await ensure_dm_not_blocked(db, channel, auth.user.id)
-    _ensure_not_kicked(request, channel.id, auth.user.id)
+    await _ensure_not_kicked(request, channel.id, auth.user.id)
 
     if row.origin_domain is not None:
         if row.message_id is None:
@@ -960,7 +960,7 @@ async def delete_attachment(
     channel = await ensure_channel_access(
         db, row.channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
     )
-    _ensure_not_kicked(request, channel.id, auth.user.id)
+    await _ensure_not_kicked(request, channel.id, auth.user.id)
 
     if row.uploader_id != auth.user.id:
         if auth.role not in STAFF_ROLES:

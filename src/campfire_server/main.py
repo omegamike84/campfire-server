@@ -586,18 +586,38 @@ async def cleanup_postgres_scale_tables(
     *,
     overflow_max_age_seconds: float = _WS_OVERFLOW_MAX_AGE_SECONDS,
 ) -> dict[str, int]:
-    """Reap expired ``distributed_rate_limits`` and stale ``ws_pubsub_overflow`` rows."""
+    """Reap expired ``distributed_rate_limits``, ``ws_pubsub_overflow``, and ``gscope:*`` rows."""
     if session_factory is None:
-        return {"rate_limits_deleted": 0, "ws_overflow_deleted": 0}
-    from campfire_server.scale import PostgresRateLimiter, PostgresWsFanout
+        return {"rate_limits_deleted": 0, "ws_overflow_deleted": 0, "gscopes_deleted": 0}
+    from campfire_server.scale import PostgresRateLimiter, PostgresRoomBackend, PostgresWsFanout
 
     rl_deleted = await PostgresRateLimiter(session_factory).cleanup_expired()
     overflow_deleted = await PostgresWsFanout(session_factory).cleanup_overflow(
         max_age_seconds=overflow_max_age_seconds
     )
+    gscopes_deleted = 0
+    rb = PostgresRoomBackend(session_factory)
+    now = datetime.now(UTC)
+    for gkey in await rb.list_keys("gscope:"):
+        raw = await rb.get_room(gkey)
+        if not raw or "expires_at" not in raw:
+            await rb.delete_room(gkey)
+            gscopes_deleted += 1
+            continue
+        try:
+            exp = datetime.fromisoformat(str(raw["expires_at"]))
+            if exp.tzinfo is None:
+                exp = exp.replace(tzinfo=UTC)
+            if exp <= now:
+                await rb.delete_room(gkey)
+                gscopes_deleted += 1
+        except ValueError:
+            await rb.delete_room(gkey)
+            gscopes_deleted += 1
     return {
         "rate_limits_deleted": rl_deleted,
         "ws_overflow_deleted": overflow_deleted,
+        "gscopes_deleted": gscopes_deleted,
     }
 
 
@@ -690,6 +710,10 @@ def create_app(
             while True:
                 await asyncio.sleep(_MAINTENANCE_INTERVAL_SECONDS)
                 try:
+                    if not await app.state.leader_election.try_acquire_or_renew(
+                        "maintenance", ttl_seconds=max(60.0, _MAINTENANCE_INTERVAL_SECONDS * 2)
+                    ):
+                        continue
                     summary = await run_maintenance_sweep(
                         app.state.db_session_factory,
                         cfg.uploads_dir,
@@ -713,6 +737,10 @@ def create_app(
             while True:
                 await asyncio.sleep(_GUEST_REAPER_INTERVAL_SECONDS)
                 try:
+                    if not await app.state.leader_election.try_acquire_or_renew(
+                        "guest_reaper", ttl_seconds=max(60.0, _GUEST_REAPER_INTERVAL_SECONDS * 2)
+                    ):
+                        continue
                     reap_summary = await reap_expired_guest_grants(
                         app.state,
                         app.state.db_session_factory,
@@ -731,6 +759,11 @@ def create_app(
             while True:
                 await asyncio.sleep(_MESSAGE_REAPER_INTERVAL_SECONDS)
                 try:
+                    if not await app.state.leader_election.try_acquire_or_renew(
+                        "message_reaper",
+                        ttl_seconds=max(60.0, _MESSAGE_REAPER_INTERVAL_SECONDS * 2),
+                    ):
+                        continue
                     reap_summary = await reap_expired_messages(
                         app.state,
                         app.state.db_session_factory,
@@ -752,6 +785,10 @@ def create_app(
             while True:
                 await asyncio.sleep(_OUTBOX_TICK_INTERVAL_SECONDS)
                 try:
+                    if not await app.state.leader_election.try_acquire_or_renew(
+                        "outbox_tick", ttl_seconds=max(30.0, _OUTBOX_TICK_INTERVAL_SECONDS * 2)
+                    ):
+                        continue
                     db_factory = app.state.db_session_factory
                     if db_factory is None:
                         continue
@@ -781,6 +818,11 @@ def create_app(
             while True:
                 await asyncio.sleep(_DISCOVERY_SYNC_INTERVAL_SECONDS)
                 try:
+                    if not await app.state.leader_election.try_acquire_or_renew(
+                        "discovery_sync",
+                        ttl_seconds=max(120.0, _DISCOVERY_SYNC_INTERVAL_SECONDS * 2),
+                    ):
+                        continue
                     db_factory = app.state.db_session_factory
                     if db_factory is None:
                         continue
@@ -825,6 +867,10 @@ def create_app(
                     await asyncio.sleep(300)
                 first_tick = False
                 try:
+                    if not await app.state.leader_election.try_acquire_or_renew(
+                        "constellation_sync", ttl_seconds=600.0
+                    ):
+                        continue
                     db_factory = app.state.db_session_factory
                     if db_factory is None:
                         continue
@@ -844,6 +890,11 @@ def create_app(
             while True:
                 await asyncio.sleep(_DM_CALL_REAPER_INTERVAL_SECONDS)
                 try:
+                    if not await app.state.leader_election.try_acquire_or_renew(
+                        "dm_call_reaper",
+                        ttl_seconds=max(30.0, _DM_CALL_REAPER_INTERVAL_SECONDS * 2),
+                    ):
+                        continue
                     expired_calls = await app.state.dm_calls.expire_stale_rings()
                     if not expired_calls:
                         continue
@@ -892,6 +943,11 @@ def create_app(
             while True:
                 await asyncio.sleep(_SCALE_CLEANUP_INTERVAL_SECONDS)
                 try:
+                    if not await app.state.leader_election.try_acquire_or_renew(
+                        "scale_cleanup",
+                        ttl_seconds=max(120.0, _SCALE_CLEANUP_INTERVAL_SECONDS * 2),
+                    ):
+                        continue
                     cleanup_summary = await cleanup_postgres_scale_tables(
                         app.state.db_session_factory
                     )
@@ -980,7 +1036,7 @@ def create_app(
                 if callable(stop_fanout):
                     await stop_fanout()
 
-        for resource_attr in ("distributed_rate_limiter", "room_backend"):
+        for resource_attr in ("leader_election", "distributed_rate_limiter", "room_backend"):
             resource = getattr(app.state, resource_attr, None)
             aclose = getattr(resource, "aclose", None)
             if callable(aclose):
@@ -1012,23 +1068,20 @@ def create_app(
     app.state.server_sig_fingerprint_sha384 = server_fp_hex
     app.state.db_engine = db_engine
     app.state.db_session_factory = active_session_factory
+    from campfire_server.scale import InMemoryLeaderElection
+
     dist_rate_limiter: Any | None = None
     room_backend: Any | None = None
     ws_fanout_backend: Any | None = None
+    leader_election: Any = InMemoryLeaderElection()
     if cfg.scale_backend == "redis":
         redis_url_val = cfg.redis_url.get_secret_value().strip() if cfg.redis_url else ""
         if not redis_url_val:
             raise ValueError("CAMPFIRE_REDIS_URL is required when CAMPFIRE_SCALE_BACKEND=redis")
-    if cfg.scale_backend != "memory" and not cfg.experimental_scale:
-        msg = (
-            "CAMPFIRE_SCALE_BACKEND != 'memory' requires CAMPFIRE_EXPERIMENTAL_SCALE=true "
-            "until Phase 21 multi-worker room/call backend wiring is complete"
-        )
-        logger.error(msg, extra={"scale_backend": cfg.scale_backend})
-        raise ValueError(msg)
 
     if cfg.scale_backend == "postgres" and active_session_factory is not None:
         from campfire_server.scale import (
+            PostgresLeaderElection,
             PostgresRateLimiter,
             PostgresRoomBackend,
             PostgresWsFanout,
@@ -1036,12 +1089,18 @@ def create_app(
 
         dist_rate_limiter = PostgresRateLimiter(active_session_factory)
         room_backend = PostgresRoomBackend(active_session_factory)
+        leader_election = PostgresLeaderElection(
+            active_session_factory,
+            worker_id=cfg.worker_id,
+            room_backend=room_backend,
+        )
         ws_fanout_backend = PostgresWsFanout(
             active_session_factory,
             worker_id=cfg.worker_id,
         )
     elif cfg.scale_backend == "redis":
         from campfire_server.scale import (
+            RedisLeaderElection,
             RedisRateLimiter,
             RedisRoomBackend,
             RedisWsFanout,
@@ -1050,6 +1109,7 @@ def create_app(
         redis_url_val = cfg.redis_url.get_secret_value().strip() if cfg.redis_url else ""
         dist_rate_limiter = RedisRateLimiter(redis_url_val)
         room_backend = RedisRoomBackend(redis_url_val)
+        leader_election = RedisLeaderElection(redis_url_val, worker_id=cfg.worker_id)
         ws_fanout_backend = RedisWsFanout(
             redis_url_val,
             worker_id=cfg.worker_id,
@@ -1058,12 +1118,13 @@ def create_app(
     app.state.rate_limiter = SlidingWindowRateLimiter()
     app.state.distributed_rate_limiter = dist_rate_limiter
     app.state.room_backend = room_backend
+    app.state.leader_election = leader_election
     app.state.auth_cache = AuthSessionCache()
     app.state.healthz_cache = None
     app.state.healthz_lock_by_loop = {}
     app.state.room_manifests = room_manifests or RoomManifestRegistry(cfg.room_manifests_dir)
-    app.state.room_state = room_state or RoomStateManager()
-    app.state.dm_calls = dm_calls_manager or DmCallManager()
+    app.state.room_state = room_state or RoomStateManager(backend=room_backend)
+    app.state.dm_calls = dm_calls_manager or DmCallManager(backend=room_backend)
     app.state.campfire_lit_state = hearth.CampfireLitTracker()
     app.state.ws_hub = ws_hub or AppWsHub(fanout_backend=ws_fanout_backend)
     if hasattr(app.state.ws_hub, "set_auth_cache"):

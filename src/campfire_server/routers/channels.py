@@ -651,9 +651,11 @@ async def list_channels(
     return [
         _channel_to_public(
             row,
-            occupant_count=room_state.occupancy_count(row.id) if room_state is not None else 0,
+            occupant_count=(
+                await room_state.aoccupancy_count(row.id) if room_state is not None else 0
+            ),
             occupants=(
-                room_state.occupant_summaries(row.id)
+                await room_state.aoccupant_summaries(row.id)
                 if room_state is not None and row.type == "video"
                 else None
             ),
@@ -700,9 +702,11 @@ async def get_channel(
     room_state = getattr(request.app.state, "room_state", None)
     return _channel_to_public(
         channel,
-        occupant_count=room_state.occupancy_count(channel.id) if room_state is not None else 0,
+        occupant_count=(
+            await room_state.aoccupancy_count(channel.id) if room_state is not None else 0
+        ),
         occupants=(
-            room_state.occupant_summaries(channel.id)
+            await room_state.aoccupant_summaries(channel.id)
             if room_state is not None and channel.type == "video"
             else None
         ),
@@ -1039,7 +1043,7 @@ async def update_channel(
     bridges_by_channel = await _load_channel_bridges_map(db, [ch_id])
     ch_public = _channel_to_public(
         channel,
-        occupant_count=room_state.occupancy_count(ch_id) if room_state is not None else 0,
+        occupant_count=await room_state.aoccupancy_count(ch_id) if room_state is not None else 0,
         bot_names=bots_by_channel.get(ch_id),
         ai_agents=ai_agents_by_channel.get(ch_id),
         active_bridges=bridges_by_channel.get(ch_id),
@@ -1060,7 +1064,7 @@ async def update_channel(
         allowed_members = target_members or set()
         evicted_ids = [
             occ_uid
-            for occ_uid in sorted(room_state.occupant_ids(ch_id))
+            for occ_uid in sorted(await room_state.aoccupant_ids(ch_id))
             if occ_uid not in allowed_members
         ]
         room_name = build_room_name(ch_id)
@@ -1191,11 +1195,11 @@ async def update_channel(
                             "channel_id": str(ch_id),
                             "occupant_count": leave_result.occupant_count,
                             "max_occupants": ch_max_occupants,
-                            "occupants": room_state.occupant_summaries(ch_id),
+                            "occupants": await room_state.aoccupant_summaries(ch_id),
                         },
                         exclude_user_id=occ_uid,
                     )
-        ch_public.occupant_count = room_state.occupancy_count(ch_id)
+        ch_public.occupant_count = await room_state.aoccupancy_count(ch_id)
 
     if ws_hub is not None:
         await ws_hub.broadcast_channel(
@@ -1786,7 +1790,7 @@ async def remove_channel_member(
                         "channel_id": str(ch_id),
                         "occupant_count": leave_result.occupant_count,
                         "max_occupants": ch_max_occupants,
-                        "occupants": room_state.occupant_summaries(ch_id),
+                        "occupants": await room_state.aoccupant_summaries(ch_id),
                     },
                     exclude_user_id=user_id,
                 )
@@ -2008,7 +2012,7 @@ async def upload_cek_envelopes(
             )
         await ensure_staff_mfa_enrolled(db, auth)
     room_state = getattr(request.app.state, "room_state", None)
-    if room_state is not None and room_state.is_kicked_excluded(channel.id, auth.user.id):
+    if room_state is not None and await room_state.ais_kicked_excluded(channel.id, auth.user.id):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You were recently kicked from this channel and cannot upload envelopes yet",
@@ -2679,7 +2683,7 @@ async def post_channel_treekem_commit(
             )
         await ensure_staff_mfa_enrolled(db, auth)
     room_state = getattr(request.app.state, "room_state", None)
-    if room_state is not None and room_state.is_kicked_excluded(channel.id, auth.user.id):
+    if room_state is not None and await room_state.ais_kicked_excluded(channel.id, auth.user.id):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=(

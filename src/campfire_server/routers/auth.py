@@ -1525,7 +1525,7 @@ async def delete_me(
     room_state: RoomStateManager | None = getattr(request.app.state, "room_state", None)
     occupied_channel_uuids: set[UUID] = set()
     if room_state is not None:
-        for raw_cid in room_state.active_channel_ids_for_user(user_id):
+        for raw_cid in await room_state.aactive_channel_ids_for_user(user_id):
             try:
                 occupied_channel_uuids.add(UUID(raw_cid))
             except ValueError:
@@ -1887,7 +1887,7 @@ async def delete_me(
                             "channel_id": str(ch_id),
                             "occupant_count": leave_result.occupant_count,
                             "max_occupants": ch_max_occ,
-                            "occupants": room_state.occupant_summaries(ch_id),
+                            "occupants": await room_state.aoccupant_summaries(ch_id),
                         },
                         exclude_user_id=user_id,
                     )

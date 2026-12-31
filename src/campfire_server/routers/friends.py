@@ -942,7 +942,7 @@ async def block_user(
     if dm_calls_mgr is not None:
         caller_handle = format_user_handle(auth.user)
         for dm_ch in shared_dm_rows:
-            if dm_calls_mgr.get_call(dm_ch.id) is not None:
+            if await dm_calls_mgr.aget_call(dm_ch.id) is not None:
                 dm_ch.cek_rotation_pending = True
                 blocked_call_rotations.append(
                     (

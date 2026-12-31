@@ -222,7 +222,7 @@ async def load_channel_portals_with_warmth(
                     online = True
                     max_occ = int(target_ch.max_occupants)
                     occ_count = (
-                        int(room_state.occupancy_count(target_ch.id))
+                        int(await room_state.aoccupancy_count(target_ch.id))
                         if room_state is not None
                         else 0
                     )
@@ -1818,7 +1818,7 @@ async def upload_visit_key_envelopes(
             )
 
     eligible_user_ids = {str(uid).lower() for uid in await _get_channel_member_ids(db, channel)}
-    eligible_user_ids.update(room_state.occupant_ids(channel.id))
+    eligible_user_ids.update(await room_state.aoccupant_ids(channel.id))
     # Also include valid non-expired guest grant holders on private channels (if any).
     now_check = datetime.now(UTC)
     rec_owner_ids = {k.user_id for k in rec_key_rows}
