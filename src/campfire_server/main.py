@@ -1129,6 +1129,24 @@ def create_app(
     app.state.ws_hub = ws_hub or AppWsHub(fanout_backend=ws_fanout_backend)
     if hasattr(app.state.ws_hub, "set_auth_cache"):
         app.state.ws_hub.set_auth_cache(app.state.auth_cache)
+    if active_session_factory is not None and hasattr(app.state.ws_hub, "set_member_resolver"):
+
+        async def _resolve_channel_members(channel_id_str: str) -> set[str] | None:
+            from campfire_server.db.models import ChannelMember
+
+            try:
+                cid = UUID(channel_id_str)
+            except ValueError:
+                return None
+            async with active_session_factory() as db_session:
+                rows = (
+                    await db_session.execute(
+                        select(ChannelMember.user_id).where(ChannelMember.channel_id == cid)
+                    )
+                ).scalars().all()
+                return {str(uid).lower() for uid in rows}
+
+        app.state.ws_hub.set_member_resolver(_resolve_channel_members)
     if hasattr(app.state.ws_hub, "set_activity_cleared_callback"):
 
         async def _on_disconnect_activity_cleared(

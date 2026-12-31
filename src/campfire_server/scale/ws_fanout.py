@@ -12,7 +12,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 from uuid import UUID, uuid4
 
-from sqlalchemy import delete, select, text
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from campfire_server.db.models import WsPubsubOverflow
@@ -134,14 +134,127 @@ class PostgresWsFanout:
         worker_id: str | None = None,
         overflow_threshold_bytes: int = NOTIFY_OVERFLOW_THRESHOLD_BYTES,
         notify_sender: Callable[[str, str], Awaitable[None]] | None = None,
+        batch_window_seconds: float = 0.005,
+        max_batch_size: int = 64,
+        notify_queue_maxsize: int = 4096,
+        max_concurrent_overflow_fetches: int = 16,
     ) -> None:
         self._session_factory = session_factory
         self.worker_id = worker_id or f"w-{secrets.token_hex(6)}"
         self._overflow_threshold = overflow_threshold_bytes
         self._notify_sender = notify_sender
+        self._batch_window_seconds = max(0.0, float(batch_window_seconds))
+        self._max_batch_size = max(1, int(max_batch_size))
+        self._notify_queue: asyncio.Queue[tuple[str, str] | None] = asyncio.Queue(
+            maxsize=max(16, int(notify_queue_maxsize))
+        )
+        self._notify_flush_task: asyncio.Task[None] | None = None
+        self._notify_conn: Any | None = None
+        self._pg_dsn: str | None = None
+        self._is_postgres: bool | None = None
+        self._overflow_sem = asyncio.Semaphore(max(1, int(max_concurrent_overflow_fetches)))
+        self._dispatch_tasks: set[asyncio.Task[None]] = set()
         self._handlers: dict[str, FanoutHandler] = {}
         self._listen_tasks: dict[str, asyncio.Task[None]] = {}
         self._closed = False
+
+    async def _probe_postgres_dsn(self) -> str | None:
+        if self._is_postgres is not None:
+            return self._pg_dsn if self._is_postgres else None
+        async with self._session_factory() as probe_db:
+            bind = probe_db.get_bind() if hasattr(probe_db, "get_bind") else None
+            if bind is None or bind.dialect.name != "postgresql":
+                self._is_postgres = False
+                return None
+            url = bind.url.render_as_string(hide_password=False)
+        self._pg_dsn = url.replace("postgresql+psycopg://", "postgresql://").replace(
+            "postgresql+asyncpg://", "postgresql://"
+        )
+        self._is_postgres = True
+        return self._pg_dsn
+
+    def _ensure_notify_flusher(self) -> None:
+        if self._closed or self._notify_sender is not None:
+            return
+        if self._notify_flush_task is not None and not self._notify_flush_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._notify_flush_task = loop.create_task(
+            self._notify_flush_loop(),
+            name=f"campfire-pg-notify-flush-{self.worker_id}",
+        )
+
+    async def _send_notify_batch(self, batch: list[tuple[str, str]]) -> None:
+        if not batch:
+            return
+        dsn = await self._probe_postgres_dsn()
+        if not dsn:
+            return
+        try:
+            import psycopg
+        except ImportError:
+            logger.warning("psycopg not installed; PostgresWsFanout publisher disabled")
+            return
+
+        if self._notify_conn is None or getattr(self._notify_conn, "closed", False):
+            self._notify_conn = await psycopg.AsyncConnection.connect(dsn, autocommit=True)
+        conn = self._notify_conn
+        try:
+            async with conn.pipeline():
+                for chan, payload in batch:
+                    await conn.execute("SELECT pg_notify(%s, %s)", (chan, payload))
+        except Exception as exc:
+            logger.warning(
+                "PostgresWsFanout batched notify failed; resetting connection",
+                extra={"worker_id": self.worker_id, "error": type(exc).__name__},
+            )
+            with contextlib.suppress(Exception):
+                await conn.close()
+            self._notify_conn = None
+
+    async def _notify_flush_loop(self) -> None:
+        while True:
+            first = await self._notify_queue.get()
+            if first is None:
+                self._notify_queue.task_done()
+                break
+            batch: list[tuple[str, str]] = [first]
+            self._notify_queue.task_done()
+            deadline = asyncio.get_running_loop().time() + self._batch_window_seconds
+            stop_after = False
+            while len(batch) < self._max_batch_size:
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    break
+                try:
+                    item = await asyncio.wait_for(self._notify_queue.get(), timeout=remaining)
+                except TimeoutError:
+                    break
+                self._notify_queue.task_done()
+                if item is None:
+                    stop_after = True
+                    break
+                batch.append(item)
+            try:
+                await self._send_notify_batch(batch)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "PostgresWsFanout notify batch loop error",
+                    extra={"error": type(exc).__name__},
+                )
+            if stop_after:
+                break
+
+    async def flush(self) -> None:
+        """Drain any queued batched ``pg_notify`` events."""
+        if self._notify_flush_task is None or self._notify_flush_task.done():
+            return
+        await self._notify_queue.join()
 
     async def publish(self, channel: str, event: dict[str, Any]) -> None:
         pg_channel = _validate_pg_channel_name(channel)
@@ -175,19 +288,21 @@ class PostgresWsFanout:
             await self._notify_sender(pg_channel, wire_payload)
             return
 
-        async with self._session_factory() as db:
-            bind = db.get_bind() if hasattr(db, "get_bind") else None
-            if bind is not None and bind.dialect.name == "postgresql":
-                await db.execute(
-                    text("SELECT pg_notify(:chan, :payload)"),
-                    {"chan": pg_channel, "payload": wire_payload},
-                )
-                await db.commit()
-            else:
-                logger.debug(
-                    "skipping pg_notify on non-postgresql dialect",
-                    extra={"channel": pg_channel, "worker_id": self.worker_id},
-                )
+        dsn = await self._probe_postgres_dsn()
+        if not dsn:
+            logger.debug(
+                "skipping pg_notify on non-postgresql dialect",
+                extra={"channel": pg_channel, "worker_id": self.worker_id},
+            )
+            return
+        self._ensure_notify_flusher()
+        try:
+            self._notify_queue.put_nowait((pg_channel, wire_payload))
+        except asyncio.QueueFull:
+            logger.warning(
+                "dropping pg_notify event because notify queue is full",
+                extra={"channel": pg_channel, "worker_id": self.worker_id},
+            )
 
     async def dispatch_raw_notification(self, channel: str, raw_payload: str) -> bool:
         """Process one received NOTIFY payload. Returns ``True`` if dispatched to a handler."""
@@ -246,18 +361,23 @@ class PostgresWsFanout:
             await db.commit()
             return int(res.rowcount or 0)
 
+    async def _dispatch_overflow_async(self, channel: str, raw_payload: str) -> None:
+        async with self._overflow_sem:
+            try:
+                await self.dispatch_raw_notification(channel, raw_payload)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "PostgresWsFanout overflow dispatch failed",
+                    extra={"channel": channel, "error": type(exc).__name__},
+                )
+
     async def _pg_listen_loop(self, pg_channel: str) -> None:
         """Background psycopg3 async LISTEN loop when running on PostgreSQL."""
-        async with self._session_factory() as probe_db:
-            bind = probe_db.get_bind() if hasattr(probe_db, "get_bind") else None
-            if bind is None or bind.dialect.name != "postgresql":
-                return
-            url = bind.url.render_as_string(hide_password=False)
-
-        # Normalize SQLAlchemy URL to plain libpq/psycopg DSN.
-        dsn = url.replace("postgresql+psycopg://", "postgresql://").replace(
-            "postgresql+asyncpg://", "postgresql://"
-        )
+        dsn = await self._probe_postgres_dsn()
+        if not dsn:
+            return
         try:
             import psycopg
         except ImportError:
@@ -271,7 +391,14 @@ class PostgresWsFanout:
                     async for notify in conn.notifies():
                         if self._closed:
                             break
-                        await self.dispatch_raw_notification(notify.channel, notify.payload)
+                        if '"__overflow_id__"' in notify.payload:
+                            task = asyncio.create_task(
+                                self._dispatch_overflow_async(notify.channel, notify.payload)
+                            )
+                            self._dispatch_tasks.add(task)
+                            task.add_done_callback(self._dispatch_tasks.discard)
+                        else:
+                            await self.dispatch_raw_notification(notify.channel, notify.payload)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -307,6 +434,25 @@ class PostgresWsFanout:
         self._closed = True
         for channel in list(self._listen_tasks.keys()):
             await self.unsubscribe(channel)
+        if self._notify_flush_task is not None and not self._notify_flush_task.done():
+            with contextlib.suppress(asyncio.QueueFull):
+                self._notify_queue.put_nowait(None)
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await asyncio.wait_for(self._notify_flush_task, timeout=2.0)
+        self._notify_flush_task = None
+        if self._dispatch_tasks:
+            pending = list(self._dispatch_tasks)
+            self._dispatch_tasks.clear()
+            for task in pending:
+                if not task.done():
+                    task.cancel()
+            for task in pending:
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+        if self._notify_conn is not None:
+            with contextlib.suppress(Exception):
+                await self._notify_conn.close()
+            self._notify_conn = None
         self._handlers.clear()
 
 
