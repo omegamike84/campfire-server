@@ -68,7 +68,7 @@ from campfire_server.security.deps import (
     get_current_auth,
     get_db,
 )
-from campfire_server.security.rate_limit import check_rate_limit
+from campfire_server.security.rate_limit import acheck_rate_limit
 from campfire_server.security.tokens import b64_encode, decode_b64_bytes
 from campfire_server.ws_hub import AppWsHub
 
@@ -322,7 +322,7 @@ async def upload_prekeys(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> UploadPrekeysResponse:
     """Upload or rotate caller device's PQ-hybrid SPK and add OPKs."""
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "prekeys_upload",
         limit=30,
@@ -533,7 +533,7 @@ async def claim_user_prekeys(
     """Claim prekey bundles for ``user_id``'s active devices, consuming 1 OPK per device."""
     ensure_not_guest(auth)
     ensure_not_bot(auth)
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "prekeys_claim",
         limit=60,
@@ -569,7 +569,7 @@ async def s2s_claim_user_prekeys(
 ) -> PrekeyBundlesResponse:
     """Signed S2S endpoint returning prekey bundles for a local active non-bot user."""
     verified = await verify_s2s_request(request, db, require_peered=False)
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "s2s_prekeys_claim_origin",
         limit=60,
@@ -644,7 +644,7 @@ async def s2s_claim_user_prekeys(
                 detail="peer_not_trusted",
             )
 
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "s2s_prekeys_claim_target",
         limit=30,
@@ -1039,7 +1039,7 @@ async def ack_dm_messages(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> DmAckResponse:
     """Acknowledge receipt of queued 1:1 DM messages on the caller's active device."""
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "dm_ack",
         limit=120,

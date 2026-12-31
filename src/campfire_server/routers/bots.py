@@ -50,7 +50,7 @@ from campfire_server.security.deps import (
     get_db,
     require_role,
 )
-from campfire_server.security.rate_limit import check_rate_limit
+from campfire_server.security.rate_limit import acheck_rate_limit
 from campfire_server.security.server_secrets import encrypt_mod_log_note
 from campfire_server.security.tokens import generate_bot_token
 from campfire_server.ws_hub import AppWsHub
@@ -367,7 +367,7 @@ async def create_bot(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> CreateBotResponse:
     """Create a scoped bot user (``role='member'``) and return its one-time ``cfb_`` token."""
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "admin_bot_create",
         limit=20,
@@ -1097,7 +1097,10 @@ async def grant_bot_channel(
 
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
     if ws_hub is not None:
-        ws_hub.grant_bot_channel(bot_id, channel_id)
+        if hasattr(ws_hub, "agrant_bot_channel"):
+            await ws_hub.agrant_bot_channel(bot_id, channel_id)
+        else:
+            ws_hub.grant_bot_channel(bot_id, channel_id)
         if created:
             await ws_hub.broadcast_channel(
                 channel_id,
@@ -1388,7 +1391,7 @@ async def put_my_bot_commands(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Only bot accounts may register command manifests",
         )
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "bot_commands_put",
         limit=20,

@@ -26,7 +26,7 @@ from campfire_server.routers.friends import ensure_dm_not_blocked
 from campfire_server.routers.rooms import get_channel_member_ids
 from campfire_server.routers.schemas import ReactionSummary
 from campfire_server.security.deps import AuthContext, get_current_auth, get_db
-from campfire_server.security.rate_limit import check_rate_limit
+from campfire_server.security.rate_limit import acheck_rate_limit
 from campfire_server.security.tokens import b64_encode, decode_b64_bytes
 from campfire_server.ws_hub import AppWsHub
 
@@ -164,7 +164,7 @@ async def add_reaction(
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> ReactionsResponse:
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "channel_reaction",
         limit=120,
@@ -308,7 +308,7 @@ async def remove_reaction(
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> Response:
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "channel_reaction",
         limit=120,

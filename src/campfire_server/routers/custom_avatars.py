@@ -41,7 +41,7 @@ from campfire_server.security.deps import (
     get_current_auth,
     get_db,
 )
-from campfire_server.security.rate_limit import check_rate_limit
+from campfire_server.security.rate_limit import acheck_rate_limit
 from campfire_server.security.tokens import b64_encode, decode_b64_bytes
 
 logger = logging.getLogger("campfire_server.routers.custom_avatars")
@@ -142,7 +142,7 @@ async def create_avatar_asset(
 ) -> AvatarAssetPublic:
     ensure_not_bot(auth, "Bots cannot upload custom avatar assets")
     ensure_not_guest(auth, "Guests cannot use custom avatar assets")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "avatar_asset_create",
         limit=20,
@@ -242,7 +242,7 @@ async def upload_avatar_asset_blob(
 ) -> AvatarAssetPublic:
     ensure_not_bot(auth, "Bots cannot upload custom avatar assets")
     ensure_not_guest(auth, "Guests cannot use custom avatar assets")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "avatar_asset_blob_upload",
         limit=10,

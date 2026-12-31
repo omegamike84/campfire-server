@@ -23,7 +23,7 @@ from campfire_server.security.deps import (
     get_db,
     invalidate_auth_cache,
 )
-from campfire_server.security.rate_limit import check_rate_limit
+from campfire_server.security.rate_limit import acheck_rate_limit
 
 router = APIRouter(prefix="/api/v1/avatars", tags=["avatars"])
 
@@ -183,7 +183,7 @@ async def create_avatar_preset(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> AvatarPresetPublic:
     ensure_not_guest(auth, "Guests cannot manage avatar presets")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "avatars_write",
         limit=_AVATAR_WRITE_RATE_LIMIT,
@@ -246,7 +246,7 @@ async def upsert_avatar_preset(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> AvatarPresetPublic:
     ensure_not_guest(auth, "Guests cannot manage avatar presets")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "avatars_write",
         limit=_AVATAR_WRITE_RATE_LIMIT,
@@ -338,7 +338,7 @@ async def delete_avatar_preset(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> Response:
     ensure_not_guest(auth, "Guests cannot manage avatar presets")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "avatars_write",
         limit=_AVATAR_WRITE_RATE_LIMIT,
@@ -409,7 +409,7 @@ async def set_channel_avatar_override(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> ChannelAvatarOverridePublic:
     ensure_not_guest(auth, "Guests cannot manage avatar presets")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "avatars_write",
         limit=_AVATAR_WRITE_RATE_LIMIT,
@@ -471,7 +471,7 @@ async def delete_channel_avatar_override(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> Response:
     ensure_not_guest(auth, "Guests cannot manage avatar presets")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "avatars_write",
         limit=_AVATAR_WRITE_RATE_LIMIT,

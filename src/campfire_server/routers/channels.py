@@ -91,7 +91,7 @@ from campfire_server.security.deps import (
     get_db,
     require_role,
 )
-from campfire_server.security.rate_limit import check_rate_limit
+from campfire_server.security.rate_limit import acheck_rate_limit
 from campfire_server.security.tokens import b64_encode, decode_b64_bytes
 from campfire_server.ws_hub import AppWsHub
 
@@ -1866,7 +1866,7 @@ async def create_channel_epoch(
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> EpochPublic:
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "channel_epoch",
         limit=10,
@@ -1982,7 +1982,7 @@ async def upload_cek_envelopes(
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> UploadEnvelopesResponse:
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "cek_envelopes_upload",
         limit=120,
@@ -2478,7 +2478,10 @@ async def upload_cek_envelopes(
         ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
         if ws_hub is not None:
             for g_uid, g_dom in guests_to_grant_ws:
-                ws_hub.grant_guest_channel(g_uid, ch_id, home_domain=g_dom)
+                if hasattr(ws_hub, "agrant_guest_channel"):
+                    await ws_hub.agrant_guest_channel(g_uid, ch_id, home_domain=g_dom)
+                else:
+                    ws_hub.grant_guest_channel(g_uid, ch_id, home_domain=g_dom)
             await ws_hub.send_to_users(
                 [rec_uid for rec_uid, _ in recipient_user_info],
                 "cek_envelope_available",
@@ -2650,7 +2653,7 @@ async def post_channel_treekem_commit(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="treekem_v2 is disabled until all clients support live treekem_commit sync",
         )
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "treekem_commit",
         limit=30,

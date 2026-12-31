@@ -1066,6 +1066,8 @@ def create_app(
     app.state.dm_calls = dm_calls_manager or DmCallManager()
     app.state.campfire_lit_state = hearth.CampfireLitTracker()
     app.state.ws_hub = ws_hub or AppWsHub(fanout_backend=ws_fanout_backend)
+    if hasattr(app.state.ws_hub, "set_auth_cache"):
+        app.state.ws_hub.set_auth_cache(app.state.auth_cache)
     if hasattr(app.state.ws_hub, "set_activity_cleared_callback"):
 
         async def _on_disconnect_activity_cleared(

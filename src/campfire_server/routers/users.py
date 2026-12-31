@@ -27,7 +27,7 @@ from campfire_server.security.deps import (
     invalidate_auth_cache,
 )
 from campfire_server.security.images import validate_image_bytes
-from campfire_server.security.rate_limit import check_rate_limit
+from campfire_server.security.rate_limit import acheck_rate_limit
 from campfire_server.security.tokens import decode_b64_bytes
 from campfire_server.ws_hub import AppWsHub
 
@@ -253,7 +253,7 @@ async def upload_my_avatar(
 ) -> UserDirectoryEntry:
     """Upload or replace the caller's profile avatar (PNG/WebP, 16..256 px, <= 256 KiB)."""
     ensure_not_guest(auth, "Guests cannot modify avatars on this server")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "user_avatar_update",
         limit=10,
@@ -308,7 +308,7 @@ async def delete_my_avatar(
 ) -> UserDirectoryEntry:
     """Clear the caller's profile avatar."""
     ensure_not_guest(auth, "Guests cannot modify avatars on this server")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "user_avatar_delete",
         limit=10,
@@ -349,7 +349,7 @@ async def get_user_avatar(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> Response:
     """Serve a user's avatar with strict CSP/nosniff headers and ETag 304 caching."""
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "user_avatar_get",
         limit=120,

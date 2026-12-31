@@ -440,6 +440,50 @@ async def acheck_rate_limit(
     )
 
 
+async def acheck_weighted_rate_limit(
+    request: HTTPConnection,
+    bucket: str,
+    *,
+    weight: int,
+    limit: int,
+    window_seconds: float,
+    extra_key: str | None = None,
+    include_ip: bool = False,
+) -> None:
+    """Async weighted rate-limit check using configured distributed backend when available."""
+    dist_limiter = getattr(request.app.state, "distributed_rate_limiter", None)
+    if dist_limiter is not None and hasattr(dist_limiter, "acheck_weighted"):
+        if extra_key is not None and not include_ip:
+            key = f"{bucket}:{extra_key}"
+        else:
+            ip = get_client_ip(request)
+            key = f"{bucket}:{ip}" if extra_key is None else f"{bucket}:{ip}:{extra_key}"
+        try:
+            await dist_limiter.acheck_weighted(
+                key,
+                weight=weight,
+                limit=limit,
+                window_seconds=window_seconds,
+            )
+            return
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "distributed weighted rate limiter failed; falling back to local limiter",
+                extra={"bucket": bucket, "error": type(exc).__name__},
+            )
+    check_weighted_rate_limit(
+        request,
+        bucket,
+        weight=weight,
+        limit=limit,
+        window_seconds=window_seconds,
+        extra_key=extra_key,
+        include_ip=include_ip,
+    )
+
+
 async def acheck_not_limited(
     request: HTTPConnection,
     bucket: str,

@@ -76,7 +76,7 @@ from campfire_server.security.deps import (
     get_db,
     require_role,
 )
-from campfire_server.security.rate_limit import check_rate_limit, check_weighted_rate_limit
+from campfire_server.security.rate_limit import acheck_rate_limit, acheck_weighted_rate_limit
 from campfire_server.security.server_secrets import encrypt_mod_log_note
 from campfire_server.security.tokens import b64_encode, decode_b64_bytes, ensure_utc
 from campfire_server.ws_hub import AppWsHub
@@ -329,7 +329,7 @@ async def post_message(
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> MessagePublic:
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "channel_message",
         limit=60,
@@ -412,7 +412,7 @@ async def post_message(
         min_len=AES256GCM_TAG_LEN,
         max_len=_MAX_CIPHERTEXT_BYTES,
     )
-    check_weighted_rate_limit(
+    await acheck_weighted_rate_limit(
         request,
         "channel_message_bytes",
         weight=len(ciphertext),
@@ -828,7 +828,7 @@ async def import_message_batch(
 ) -> ImportMessageBatchResponse:
     """Idempotently import a batch of client-encrypted historical messages."""
     await ensure_staff_mfa_enrolled(db, auth)
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "channel_import_batch",
         limit=300,
@@ -1127,7 +1127,7 @@ async def edit_message(
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> MessagePublic:
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "channel_message_edit",
         limit=60,
@@ -1206,7 +1206,7 @@ async def edit_message(
         min_len=AES256GCM_TAG_LEN,
         max_len=_MAX_CIPHERTEXT_BYTES,
     )
-    check_weighted_rate_limit(
+    await acheck_weighted_rate_limit(
         request,
         "channel_message_bytes",
         weight=len(ciphertext),

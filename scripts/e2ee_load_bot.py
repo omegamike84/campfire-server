@@ -223,6 +223,16 @@ class _UnlimitedRateLimiter(SlidingWindowRateLimiter):
     def record_hit(self, key: str, *, window_seconds: float) -> None:
         del key, window_seconds
 
+    def check_weighted(
+        self,
+        key: str,
+        *,
+        weight: int,
+        limit: int,
+        window_seconds: float,
+    ) -> None:
+        del key, weight, limit, window_seconds
+
 
 class _FakeLiveKitService(LiveKitService):
     """Real LiveKit JWT minting & webhook verification with no-network RPC stubs."""

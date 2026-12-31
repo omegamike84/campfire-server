@@ -53,7 +53,7 @@ from campfire_server.security.deps import (
     get_db,
     invalidate_auth_cache,
 )
-from campfire_server.security.rate_limit import check_rate_limit
+from campfire_server.security.rate_limit import acheck_rate_limit
 from campfire_server.security.server_secrets import encrypt_mod_log_note
 from campfire_server.security.tokens import (
     DEVICE_SELF_SIG_DOMAIN,
@@ -121,7 +121,7 @@ async def register_device(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> DeviceKeyPublic:
     ensure_not_guest(auth, "Guests cannot register devices")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "keys_register_device",
         limit=10,

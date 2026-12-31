@@ -89,7 +89,7 @@ from campfire_server.security.deps import (
     get_db,
     require_role,
 )
-from campfire_server.security.rate_limit import check_rate_limit
+from campfire_server.security.rate_limit import acheck_rate_limit
 from campfire_server.security.server_secrets import encrypt_mod_log_note
 from campfire_server.security.ssrf import (
     SsrfValidationError,
@@ -902,7 +902,7 @@ async def federation_migration_notify(
     """Public S2S endpoint allowing peers to auto-follow a verified migration certificate."""
     import json
 
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "federation_migration_notify",
         limit=30,
@@ -1063,7 +1063,7 @@ async def register_hearth_keeper(
     """Register or update the authenticated member as a Hearth Keeper."""
     ensure_not_guest(auth)
     ensure_not_bot(auth)
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "keeper_register",
         limit=10,
@@ -1112,7 +1112,7 @@ async def get_hearth_keeper_status(
     """Return the caller's Hearth Keeper registration status and replication head seq."""
     ensure_not_guest(auth)
     ensure_not_bot(auth)
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "keeper_status",
         limit=60,
@@ -1147,7 +1147,7 @@ async def unregister_hearth_keeper(
     """Unregister the authenticated user as a Hearth Keeper."""
     ensure_not_guest(auth)
     ensure_not_bot(auth)
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "keeper_unregister",
         limit=10,
@@ -1170,7 +1170,7 @@ async def create_keeper_snapshot(
     ensure_not_bot(auth)
     if auth.role not in ("owner", "admin"):
         await _require_registered_keeper(db, auth)
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "keeper_snapshot",
         limit=2,
@@ -1584,7 +1584,7 @@ async def get_keeper_replication_log(
 ) -> ReplicationLogPageResponse:
     """Return hash-chained zero-plaintext replication log entries for a registered keeper."""
     keeper = await _require_registered_keeper(db, auth)
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "keeper_log",
         limit=60,
@@ -1637,7 +1637,7 @@ async def download_keeper_blob(
 ) -> StreamingResponse:
     """Stream raw encrypted ``.enc`` blob strictly for registered Hearth Keepers."""
     await _require_registered_keeper(db, auth)
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "keeper_blobs",
         limit=120,

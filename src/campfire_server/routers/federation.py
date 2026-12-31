@@ -111,7 +111,7 @@ from campfire_server.security.deps import (
     get_db,
     require_role,
 )
-from campfire_server.security.rate_limit import acheck_rate_limit, check_rate_limit
+from campfire_server.security.rate_limit import acheck_rate_limit
 from campfire_server.security.server_secrets import decrypt_mod_log_note, encrypt_mod_log_note
 from campfire_server.security.ssrf import (
     SsrfValidationError,
@@ -2474,7 +2474,7 @@ async def mint_passport(
     """Mint a short-lived Hybrid PQ Guest Passport for visiting a peered server."""
     ensure_not_guest(auth, "Guests cannot mint guest passports")
     ensure_not_bot(auth, "Bots cannot mint guest passports")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "federation_mint_passport",
         limit=20,
@@ -3116,7 +3116,10 @@ async def guest_enter_channel(
         # receive pre-rotation epoch messages; upload_cek_envelopes grants WS access
         # as soon as the new epoch envelopes are stored.
         if not rotation_needed:
-            ws_hub.grant_guest_channel(guest_uid, ch_id, home_domain=guest_domain)
+            if hasattr(ws_hub, "agrant_guest_channel"):
+                await ws_hub.agrant_guest_channel(guest_uid, ch_id, home_domain=guest_domain)
+            else:
+                ws_hub.grant_guest_channel(guest_uid, ch_id, home_domain=guest_domain)
         await ws_hub.broadcast_channel(
             ch_id,
             None,

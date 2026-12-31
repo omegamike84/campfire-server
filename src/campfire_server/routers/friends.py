@@ -43,7 +43,7 @@ from campfire_server.security.deps import (
     get_current_auth,
     get_db,
 )
-from campfire_server.security.rate_limit import check_rate_limit
+from campfire_server.security.rate_limit import acheck_rate_limit
 from campfire_server.security.tokens import b64_encode
 from campfire_server.ws_hub import AppWsHub
 
@@ -248,7 +248,7 @@ async def send_friend_request(
     """Send a local friend request (or auto-accept if a reverse pending request exists)."""
     ensure_not_bot(auth, "Bots cannot use friends endpoints")
     ensure_not_guest(auth, "Guests cannot use friends endpoints")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "friend_request",
         limit=30,
@@ -588,7 +588,7 @@ async def accept_friend_request(
     """Accept an incoming pending friend request."""
     ensure_not_bot(auth, "Bots cannot use friends endpoints")
     ensure_not_guest(auth, "Guests cannot use friends endpoints")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "friend_accept",
         limit=30,
@@ -744,7 +744,7 @@ async def remove_friend(
     """Remove a pending or accepted friendship without ever deleting the other user's block."""
     ensure_not_bot(auth, "Bots cannot use friends endpoints")
     ensure_not_guest(auth, "Guests cannot use friends endpoints")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "friend_remove",
         limit=30,
@@ -839,7 +839,7 @@ async def block_user(
     """Block a user (replaces caller's row, deletes target's non-blocked row silently)."""
     ensure_not_bot(auth, "Bots cannot use friends endpoints")
     ensure_not_guest(auth, "Guests cannot use friends endpoints")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "friend_block",
         limit=30,
@@ -1056,7 +1056,7 @@ async def unblock_user(
     """Remove the caller's block entry for ``peer_user_id``."""
     ensure_not_bot(auth, "Bots cannot use friends endpoints")
     ensure_not_guest(auth, "Guests cannot use friends endpoints")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "friend_unblock",
         limit=30,

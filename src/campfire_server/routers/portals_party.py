@@ -101,7 +101,7 @@ from campfire_server.security.deps import (
     get_db,
     require_role,
 )
-from campfire_server.security.rate_limit import check_rate_limit
+from campfire_server.security.rate_limit import acheck_rate_limit
 from campfire_server.security.ssrf import (
     SsrfValidationError,
     validate_and_resolve_federation_url,
@@ -1496,7 +1496,7 @@ async def webfinger(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> Response:
     """RFC 7033 WebFinger discovery returning ``application/jrd+json``."""
-    check_rate_limit(request, "webfinger", limit=60, window_seconds=60)
+    await acheck_rate_limit(request, "webfinger", limit=60, window_seconds=60)
     raw = resource.strip()
     if not raw.lower().startswith("acct:"):
         raise HTTPException(

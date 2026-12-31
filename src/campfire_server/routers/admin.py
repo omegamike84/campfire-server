@@ -68,7 +68,7 @@ from campfire_server.security.deps import (
     require_role,
 )
 from campfire_server.security.images import validate_image_bytes
-from campfire_server.security.rate_limit import check_rate_limit
+from campfire_server.security.rate_limit import acheck_rate_limit
 from campfire_server.security.server_secrets import (
     decrypt_mod_log_note,
     encrypt_mod_log_note,
@@ -1531,7 +1531,7 @@ async def upload_server_icon(
     auth: AuthContext = Depends(require_role("owner", "admin")),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> AdminSettingsResponse:
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "admin_server_icon",
         limit=10,
@@ -1581,7 +1581,7 @@ async def delete_server_icon(
     auth: AuthContext = Depends(require_role("owner", "admin")),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> AdminSettingsResponse:
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "admin_server_icon",
         limit=10,
@@ -1681,7 +1681,7 @@ async def get_admin_health(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> AdminHealthResponse:
     """Return operational server health diagnostics without secrets or PII."""
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "admin_health",
         limit=30,

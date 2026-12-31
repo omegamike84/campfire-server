@@ -84,7 +84,7 @@ from campfire_server.security.deps import (
     get_current_auth,
     get_db,
 )
-from campfire_server.security.rate_limit import check_rate_limit
+from campfire_server.security.rate_limit import acheck_rate_limit
 from campfire_server.security.ssrf import (
     SsrfValidationError,
     validate_and_resolve_federation_url,
@@ -639,7 +639,7 @@ async def ring_dm_call(
     """Start ringing a 1:1 (local or federated) or Group DM call."""
     ensure_not_bot(auth, "Bots cannot start DM calls")
     ensure_not_guest(auth, "Guests cannot start DM calls")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "dm_call_ring",
         limit=20,
@@ -843,7 +843,7 @@ async def accept_dm_call(
     """Accept an incoming DM call; mints a scoped Guest Passport if remote-hosted."""
     ensure_not_bot(auth, "Bots cannot accept DM calls")
     ensure_not_guest(auth, "Guests cannot accept DM calls")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "dm_call_accept",
         limit=30,
@@ -1114,7 +1114,7 @@ async def decline_dm_call(
     """Decline a ringing DM call; ends the call for 1:1 DMs or when < 2 remain."""
     ensure_not_bot(auth, "Bots cannot decline DM calls")
     ensure_not_guest(auth, "Guests cannot decline DM calls")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "dm_call_decline",
         limit=30,
@@ -1215,7 +1215,7 @@ async def end_dm_call(
     """Leave or end an active/ringing DM call."""
     ensure_not_bot(auth, "Bots cannot end DM calls")
     ensure_not_guest(auth, "Guests cannot end DM calls")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "dm_call_end",
         limit=30,
@@ -1298,7 +1298,7 @@ async def relay_p2p_signal(
     """Verify and ephemerally relay an E2EE Hybrid PQ-signed P2P file signal."""
     ensure_not_bot(auth, "Bots cannot send P2P signaling frames")
     ensure_not_guest(auth, "Guests cannot send P2P signaling frames")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "dm_p2p_signal",
         limit=120,

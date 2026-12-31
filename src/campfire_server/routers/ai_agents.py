@@ -58,7 +58,7 @@ from campfire_server.security.deps import (
     get_db,
     require_role,
 )
-from campfire_server.security.rate_limit import check_rate_limit
+from campfire_server.security.rate_limit import acheck_rate_limit
 from campfire_server.security.server_secrets import (
     AI_AGENT_API_KEY_PURPOSE,
     AI_AGENT_SOUL_MD_PURPOSE,
@@ -732,7 +732,7 @@ async def create_ai_agent(
 ) -> CreateAiAgentResponse:
     """Create an opt-in AI agent bot, its one-time ``cfb_`` token, and encrypted BYOK config."""
     await _require_ai_agents_enabled(db)
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "admin_ai_agent_create",
         limit=10,
@@ -1229,7 +1229,7 @@ async def test_ai_agent_handshake(
 ) -> AiHandshakeResponse:
     """Run an SSRF-validated async HTTP handshake probe without ever leaking the API key."""
     await _require_ai_agents_enabled(db)
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "admin_ai_agent_handshake",
         limit=10,
@@ -1552,7 +1552,7 @@ async def get_my_ai_memories(
     """Return latest ``view`` memory request for caller, or enqueue one and notify the bot."""
     ensure_not_bot(auth, "Bots cannot request AI agent memories")
     ensure_not_guest(auth, "Guests cannot access AI agent memory controls")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "ai_agent_memories_view",
         limit=20,
@@ -1653,7 +1653,7 @@ async def forget_my_ai_memories(
     """Create a ``forget`` memory purge request and emit ``ai_memory_forget`` to the bot."""
     ensure_not_bot(auth, "Bots cannot request AI agent memory deletion")
     ensure_not_guest(auth, "Guests cannot access AI agent memory controls")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "ai_agent_memories_forget",
         limit=20,

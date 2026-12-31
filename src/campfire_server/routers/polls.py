@@ -50,7 +50,7 @@ from campfire_server.security.deps import (
     get_current_auth,
     get_db,
 )
-from campfire_server.security.rate_limit import check_rate_limit
+from campfire_server.security.rate_limit import acheck_rate_limit
 from campfire_server.security.tokens import b64_encode, decode_b64_bytes, ensure_utc
 from campfire_server.ws_hub import AppWsHub
 
@@ -234,7 +234,7 @@ async def create_poll(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> PollSummary:
     ensure_not_guest(auth, "Guests cannot create polls")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "channel_poll",
         limit=20,
@@ -486,7 +486,7 @@ async def vote_poll(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> PollSummary:
     ensure_not_guest(auth, "Guests cannot vote on polls")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "poll_vote",
         limit=120,

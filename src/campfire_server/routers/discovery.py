@@ -49,7 +49,7 @@ from campfire_server.security.deps import (
     get_db,
     require_role,
 )
-from campfire_server.security.rate_limit import check_rate_limit
+from campfire_server.security.rate_limit import acheck_rate_limit
 from campfire_server.security.server_secrets import NEXUS_ADMIN_CONTACT_PURPOSE
 from campfire_server.security.ssrf import (
     SsrfValidationError,
@@ -196,7 +196,7 @@ async def get_server_card(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> ServerCardEnvelopeResponse:
     """Return this server's PQ-signed Server Card if explicitly opted in."""
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "federation_card",
         limit=_DISCOVERY_RATE_LIMIT,
@@ -230,7 +230,7 @@ async def get_federation_directory(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> FederationDirectoryResponse:
     """Return local card (if opted in) and cached verified 1-2 hop peer cards."""
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "federation_directory",
         limit=_DISCOVERY_RATE_LIMIT,

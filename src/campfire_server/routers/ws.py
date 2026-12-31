@@ -772,9 +772,15 @@ async def app_websocket(websocket: WebSocket) -> None:
     ) = auth_result
     hub: AppWsHub = websocket.app.state.ws_hub
     if is_bot:
-        hub.set_bot_channels(user_id, granted_channels)
+        if hasattr(hub, "aset_bot_channels"):
+            await hub.aset_bot_channels(user_id, granted_channels)
+        else:
+            hub.set_bot_channels(user_id, granted_channels)
     if is_guest:
-        hub.set_guest_channels(user_id, home_domain or "", granted_channels)
+        if hasattr(hub, "aset_guest_channels"):
+            await hub.aset_guest_channels(user_id, home_domain or "", granted_channels)
+        else:
+            hub.set_guest_channels(user_id, home_domain or "", granted_channels)
     conn: WsConnection
     try:
         conn, became_online = hub.register(
@@ -910,9 +916,15 @@ async def app_websocket(websocket: WebSocket) -> None:
                     reauth_grants,
                 ) = reauth_result
                 if reauth_is_bot:
-                    hub.set_bot_channels(user_id, reauth_grants)
+                    if hasattr(hub, "aset_bot_channels"):
+                        await hub.aset_bot_channels(user_id, reauth_grants)
+                    else:
+                        hub.set_bot_channels(user_id, reauth_grants)
                 if reauth_is_guest:
-                    hub.set_guest_channels(user_id, reauth_domain or "", reauth_grants)
+                    if hasattr(hub, "aset_guest_channels"):
+                        await hub.aset_guest_channels(user_id, reauth_domain or "", reauth_grants)
+                    else:
+                        hub.set_guest_channels(user_id, reauth_domain or "", reauth_grants)
                 scoped_channel_id = _extract_scoped_channel_id(websocket.app, new_token)
                 jti = new_jti
                 conn.session_jti = new_jti

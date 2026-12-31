@@ -111,7 +111,7 @@ from campfire_server.security.deps import (
     invalidate_auth_cache,
     require_role,
 )
-from campfire_server.security.rate_limit import check_rate_limit
+from campfire_server.security.rate_limit import acheck_rate_limit
 from campfire_server.security.tokens import b64_encode, decode_b64_bytes
 from campfire_server.ws_hub import AppWsHub
 
@@ -598,7 +598,7 @@ async def join_channel(
 ) -> JoinChannelResponse:
     """Reserve a room slot (30s TTL) and mint a 10-minute LiveKit JWT."""
     ensure_not_bot(auth, "Bots cannot join live media rooms")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "room_join",
         limit=30,
@@ -1988,7 +1988,7 @@ async def start_stream(
 ) -> StartStreamResponse:
     """Start or update the caller's screen/webcam stream and optional campfire surface binding."""
     ensure_not_bot(auth, "Bots cannot start media streams")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "stream_start",
         limit=30,
@@ -2205,7 +2205,7 @@ async def stop_stream(
 ) -> StopStreamResponse:
     """Stop the caller's active stream and release any surface binding."""
     ensure_not_bot(auth, "Bots cannot stop media streams")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "stream_stop",
         limit=30,
@@ -2309,7 +2309,7 @@ async def bind_surface(
 ) -> BindSurfaceResponse:
     """Bind an active broadcaster's stream to a manifest-validated campfire surface."""
     ensure_not_bot(auth, "Bots cannot bind stream surfaces")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "surface_bind",
         limit=30,
@@ -2471,7 +2471,7 @@ async def unbind_surface(
 ) -> UnbindSurfaceResponse:
     """Unbind a campfire screen surface (holder or staff only)."""
     ensure_not_bot(auth, "Bots cannot unbind stream surfaces")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "surface_unbind",
         limit=30,
@@ -2593,7 +2593,7 @@ async def leave_booth(
 ) -> LeaveBoothResponse:
     """Exit the caller's current crypto-isolated spatial booth and rotate its epoch."""
     ensure_not_bot(auth, "Bots cannot enter or leave spatial booths")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "booth_transition",
         limit=30,
@@ -2659,7 +2659,7 @@ async def enter_booth(
 ) -> BoothTransitionResponse:
     """Enter (or switch into) a crypto-isolated spatial booth defined in the scene manifest."""
     ensure_not_bot(auth, "Bots cannot enter spatial booths")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "booth_transition",
         limit=30,
@@ -2799,7 +2799,7 @@ async def upload_booth_envelopes(
 ) -> UploadBoothEnvelopesResponse:
     """Verify and relay ephemeral PQ booth key envelopes strictly to booth members."""
     ensure_not_bot(auth, "Bots cannot upload booth key envelopes")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "booth_envelopes_upload",
         limit=120,
@@ -3128,7 +3128,7 @@ async def set_posture(
 ) -> PostureResponse:
     """Update the caller's graduated presence posture inside a campfire channel."""
     ensure_not_bot(auth, "Bots cannot set room postures")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "room_posture",
         limit=30,
@@ -3220,7 +3220,7 @@ async def bard_enqueue(
 ) -> BardStateResponse:
     """Enqueue an opaque jukebox or local-stream reference into room Bard mode."""
     ensure_not_bot(auth, "Bots cannot control room Bard mode")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "bard_queue",
         limit=30,
@@ -3318,7 +3318,7 @@ async def bard_remove_item(
 ) -> BardStateResponse:
     """Remove an item from the Bard queue (queued-by, controller, or staff)."""
     ensure_not_bot(auth, "Bots cannot control room Bard mode")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "bard_queue_delete",
         limit=30,
@@ -3382,7 +3382,7 @@ async def bard_transport(
     ensure_not_bot(auth, "Bots cannot control room Bard mode")
     if payload.action in ("claim_aux", "disable", "clear"):
         ensure_not_guest(auth, "Guests cannot perform this Bard action")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "bard_transport",
         limit=60,
@@ -3446,7 +3446,7 @@ async def cowatch_transport(
 ) -> CoWatchStateResponse:
     """Start, stop, or control synchronized Co-Watch playback in a room."""
     ensure_not_bot(auth, "Bots cannot control room Co-Watch")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "cowatch_transport",
         limit=60,
@@ -3514,7 +3514,7 @@ async def cowatch_handoff(
 ) -> CoWatchStateResponse:
     """Coordinate Co-Watch 'Pass the Remote' presenter handoff."""
     ensure_not_bot(auth, "Bots cannot control room Co-Watch")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "cowatch_handoff",
         limit=30,
@@ -3802,7 +3802,7 @@ async def open_table(
 ) -> TableSessionResponse:
     """Open an ephemeral tabletop WASM session with a monotonic ``table_epoch``."""
     ensure_not_bot(auth, "Bots cannot open tabletop sessions")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "table_open",
         limit=30,
@@ -3893,7 +3893,7 @@ async def seat_table(
 ) -> TableSessionResponse:
     """Join or leave a seat at an open ephemeral tabletop session."""
     ensure_not_bot(auth, "Bots cannot sit at tabletop sessions")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "table_seat",
         limit=60,
@@ -3987,7 +3987,7 @@ async def close_table(
 ) -> TableSessionResponse:
     """Close an ephemeral tabletop session and purge its RAM envelopes & slices."""
     ensure_not_bot(auth, "Bots cannot close tabletop sessions")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "table_close",
         limit=30,
@@ -4058,7 +4058,7 @@ async def upload_table_envelope(
 ) -> TableEnvelopeResponse:
     """Verify and relay an ephemeral signed tabletop state/RNG envelope strictly in RAM."""
     ensure_not_bot(auth, "Bots cannot upload tabletop envelopes")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "table_envelope",
         limit=180,
@@ -4244,7 +4244,7 @@ async def upload_table_slices(
 ) -> UploadTableSlicesResponse:
     """Verify and relay PQ-wrapped private seat slices strictly to target devices."""
     ensure_not_bot(auth, "Bots cannot upload tabletop private slices")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "table_slices_upload",
         limit=120,

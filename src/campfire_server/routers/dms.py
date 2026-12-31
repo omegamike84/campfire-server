@@ -57,7 +57,7 @@ from campfire_server.security.deps import (
     get_current_auth,
     get_db,
 )
-from campfire_server.security.rate_limit import check_rate_limit
+from campfire_server.security.rate_limit import acheck_rate_limit
 from campfire_server.security.tokens import b64_encode, decode_b64_bytes
 from campfire_server.ws_hub import AppWsHub
 
@@ -624,7 +624,7 @@ async def create_or_get_dm(
     """Idempotently create or fetch a 1:1 local E2EE DM thread."""
     ensure_not_bot(auth, "Bots cannot use direct message endpoints")
     ensure_not_guest(auth, "Guests cannot use direct message endpoints")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "dm_create",
         limit=20,
@@ -846,7 +846,7 @@ async def create_group_dm(
     """Create a zero-plaintext E2EE Group DM thread with 3..16 local active members."""
     ensure_not_bot(auth, "Bots cannot use direct message endpoints")
     ensure_not_guest(auth, "Guests cannot use direct message endpoints")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "group_dm_create",
         limit=10,

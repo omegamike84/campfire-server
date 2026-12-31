@@ -342,16 +342,29 @@ def invalidate_auth_cache(
     device_id: UUID | None = None,
     session_id: UUID | None = None,
 ) -> None:
-    """Immediately evict matching entries from the request/app auth session cache."""
-    cache = get_auth_cache(app_or_request)
-    if cache is None:
-        return
-    if session_id is not None:
-        cache.invalidate_session(session_id)
-    if user_id is not None and device_id is not None:
-        cache.invalidate_device(user_id, device_id)
-    elif user_id is not None:
-        cache.invalidate_user(user_id)
+    """Immediately evict matching entries locally and fan out invalidation to siblings."""
+    if hasattr(app_or_request, "app"):
+        state = getattr(app_or_request.app, "state", None)
+    elif hasattr(app_or_request, "state"):
+        state = app_or_request.state
+    else:
+        state = app_or_request
+    cache = getattr(state, "auth_cache", None) if state is not None else None
+    if isinstance(cache, AuthSessionCache):
+        if session_id is not None:
+            cache.invalidate_session(session_id)
+        if user_id is not None and device_id is not None:
+            cache.invalidate_device(user_id, device_id)
+        elif user_id is not None:
+            cache.invalidate_user(user_id)
+    ws_hub = getattr(state, "ws_hub", None) if state is not None else None
+    sched = (
+        getattr(ws_hub, "schedule_auth_cache_invalidation", None)
+        if ws_hub is not None
+        else None
+    )
+    if callable(sched):
+        sched(user_id=user_id, device_id=device_id, session_id=session_id)
 
 
 _BOT_LAST_USED_THROTTLE_SECONDS = 60.0

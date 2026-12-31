@@ -50,7 +50,7 @@ from campfire_server.security.deps import (
     get_db,
     require_role,
 )
-from campfire_server.security.rate_limit import check_rate_limit
+from campfire_server.security.rate_limit import acheck_rate_limit
 from campfire_server.security.tokens import b64_encode, decode_b64_bytes
 from campfire_server.ws_hub import AppWsHub
 
@@ -217,7 +217,7 @@ async def create_custom_room(
     auth: AuthContext = Depends(require_role("owner", "admin")),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> CustomRoomPublic:
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "custom_room_create",
         limit=20,
@@ -390,7 +390,7 @@ async def upload_custom_room_blob(
     auth: AuthContext = Depends(require_role("owner", "admin")),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> CustomRoomPublic:
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "custom_room_blob_upload",
         limit=10,
