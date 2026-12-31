@@ -108,6 +108,11 @@ _MAX_NAME_CIPHERTEXT_BYTES = 4096
 _ENVELOPE_SIG_VERIFY_CONCURRENCY = 4
 
 
+class ChannelOccupantPublic(BaseModel):
+    user_id: str
+    display_name: str = ""
+
+
 class ChannelPublic(BaseModel):
     id: UUID
     name: str
@@ -128,6 +133,7 @@ class ChannelPublic(BaseModel):
     workshop_id: str | None = None
     max_occupants: int
     occupant_count: int = 0
+    occupants: list[ChannelOccupantPublic] = Field(default_factory=list)
     has_bots: bool = False
     bot_count: int = 0
     bot_names: list[str] = Field(default_factory=list)
@@ -472,6 +478,7 @@ def _channel_to_public(
     row: Channel,
     *,
     occupant_count: int = 0,
+    occupants: list[ChannelOccupantPublic] | list[dict[str, str]] | None = None,
     bot_names: list[str] | None = None,
     ai_agents: list[AiAgentBadgePublic] | None = None,
     active_bridges: list[BridgeBadgePublic] | None = None,
@@ -479,6 +486,10 @@ def _channel_to_public(
     names = list(bot_names) if bot_names else []
     badges = list(ai_agents) if ai_agents else []
     bridges = list(active_bridges) if active_bridges else []
+    occ_list = [
+        ChannelOccupantPublic(**item) if isinstance(item, dict) else item
+        for item in (occupants or [])
+    ]
     from campfire_server.routers.traces import compute_decayed_ember_warmth
 
     warmth, tier = compute_decayed_ember_warmth(
@@ -506,6 +517,7 @@ def _channel_to_public(
         workshop_id=row.workshop_id,
         max_occupants=row.max_occupants,
         occupant_count=occupant_count,
+        occupants=occ_list,
         has_bots=bool(names),
         bot_count=len(names),
         bot_names=names,
@@ -640,6 +652,11 @@ async def list_channels(
         _channel_to_public(
             row,
             occupant_count=room_state.occupancy_count(row.id) if room_state is not None else 0,
+            occupants=(
+                room_state.occupant_summaries(row.id)
+                if room_state is not None and row.type == "video"
+                else None
+            ),
             bot_names=bots_by_channel.get(row.id),
             ai_agents=ai_agents_by_channel.get(row.id),
             active_bridges=bridges_by_channel.get(row.id),
@@ -684,6 +701,11 @@ async def get_channel(
     return _channel_to_public(
         channel,
         occupant_count=room_state.occupancy_count(channel.id) if room_state is not None else 0,
+        occupants=(
+            room_state.occupant_summaries(channel.id)
+            if room_state is not None and channel.type == "video"
+            else None
+        ),
         bot_names=bots_by_channel.get(channel.id),
         ai_agents=ai_agents_by_channel.get(channel.id),
         active_bridges=bridges_by_channel.get(channel.id),
@@ -1169,6 +1191,7 @@ async def update_channel(
                             "channel_id": str(ch_id),
                             "occupant_count": leave_result.occupant_count,
                             "max_occupants": ch_max_occupants,
+                            "occupants": room_state.occupant_summaries(ch_id),
                         },
                         exclude_user_id=occ_uid,
                     )
@@ -1763,6 +1786,7 @@ async def remove_channel_member(
                         "channel_id": str(ch_id),
                         "occupant_count": leave_result.occupant_count,
                         "max_occupants": ch_max_occupants,
+                        "occupants": room_state.occupant_summaries(ch_id),
                     },
                     exclude_user_id=user_id,
                 )

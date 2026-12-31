@@ -715,6 +715,7 @@ class _ChannelRoom:
     occupants: dict[str, OccupantState] = field(default_factory=dict)
     reservations: dict[str, float] = field(default_factory=dict)
     reservation_domains: dict[str, str] = field(default_factory=dict)
+    reservation_names: dict[str, str] = field(default_factory=dict)
     seats: dict[str, str] = field(default_factory=dict)
     streams: dict[str, StreamSlotState] = field(default_factory=dict)
     surface_bindings: dict[str, str] = field(default_factory=dict)
@@ -845,6 +846,7 @@ class RoomStateManager:
         for uid in expired:
             del room.reservations[uid]
             room.reservation_domains.pop(uid, None)
+            room.reservation_names.pop(uid, None)
             if uid not in room.occupants:
                 room.pending_postures.pop(uid, None)
                 self._remove_user_from_parties_unlocked(room.channel_id, room, uid)
@@ -1034,6 +1036,16 @@ class RoomStateManager:
             return 0
         return len(room.occupants)
 
+    def occupant_summaries(self, channel_id: str | UUID) -> list[dict[str, str]]:
+        """Return active occupant user IDs and display names for a channel."""
+        room = self._rooms.get(_norm_id(channel_id))
+        if room is None:
+            return []
+        return [
+            {"user_id": occ.user_id, "display_name": occ.display_name}
+            for occ in room.occupants.values()
+        ]
+
     def occupant_ids(self, channel_id: str | UUID) -> set[str]:
         """Return normalized user IDs currently active or holding a live reservation."""
         room = self._rooms.get(_norm_id(channel_id))
@@ -1118,6 +1130,8 @@ class RoomStateManager:
         user_id: str | UUID,
         max_occupants: int,
         ttl_s: float = DEFAULT_RESERVATION_TTL_S,
+        *,
+        display_name: str = "",
     ) -> bool:
         """Reserve a join slot if ``occupants + pending_reservations < max_occupants``."""
         ckey = _norm_id(channel_id)
@@ -1134,6 +1148,8 @@ class RoomStateManager:
                 return True
             if ukey in room.reservations:
                 room.reservations[ukey] = now + ttl_s
+                if display_name:
+                    room.reservation_names[ukey] = display_name
                 return True
 
             active_reserved = sum(1 for uid in room.reservations if uid not in room.occupants)
@@ -1141,6 +1157,8 @@ class RoomStateManager:
                 return False
 
             room.reservations[ukey] = now + ttl_s
+            if display_name:
+                room.reservation_names[ukey] = display_name
             return True
 
     async def release_reservation(self, channel_id: str | UUID, user_id: str | UUID) -> bool:
@@ -1152,6 +1170,7 @@ class RoomStateManager:
             if room is None:
                 return False
             room.reservation_domains.pop(ukey, None)
+            room.reservation_names.pop(ukey, None)
             return room.reservations.pop(ukey, None) is not None
 
     async def mark_joined(
@@ -1172,6 +1191,7 @@ class RoomStateManager:
                 room.max_occupants = max_occupants
             room.reservations.pop(ukey, None)
             room.reservation_domains.pop(ukey, None)
+            reserved_name = room.reservation_names.pop(ukey, "")
 
             existing = room.occupants.get(ukey)
             seat_id = existing.seat_id if existing else ""
@@ -1203,7 +1223,9 @@ class RoomStateManager:
                 user_id=ukey,
                 device_id=str(info.get("device_id", existing.device_id if existing else "")),
                 display_name=str(
-                    info.get("display_name", existing.display_name if existing else "")
+                    info.get("display_name")
+                    or (existing.display_name if existing else "")
+                    or reserved_name
                 ),
                 role=str(info.get("role", existing.role if existing else "member")),
                 seat_id=seat_id,
@@ -1257,6 +1279,7 @@ class RoomStateManager:
             had_occupant = room.occupants.pop(ukey, None) is not None
             had_reservation = room.reservations.pop(ukey, None) is not None
             room.reservation_domains.pop(ukey, None)
+            room.reservation_names.pop(ukey, None)
             room.pending_postures.pop(ukey, None)
 
             released_seat_id: str | None = None
@@ -1376,6 +1399,7 @@ class RoomStateManager:
             room.occupants.clear()
             room.reservations.clear()
             room.reservation_domains.clear()
+            room.reservation_names.clear()
             room.seats.clear()
             room.streams.clear()
             room.surface_bindings.clear()

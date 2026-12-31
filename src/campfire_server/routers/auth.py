@@ -1820,6 +1820,7 @@ async def delete_me(
                             "channel_id": str(ch_id),
                             "occupant_count": leave_result.occupant_count,
                             "max_occupants": ch_max_occ,
+                            "occupants": room_state.occupant_summaries(ch_id),
                         },
                         exclude_user_id=user_id,
                     )

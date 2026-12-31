@@ -854,6 +854,7 @@ async def join_channel(
                 user_id,
                 max_occupants,
                 ttl_s=DEFAULT_RESERVATION_TTL_S,
+                display_name=display_name,
             )
     else:
         reserved = await room_state.reserve_slot(
@@ -861,6 +862,7 @@ async def join_channel(
             user_id,
             max_occupants,
             ttl_s=DEFAULT_RESERVATION_TTL_S,
+            display_name=display_name,
         )
     await _broadcast_pruned_streams(room_state, ws_hub, ch_id, member_ids)
     if not reserved:
@@ -1116,6 +1118,7 @@ async def leave_channel(
                 "channel_id": str(ch_id),
                 "occupant_count": result.occupant_count,
                 "max_occupants": max_occupants,
+                "occupants": room_state.occupant_summaries(ch_id),
             },
         )
     if ch_type == "dm" and result.occupant_count == 0:
@@ -1780,6 +1783,7 @@ async def kick_member(
                     "channel_id": str(ev_id),
                     "occupant_count": ev_leave.occupant_count,
                     "max_occupants": ev_max_occ,
+                    "occupants": room_state.occupant_summaries(ev_id),
                 },
                 exclude_user_id=target_id,
             )

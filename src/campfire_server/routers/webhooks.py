@@ -144,6 +144,7 @@ async def receive_livekit_webhook(request: Request) -> dict[str, str]:
                 "channel_id": str(channel_id),
                 "occupant_count": occupant_count,
                 "max_occupants": max_occupants,
+                "occupants": room_state.occupant_summaries(channel_id),
             },
         )
         session_factory = getattr(request.app.state, "db_session_factory", None)
@@ -286,6 +287,7 @@ async def receive_livekit_webhook(request: Request) -> dict[str, str]:
                 "channel_id": str(channel_id),
                 "occupant_count": result.occupant_count,
                 "max_occupants": max_occupants,
+                "occupants": room_state.occupant_summaries(channel_id),
             },
         )
         if result.occupant_count == 0:
@@ -409,6 +411,7 @@ async def receive_livekit_webhook(request: Request) -> dict[str, str]:
                 "channel_id": str(channel_id),
                 "occupant_count": 0,
                 "max_occupants": max_occupants,
+                "occupants": [],
             },
         )
         from campfire_server.routers.hearth import get_campfire_lit_tracker
