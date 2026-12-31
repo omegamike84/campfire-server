@@ -34,10 +34,7 @@ from campfire_server.pqc import (
     sig_sign_async,
     sig_verify_async,
 )
-from campfire_server.security.rate_limit import (
-    SlidingWindowRateLimiter,
-    check_rate_limit,
-)
+from campfire_server.security.rate_limit import acheck_rate_limit
 from campfire_server.security.tokens import b64_encode, decode_b64_bytes
 
 S2S_MAX_CLOCK_SKEW_SECONDS: Final[int] = 300
@@ -241,7 +238,7 @@ async def verify_s2s_request(
 ) -> VerifiedS2SRequest:
     """Verify an inbound S2S request fail-closed (rate limit, size, skew, replay, PQ sig)."""
     # 1. Per-IP rate limit before reading body, DB lookup, or discovery.
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "federation_s2s",
         limit=S2S_RATE_LIMIT_PER_IP,
@@ -320,14 +317,15 @@ async def verify_s2s_request(
     )
 
     # 3. Per-origin-domain rate limit (across IPs) + per-IP-per-origin bucket.
-    limiter: SlidingWindowRateLimiter | None = getattr(request.app.state, "rate_limiter", None)
-    if limiter is not None:
-        limiter.check(
-            f"federation_s2s_origin:{origin_domain}",
-            limit=S2S_RATE_LIMIT_PER_ORIGIN,
-            window_seconds=S2S_RATE_LIMIT_WINDOW_SECONDS,
-        )
-    check_rate_limit(
+    await acheck_rate_limit(
+        request,
+        "federation_s2s_origin",
+        limit=S2S_RATE_LIMIT_PER_ORIGIN,
+        window_seconds=S2S_RATE_LIMIT_WINDOW_SECONDS,
+        extra_key=origin_domain,
+        include_ip=False,
+    )
+    await acheck_rate_limit(
         request,
         "federation_s2s_pair",
         limit=S2S_RATE_LIMIT_PER_ORIGIN,

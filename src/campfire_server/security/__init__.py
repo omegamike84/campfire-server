@@ -14,8 +14,12 @@ from campfire_server.security.deps import (
 )
 from campfire_server.security.rate_limit import (
     SlidingWindowRateLimiter,
+    acheck_not_limited,
+    acheck_rate_limit,
+    arecord_rate_limit_hit,
     check_rate_limit,
     get_client_ip,
+    is_security_bucket,
     reset_rate_limits,
 )
 from campfire_server.security.tokens import (
@@ -47,6 +51,9 @@ __all__ = [
     "STAFF_ROLES",
     "AuthContext",
     "SlidingWindowRateLimiter",
+    "acheck_not_limited",
+    "acheck_rate_limit",
+    "arecord_rate_limit_hit",
     "b64_encode",
     "build_device_self_sig_message",
     "check_moderation_hierarchy",
@@ -63,6 +70,7 @@ __all__ = [
     "get_current_user",
     "get_db",
     "hash_opaque_token",
+    "is_security_bucket",
     "require_role",
     "reset_rate_limits",
     "role_rank",

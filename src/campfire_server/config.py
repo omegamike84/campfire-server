@@ -139,6 +139,7 @@ class Settings(BaseSettings):
 
     # Phase 16: pluggable multi-worker horizontal scale backend
     scale_backend: Literal["memory", "postgres", "redis"] = Field(default="memory")
+    experimental_scale: bool = Field(default=False)
     redis_url: SecretStr | None = Field(default=None)
     worker_id: str = Field(default_factory=lambda: f"w-{secrets.token_hex(6)}")
 

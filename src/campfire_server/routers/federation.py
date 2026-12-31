@@ -111,7 +111,7 @@ from campfire_server.security.deps import (
     get_db,
     require_role,
 )
-from campfire_server.security.rate_limit import check_rate_limit
+from campfire_server.security.rate_limit import acheck_rate_limit, check_rate_limit
 from campfire_server.security.server_secrets import decrypt_mod_log_note, encrypt_mod_log_note
 from campfire_server.security.ssrf import (
     SsrfValidationError,
@@ -2793,7 +2793,7 @@ async def exchange_guest_passport(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> GuestExchangeResponse:
     """Exchange a peered server's PQ Guest Passport for a non-refreshable guest JWT."""
-    check_rate_limit(request, "federation_guest_exchange", limit=30, window_seconds=60)
+    await acheck_rate_limit(request, "federation_guest_exchange", limit=30, window_seconds=60)
     server_cfg = await db.get(ServerSettings, 1)
     if server_cfg is None or not server_cfg.federation_enabled:
         raise HTTPException(

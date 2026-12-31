@@ -580,6 +580,19 @@ def test_wave_h1_treekem_flag_and_scale_backend_wiring(tmp_path: Path) -> None:
     finally:
         eng_def.dispose()
 
+    # scale_backend="postgres" requires explicit experimental_scale=True until Phase 21.
+    pg_gated_cfg = Settings(
+        dev_mode=False,
+        secret_key=secrets.token_hex(32),
+        livekit_api_key=TEST_LK_KEY,
+        livekit_api_secret=TEST_LK_SECRET,
+        uploads_dir=tmp_path / "uploads_pg",
+        home_domain="camp16.local",
+        scale_backend="postgres",
+    )
+    with pytest.raises(ValueError, match="CAMPFIRE_EXPERIMENTAL_SCALE"):
+        create_app(settings=pg_gated_cfg, livekit_service=_FakeLiveKitService())
+
     # scale_backend="postgres" wires distributed limiter, room backend & WS fanout.
     eng_pg, _sf_pg, af_pg = _make_sqlite_async_factory(tmp_path, "scale_wire.db")
     pg_cfg = Settings(
@@ -590,6 +603,7 @@ def test_wave_h1_treekem_flag_and_scale_backend_wiring(tmp_path: Path) -> None:
         uploads_dir=tmp_path / "uploads_pg",
         home_domain="camp16.local",
         scale_backend="postgres",
+        experimental_scale=True,
     )
     pg_app = create_app(
         settings=pg_cfg,

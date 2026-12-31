@@ -39,6 +39,27 @@ _PG_UPSERT_RATE_LIMIT_SQL = text(
     """
 )
 
+_PG_RECORD_HIT_SQL = text(
+    """
+    INSERT INTO distributed_rate_limits (bucket_key, window_start, hit_count, expires_at)
+    VALUES (:key, :now, 1, :new_expires)
+    ON CONFLICT (bucket_key) DO UPDATE SET
+        window_start = CASE
+            WHEN distributed_rate_limits.expires_at <= :now THEN :now
+            ELSE distributed_rate_limits.window_start
+        END,
+        hit_count = CASE
+            WHEN distributed_rate_limits.expires_at <= :now THEN 1
+            ELSE distributed_rate_limits.hit_count + 1
+        END,
+        expires_at = CASE
+            WHEN distributed_rate_limits.expires_at <= :now THEN :new_expires
+            ELSE distributed_rate_limits.expires_at
+        END
+    RETURNING hit_count, expires_at
+    """
+)
+
 
 class PostgresRateLimiter:
     """Atomic shared-window rate limiter persisted in ``distributed_rate_limits``.
@@ -168,6 +189,102 @@ class PostgresRateLimiter:
             headers={"Retry-After": "1"},
         )
 
+    async def acheck_not_limited(
+        self,
+        key: str,
+        *,
+        limit: int,
+        window_seconds: float,
+    ) -> None:
+        """Raise HTTP 429 if ``key`` has reached ``limit`` without recording a hit."""
+        if limit <= 0 or window_seconds <= 0:
+            return
+        now = time.time()
+        async with self._session_factory() as db:
+            row = (
+                await db.execute(
+                    select(DistributedRateLimit).where(DistributedRateLimit.bucket_key == key)
+                )
+            ).scalar_one_or_none()
+            if row is not None and float(row.expires_at) > now and int(row.hit_count) >= limit:
+                retry_after = max(1, math.ceil(float(row.expires_at) - now))
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="Rate limit exceeded; please retry shortly",
+                    headers={"Retry-After": str(retry_after)},
+                )
+
+    async def arecord_hit(self, key: str, *, window_seconds: float) -> None:
+        """Record one hit for ``key`` without raising HTTP 429."""
+        if window_seconds <= 0:
+            return
+        now = time.time()
+        new_expires = now + float(window_seconds)
+        async with self._session_factory() as db:
+            bind = db.get_bind() if hasattr(db, "get_bind") else None
+            if bind is not None and bind.dialect.name == "postgresql":
+                await db.execute(
+                    _PG_RECORD_HIT_SQL,
+                    {
+                        "key": key,
+                        "now": now,
+                        "new_expires": new_expires,
+                    },
+                )
+                await db.commit()
+                return
+
+        for attempt in range(self._max_retries):
+            async with self._session_factory() as db:
+                row = (
+                    await db.execute(
+                        select(DistributedRateLimit).where(DistributedRateLimit.bucket_key == key)
+                    )
+                ).scalar_one_or_none()
+                if row is None:
+                    db.add(
+                        DistributedRateLimit(
+                            bucket_key=key,
+                            window_start=now,
+                            hit_count=1,
+                            expires_at=new_expires,
+                        )
+                    )
+                    try:
+                        await db.commit()
+                        return
+                    except IntegrityError:
+                        await db.rollback()
+                        if attempt + 1 >= self._max_retries:
+                            return
+                        await asyncio.sleep(0.001 * (attempt + 1))
+                        continue
+                if float(row.expires_at) <= now:
+                    cas = await db.execute(
+                        update(DistributedRateLimit)
+                        .where(
+                            DistributedRateLimit.bucket_key == key,
+                            DistributedRateLimit.expires_at == row.expires_at,
+                            DistributedRateLimit.hit_count == row.hit_count,
+                        )
+                        .values(window_start=now, hit_count=1, expires_at=new_expires)
+                    )
+                else:
+                    cas = await db.execute(
+                        update(DistributedRateLimit)
+                        .where(
+                            DistributedRateLimit.bucket_key == key,
+                            DistributedRateLimit.expires_at == row.expires_at,
+                            DistributedRateLimit.hit_count == row.hit_count,
+                        )
+                        .values(hit_count=int(row.hit_count) + 1)
+                    )
+                if (cas.rowcount or 0) == 1:
+                    await db.commit()
+                    return
+                await db.rollback()
+                await asyncio.sleep(0.001 * (attempt + 1))
+
     async def cleanup_expired(self, *, now: float | None = None) -> int:
         """Delete expired rows from ``distributed_rate_limits``."""
         cutoff = time.time() if now is None else now
@@ -216,6 +333,36 @@ return {current, pttl}
                 detail="Rate limit exceeded; please retry shortly",
                 headers={"Retry-After": str(retry_after)},
             )
+
+    async def acheck_not_limited(
+        self,
+        key: str,
+        *,
+        limit: int,
+        window_seconds: float,
+    ) -> None:
+        if limit <= 0 or window_seconds <= 0:
+            return
+        client = self._ensure_client()
+        redis_key = f"{self._key_prefix}{key}"
+        raw_hits = await client.get(redis_key)
+        if raw_hits is None:
+            return
+        if int(raw_hits) >= limit:
+            pttl_ms = await client.pttl(redis_key)
+            retry_after = max(1, math.ceil(max(0, int(pttl_ms)) / 1000.0))
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Rate limit exceeded; please retry shortly",
+                headers={"Retry-After": str(retry_after)},
+            )
+
+    async def arecord_hit(self, key: str, *, window_seconds: float) -> None:
+        if window_seconds <= 0:
+            return
+        client = self._ensure_client()
+        ttl_ms = max(1, int(window_seconds * 1000))
+        await client.eval(self._LUA_INCR, 1, f"{self._key_prefix}{key}", ttl_ms)
 
     async def aclose(self) -> None:
         if self._client is not None:

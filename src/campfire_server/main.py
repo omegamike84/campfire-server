@@ -1012,6 +1012,18 @@ def create_app(
     dist_rate_limiter: Any | None = None
     room_backend: Any | None = None
     ws_fanout_backend: Any | None = None
+    if cfg.scale_backend == "redis":
+        redis_url_val = cfg.redis_url.get_secret_value().strip() if cfg.redis_url else ""
+        if not redis_url_val:
+            raise ValueError("CAMPFIRE_REDIS_URL is required when CAMPFIRE_SCALE_BACKEND=redis")
+    if cfg.scale_backend != "memory" and not cfg.experimental_scale:
+        msg = (
+            "CAMPFIRE_SCALE_BACKEND != 'memory' requires CAMPFIRE_EXPERIMENTAL_SCALE=true "
+            "until Phase 21 multi-worker room/call backend wiring is complete"
+        )
+        logger.error(msg, extra={"scale_backend": cfg.scale_backend})
+        raise ValueError(msg)
+
     if cfg.scale_backend == "postgres" and active_session_factory is not None:
         from campfire_server.scale import (
             PostgresRateLimiter,
@@ -1033,8 +1045,6 @@ def create_app(
         )
 
         redis_url_val = cfg.redis_url.get_secret_value().strip() if cfg.redis_url else ""
-        if not redis_url_val:
-            raise ValueError("CAMPFIRE_REDIS_URL is required when CAMPFIRE_SCALE_BACKEND=redis")
         dist_rate_limiter = RedisRateLimiter(redis_url_val)
         room_backend = RedisRoomBackend(redis_url_val)
         ws_fanout_backend = RedisWsFanout(
