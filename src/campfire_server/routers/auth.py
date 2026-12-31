@@ -89,7 +89,9 @@ from campfire_server.security.deps import (
     invalidate_auth_cache,
 )
 from campfire_server.security.rate_limit import (
+    acheck_not_limited,
     acheck_rate_limit,
+    arecord_rate_limit_hit,
 )
 from campfire_server.security.server_secrets import encrypt_mod_log_note
 from campfire_server.security.smtp import SmtpConfig, resolve_smtp_config, send_reset_email
@@ -135,6 +137,9 @@ _MAX_VAULT_BLOB_BYTES = 192 * 1024
 _MAX_DEVICE_LABEL_BYTES = 4096
 _MFA_VERIFY_LIMIT = 5
 _MFA_VERIFY_WINDOW_SECONDS = 300
+_LOGIN_USER_FAILED_LIMIT = 20
+_LOGIN_USER_FAILED_WINDOW_SECONDS = 300
+_LOGIN_USER_MAX_CONCURRENT_ARGON2 = 2
 _SMTP_RESET_TTL_MINUTES = 30
 
 # Precomputed dummy Argon2id PHC hash to equalize timing when a username does not exist.
@@ -427,6 +432,24 @@ def _normalize_and_validate_email(raw: str) -> str:
             detail="Invalid email address format",
         )
     return cleaned
+
+
+def _get_login_argon2_inflight(request: Request) -> dict[str, int]:
+    inflight: dict[str, int] | None = getattr(request.app.state, "login_argon2_inflight", None)
+    if inflight is None:
+        inflight = {}
+        request.app.state.login_argon2_inflight = inflight
+    return inflight
+
+
+def _normalize_kdf_params(raw: dict[str, object] | None) -> dict[str, object]:
+    src = raw if isinstance(raw, dict) else DEFAULT_KDF_PARAMS
+    return {
+        "alg": src.get("alg", DEFAULT_KDF_PARAMS["alg"]),
+        "memory_kib": src.get("memory_kib", DEFAULT_KDF_PARAMS["memory_kib"]),
+        "time_cost": src.get("time_cost", DEFAULT_KDF_PARAMS["time_cost"]),
+        "parallelism": src.get("parallelism", DEFAULT_KDF_PARAMS["parallelism"]),
+    }
 
 
 async def _acheck_mfa_user_rate_limit(request: Request, user_id: UUID) -> None:
@@ -935,24 +958,30 @@ async def login_challenge(
     settings: Settings = request.app.state.settings
     username_lower = payload.username.strip().lower()
 
+    # Always compute dummy salt to equalize latency across existing and unknown accounts.
+    dummy_salt = compute_dummy_auth_salt(settings.secret_key_bytes, username_lower)
     user = (
         await db.execute(select(User).where(User.username == username_lower))
     ).scalar_one_or_none()
-    if user is not None and user.status == "active" and not user.is_remote:
+    if (
+        user is not None
+        and user.status == "active"
+        and not user.is_remote
+        and not user.is_banned
+        and not user.is_bot
+    ):
         backup = await db.get(UserKeyBackup, user.id)
-        kdf_params = (
-            dict(backup.kdf_params_json) if backup is not None else dict(DEFAULT_KDF_PARAMS)
-        )
         return LoginChallengeResponse(
             auth_salt=b64_encode(user.auth_salt),
-            kdf_params_json=kdf_params,
+            kdf_params_json=_normalize_kdf_params(
+                backup.kdf_params_json if backup is not None else None
+            ),
         )
 
     # Deterministic dummy salt prevents account enumeration.
-    dummy_salt = compute_dummy_auth_salt(settings.secret_key_bytes, username_lower)
     return LoginChallengeResponse(
         auth_salt=b64_encode(dummy_salt),
-        kdf_params_json=dict(DEFAULT_KDF_PARAMS),
+        kdf_params_json=_normalize_kdf_params(None),
     )
 
 
@@ -1015,6 +1044,16 @@ async def login(
         window_seconds=60,
         extra_key=username_lower,
     )
+    # Global failed-only per-username throttle (prevents password spraying without
+    # enabling pre-verify single-username lockout DoS).
+    await acheck_not_limited(
+        request,
+        "auth_login_user_failed",
+        limit=_LOGIN_USER_FAILED_LIMIT,
+        window_seconds=_LOGIN_USER_FAILED_WINDOW_SECONDS,
+        extra_key=username_lower,
+        include_ip=False,
+    )
     settings: Settings = request.app.state.settings
     auth_secret = decode_b64_bytes(
         payload.auth_secret_b64, field_name="auth_secret_b64", exact_len=ARGON2_HASH_LEN
@@ -1024,21 +1063,40 @@ async def login(
         await db.execute(select(User).where(User.username == username_lower))
     ).scalar_one_or_none()
 
+    inflight = _get_login_argon2_inflight(request)
+    if inflight.get(username_lower, 0) >= _LOGIN_USER_MAX_CONCURRENT_ARGON2:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many concurrent login attempts; please retry shortly",
+            headers={"Retry-After": "1"},
+        )
+
     stored_hash = (
         user.password_hash
         if user is not None and user.password_hash is not None
         else _DUMMY_ARGON2_HASH
     )
-    pw_ok = await verify_auth_secret_async(stored_hash, auth_secret)
-    if user is None or user.is_remote or not pw_ok:
+    inflight[username_lower] = inflight.get(username_lower, 0) + 1
+    try:
+        pw_ok = await verify_auth_secret_async(stored_hash, auth_secret)
+    finally:
+        remaining = inflight.get(username_lower, 1) - 1
+        if remaining <= 0:
+            inflight.pop(username_lower, None)
+        else:
+            inflight[username_lower] = remaining
+
+    if user is None or user.is_remote or not pw_ok or user.is_banned or user.status != "active":
+        await arecord_rate_limit_hit(
+            request,
+            "auth_login_user_failed",
+            window_seconds=_LOGIN_USER_FAILED_WINDOW_SECONDS,
+            extra_key=username_lower,
+            include_ip=False,
+        )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid username or credentials",
-        )
-    if user.is_banned or user.status != "active":
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Account is banned or inactive",
         )
     mfa_err = await _enforce_mfa_if_enabled(
         db=db,
