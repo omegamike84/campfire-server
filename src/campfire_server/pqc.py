@@ -3198,6 +3198,14 @@ def verify_constellation_voucher(
         raise ValueError("Voucher issued_at is too far in the future")
     if expires_at < now - max_clock_skew_seconds:
         raise ValueError("Voucher has expired")
+    if "domain_first_seen_at" in voucher and voucher["domain_first_seen_at"] is not None:
+        fs = voucher["domain_first_seen_at"]
+        if not isinstance(fs, int) or isinstance(fs, bool) or fs <= 0:
+            raise ValueError("Invalid voucher domain_first_seen_at")
+    if "admission_tier" in voucher and voucher["admission_tier"] is not None:
+        at = voucher["admission_tier"]
+        if not isinstance(at, str) or at not in ("curated", "automated"):
+            raise ValueError("Invalid voucher admission_tier")
     sig_bytes = _constellation_b64_exact(sig_b64, HYBRID_SIG_LEN, "voucher.signature")
     if not sig_verify(
         issuer_sig_pub,

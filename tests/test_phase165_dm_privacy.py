@@ -488,7 +488,7 @@ def test_alembic_0029_upgrade_downgrade_and_constraints(tmp_path: Path) -> None:
     cfg.set_main_option("sqlalchemy.url", f"sqlite:///{db_file}")
 
     script = ScriptDirectory.from_config(cfg)
-    assert script.get_current_head() == "0032_phase22_privacy_and_constellation"
+    assert script.get_current_head() == "0034_phase29_anti_spam_shields"
 
     command.upgrade(cfg, "0028_phase16_merkle_treekem_scale")
     command.upgrade(cfg, "0029_phase165_deniable_dm_queue")

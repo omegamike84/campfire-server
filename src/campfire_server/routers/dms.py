@@ -181,7 +181,7 @@ async def _resolve_dm_trust_info(
         allow_cc = allow_cc_dms_cache
     handle = format_user_handle(peer_user).strip().lower()
     has_lease = False
-    if allow_cc:
+    if policy != "local_only":
         if active_leases_cache is not None:
             has_lease = handle in active_leases_cache
         else:
@@ -201,6 +201,8 @@ async def _resolve_dm_trust_info(
                 )
             ).scalar_one_or_none()
             has_lease = lease_id is not None
+    # Mark unused parameter cleanly for linters.
+    _ = allow_cc
     # Lease precedence: report exact pair-scoped lease tier before policy fallback.
     if has_lease:
         return "lease", False

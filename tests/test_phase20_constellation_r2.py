@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
 from campfire_server.db.models import FederationConstellation
 from campfire_server.federation.constellation import (
+    VOUCHER_V2_PREFIX,
+    decode_constellation_voucher_header,
     get_advertised_constellation_nexus_ids,
     get_outbound_constellation_voucher_header,
 )
@@ -95,11 +96,14 @@ def test_r2_one_rtt_voucher_negotiation_and_locator_attestation(tmp_path: Path) 
             adv = await get_advertised_constellation_nexus_ids(s)
             assert sorted([h1_id, h2_id]) == adv
 
-            # Without preference -> oldest hub (h1).
+            # Without preference -> oldest hub (h1), compact cfv2 wire format (< 4900 B).
             default_hdr = await get_outbound_constellation_voucher_header(s)
             assert default_hdr is not None
+            assert default_hdr.startswith(VOUCHER_V2_PREFIX)
+            assert len(default_hdr) < 4900
             assert (
-                json.loads(base64.b64decode(default_hdr))["voucher"]["issuer_nexus_id"] == h1_id
+                decode_constellation_voucher_header(default_hdr)["voucher"]["issuer_nexus_id"]
+                == h1_id
             )
 
             # With preference {h2_id} -> selects h2 in 1 RTT.
@@ -107,8 +111,11 @@ def test_r2_one_rtt_voucher_negotiation_and_locator_attestation(tmp_path: Path) 
                 s, preferred_nexus_ids={h2_id}
             )
             assert pref_hdr is not None
+            assert pref_hdr.startswith(VOUCHER_V2_PREFIX)
+            assert len(pref_hdr) < 4900
             assert (
-                json.loads(base64.b64decode(pref_hdr))["voucher"]["issuer_nexus_id"] == h2_id
+                decode_constellation_voucher_header(pref_hdr)["voucher"]["issuer_nexus_id"]
+                == h2_id
             )
 
     asyncio.run(_run())

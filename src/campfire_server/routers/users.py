@@ -14,6 +14,8 @@ from campfire_server.db.models import (
     AiAgentConfig,
     Friendship,
     User,
+    derive_discoverability_from_reachability,
+    effective_user_discoverability,
     effective_username,
     format_user_handle,
 )
@@ -53,7 +55,16 @@ class UserDirectoryEntry(BaseModel):
     has_avatar: bool = False
     avatar_sha256: str | None = None
     ai_agent: AiAgentBadgePublic | None = None
-    federation_discoverability: Literal["leases_only", "constellation", "anyone"] = "constellation"
+    inbound_reachability: Literal[
+        "friends_only",
+        "peered_servers",
+        "constellation_servers",
+        "message_requests",
+        "contact_card_only",
+    ] = "peered_servers"
+    federation_discoverability: Literal["leases_only", "constellation", "anyone"] = "leases_only"
+    federation_discoverability_override: bool = False
+    quarantine_unpeered_requests: bool = True
 
 
 class UserDirectoryWithPresence(UserDirectoryEntry):
@@ -73,7 +84,8 @@ class UserDirectoryPageResponse(BaseModel):
 class UpdateDiscoverabilityRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    federation_discoverability: Literal["leases_only", "constellation", "anyone"]
+    federation_discoverability: Literal["leases_only", "constellation", "anyone"] | None = None
+    reset_to_auto: bool = False
 
 
 class UpdateAvatarRequest(BaseModel):
@@ -102,9 +114,16 @@ def _user_to_profile(
         has_avatar=has_avatar,
         avatar_sha256=user.avatar_sha256 if has_avatar else None,
         ai_agent=ai_agent,
-        federation_discoverability=(
-            getattr(user, "federation_discoverability", None) or "constellation"
+        inbound_reachability=(
+            getattr(user, "inbound_reachability", None) or "peered_servers"
         ),  # type: ignore[arg-type]
+        federation_discoverability=effective_user_discoverability(user),  # type: ignore[arg-type]
+        federation_discoverability_override=bool(
+            getattr(user, "federation_discoverability_override", False)
+        ),
+        quarantine_unpeered_requests=bool(
+            getattr(user, "quarantine_unpeered_requests", True)
+        ),
     )
 
 
@@ -155,7 +174,7 @@ async def update_my_federation_discoverability(
     request: Request,
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
-) -> dict[str, str]:
+) -> dict[str, str | bool]:
     """Update the caller's per-user S2S key/avatar discoverability preference."""
     ensure_not_bot(auth)
     ensure_not_guest(auth)
@@ -169,10 +188,25 @@ async def update_my_federation_discoverability(
     user = await db.get(User, auth.user.id)
     if user is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
-    user.federation_discoverability = payload.federation_discoverability
+    if payload.reset_to_auto:
+        user.federation_discoverability_override = False
+        user.federation_discoverability = derive_discoverability_from_reachability(
+            user.inbound_reachability
+        )
+    elif payload.federation_discoverability is None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Either federation_discoverability or reset_to_auto=true is required",
+        )
+    else:
+        user.federation_discoverability = payload.federation_discoverability
+        user.federation_discoverability_override = True
     await db.commit()
     invalidate_auth_cache(request, user_id=user.id)
-    return {"federation_discoverability": user.federation_discoverability}
+    return {
+        "federation_discoverability": user.federation_discoverability,
+        "federation_discoverability_override": bool(user.federation_discoverability_override),
+    }
 
 
 @router.get("", response_model=list[UserDirectoryWithPresence] | UserDirectoryPageResponse)

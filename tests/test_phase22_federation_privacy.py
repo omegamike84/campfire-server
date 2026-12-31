@@ -215,10 +215,12 @@ def test_discoverability_uniform_403_and_lookup_rate_limit(tmp_path: Path) -> No
                 del ik
                 db.commit()
 
-            # alice22 defaults to constellation; update bob22 to leases_only, alice22 to anyone.
+            # Phase 28 (CF-2): alice22 defaults to peered_servers -> auto-coupled leases_only.
             r_me = client.get("/api/v1/users/me", headers=owner["headers"])
             assert r_me.status_code == 200
-            assert r_me.json()["federation_discoverability"] == "constellation"
+            assert r_me.json()["inbound_reachability"] == "peered_servers"
+            assert r_me.json()["federation_discoverability"] == "leases_only"
+            assert r_me.json()["federation_discoverability_override"] is False
 
             r_a = client.put(
                 "/api/v1/users/me/federation-discoverability",

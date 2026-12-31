@@ -725,7 +725,7 @@ def test_item3_executor_isolation_saturation_503_and_alembic_0018(tmp_path: Path
     alembic_cfg.set_main_option("sqlalchemy.url", f"sqlite:///{db_file}")
 
     script = ScriptDirectory.from_config(alembic_cfg)
-    assert script.get_heads() == ["0032_phase22_privacy_and_constellation"]
+    assert script.get_heads() == ["0034_phase29_anti_spam_shields"]
 
     command.upgrade(alembic_cfg, "0017_phase9_discovery")
     command.upgrade(alembic_cfg, "head")

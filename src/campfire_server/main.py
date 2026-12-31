@@ -145,6 +145,31 @@ _HEX_SHA384_RE = re.compile(r"^[0-9a-fA-F]{96}$")
 _ROLE_TYPE = Literal["owner", "admin", "moderator", "member"]
 
 
+class _VoucherCacheHeaderMiddleware:
+    """Pure ASGI middleware emitting ``X-Campfire-Voucher-Cached`` on 2xx S2S responses."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def _send_wrapper(message: dict[str, Any]) -> None:
+            if message.get("type") == "http.response.start":
+                status_code = int(message.get("status", 0))
+                state = scope.get("state") or {}
+                exp = state.get("voucher_cached_until")
+                if 200 <= status_code < 300 and isinstance(exp, int) and exp > 0:
+                    headers = list(message.get("headers") or [])
+                    headers.append((b"x-campfire-voucher-cached", str(exp).encode("ascii")))
+                    message = {**message, "headers": headers}
+            await send(message)
+
+        await self.app(scope, receive, _send_wrapper)
+
+
 class SceneInfo(BaseModel):
     scene_id: str
     display_name: str
@@ -173,6 +198,7 @@ class ServerInfoResponse(BaseModel):
     ] = "peered_only"
     allow_contact_card_dms: bool = False
     constellation_nexus_ids: list[str] = Field(default_factory=list)
+    s2s_intro_pow_difficulty_bits: int = 0
     require_invite: bool
     max_stream_bitrate_kbps: int = 6000
     max_concurrent_streams: int = 4
@@ -1124,6 +1150,14 @@ def create_app(
     app.state.room_backend = room_backend
     app.state.leader_election = leader_election
     app.state.auth_cache = AuthSessionCache()
+    from campfire_server.federation.constellation import (
+        ConstellationVoucherSessionCache,
+        OutboundVoucherSessionCache,
+    )
+
+    app.state.inbound_voucher_sessions = ConstellationVoucherSessionCache()
+    app.state.outbound_voucher_sessions = OutboundVoucherSessionCache()
+    app.add_middleware(_VoucherCacheHeaderMiddleware)
     app.state.info_icon_cache = InfoIconCache()
     app.state.healthz_cache = None
     app.state.healthz_lock_by_loop = {}
@@ -1203,12 +1237,15 @@ def create_app(
                     server_cfg = await db_session.get(ServerSettings, 1)
                     from campfire_server.federation.constellation import (
                         get_advertised_constellation_nexus_ids,
+                        is_contact_card_intro_allowed,
                     )
 
                     adv_nexus_ids = await get_advertised_constellation_nexus_ids(db_session)
             except (SQLAlchemyError, OSError):
                 server_cfg = None
                 adv_nexus_ids = []
+        else:
+            from campfire_server.federation.constellation import is_contact_card_intro_allowed
 
         caps = list(cfg.capabilities)
         for cap in (
@@ -1292,6 +1329,8 @@ def create_app(
             else cfg.default_campfire_scene_id
         )
 
+        from campfire_server.federation.pow import effective_intro_pow_bits
+
         has_icon = bool(server_cfg and server_cfg.icon_sha256)
         info_payload = ServerInfoResponse(
             server_version=cfg.server_version,
@@ -1309,9 +1348,10 @@ def create_app(
                 server_cfg.dm_federation_policy if server_cfg is not None else "peered_only"
             ),  # type: ignore[arg-type]
             allow_contact_card_dms=(
-                bool(server_cfg.allow_contact_card_dms) if server_cfg is not None else False
+                is_contact_card_intro_allowed(server_cfg) if server_cfg is not None else False
             ),
             constellation_nexus_ids=adv_nexus_ids,
+            s2s_intro_pow_difficulty_bits=effective_intro_pow_bits(app.state, server_cfg),
             require_invite=server_cfg.require_invite if server_cfg else cfg.require_invite,
             max_stream_bitrate_kbps=server_cfg.max_stream_bitrate_kbps if server_cfg else 6000,
             max_concurrent_streams=server_cfg.max_concurrent_streams if server_cfg else 4,

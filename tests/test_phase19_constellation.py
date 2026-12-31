@@ -1238,12 +1238,12 @@ async def test_dm_trust_info_lease_precedence_and_expiry(async_session_factory: 
             "lease",
             False,
         )
-        # When allow_contact_card_dms is disabled, lease is NOT reported.
+        # Phase 28 (CF-1): Active lease stays reported even when allow_contact_card_dms is disabled.
         s_cfg = await db.get(ServerSettings, 1)
         s_cfg.allow_contact_card_dms = False
         await db.commit()
         assert await _resolve_dm_trust_info(db, alice.id, bob, is_group=False) == (
-            "constellation",
+            "lease",
             False,
         )
         s_cfg.allow_contact_card_dms = True

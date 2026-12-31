@@ -529,6 +529,7 @@ class UpdateReachabilityRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     inbound_reachability: ReachabilityType
+    quarantine_unpeered_requests: bool | None = None
 
 
 class CreateContactCardRequest(BaseModel):
@@ -1538,9 +1539,16 @@ async def webfinger(
             )
         )
     ).scalar_one_or_none()
-    if user is None or (
-        getattr(user, "federation_discoverability", "constellation") == "leases_only"
-    ):
+    hide_webfinger = user is None
+    if user is not None:
+        if bool(getattr(user, "federation_discoverability_override", False)):
+            hide_webfinger = (
+                getattr(user, "federation_discoverability", "leases_only") == "leases_only"
+            )
+        else:
+            mode = (getattr(user, "inbound_reachability", "peered_servers") or "peered_servers")
+            hide_webfinger = mode.strip().lower() in ("friends_only", "contact_card_only")
+    if hide_webfinger:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Resource not found",
@@ -1576,18 +1584,36 @@ async def webfinger(
 @router.put("/api/v1/users/me/reachability")
 async def update_my_reachability(
     payload: UpdateReachabilityRequest,
+    request: Request,
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> dict[str, Any]:
-    """Set the caller's ``inbound_reachability`` policy."""
+    """Set ``inbound_reachability`` and auto-sync ``federation_discoverability``."""
+    from campfire_server.db.models import derive_discoverability_from_reachability
+    from campfire_server.security.deps import invalidate_auth_cache
+
     ensure_not_bot(auth, "Bots cannot configure reachability")
     ensure_not_guest(auth, "Guests cannot configure reachability")
     user = await db.get(User, auth.user.id)
     if user is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
     user.inbound_reachability = payload.inbound_reachability
+    user.federation_discoverability_override = False
+    user.federation_discoverability = derive_discoverability_from_reachability(
+        payload.inbound_reachability
+    )
+    if payload.quarantine_unpeered_requests is not None:
+        user.quarantine_unpeered_requests = bool(payload.quarantine_unpeered_requests)
     await db.commit()
-    return {"inbound_reachability": user.inbound_reachability}
+    invalidate_auth_cache(request, user_id=user.id)
+    return {
+        "inbound_reachability": user.inbound_reachability,
+        "federation_discoverability": user.federation_discoverability,
+        "federation_discoverability_override": False,
+        "quarantine_unpeered_requests": bool(
+            getattr(user, "quarantine_unpeered_requests", True)
+        ),
+    }
 
 
 @router.get("/api/v1/users/me/contact-cards", response_model=list[ContactCardPublic])

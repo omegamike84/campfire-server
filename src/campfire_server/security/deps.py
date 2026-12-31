@@ -173,7 +173,10 @@ class _CachedAuthSnapshot:
     mfa_enabled: bool
     avatar_sha256: str | None
     default_avatar_preset_id: UUID | None
+    inbound_reachability: str
     federation_discoverability: str
+    federation_discoverability_override: bool
+    quarantine_unpeered_requests: bool
     created_at: datetime
     session_expires_at: datetime
     cached_at_monotonic: float
@@ -193,7 +196,10 @@ class _CachedAuthSnapshot:
             mfa_enabled=self.mfa_enabled,
             avatar_sha256=self.avatar_sha256,
             default_avatar_preset_id=self.default_avatar_preset_id,
+            inbound_reachability=self.inbound_reachability,
             federation_discoverability=self.federation_discoverability,
+            federation_discoverability_override=self.federation_discoverability_override,
+            quarantine_unpeered_requests=self.quarantine_unpeered_requests,
             created_at=self.created_at,
         )
 
@@ -215,7 +221,10 @@ class _CachedBotAuthSnapshot:
     mfa_enabled: bool
     avatar_sha256: str | None
     default_avatar_preset_id: UUID | None
+    inbound_reachability: str
     federation_discoverability: str
+    federation_discoverability_override: bool
+    quarantine_unpeered_requests: bool
     created_at: datetime
     expires_at: datetime | None
     has_registered_device: bool
@@ -235,7 +244,10 @@ class _CachedBotAuthSnapshot:
             mfa_enabled=self.mfa_enabled,
             avatar_sha256=self.avatar_sha256,
             default_avatar_preset_id=self.default_avatar_preset_id,
+            inbound_reachability=self.inbound_reachability,
             federation_discoverability=self.federation_discoverability,
+            federation_discoverability_override=self.federation_discoverability_override,
+            quarantine_unpeered_requests=self.quarantine_unpeered_requests,
             created_at=self.created_at,
         )
 
@@ -333,8 +345,17 @@ class AuthSessionCache:
             mfa_enabled=bool(user.mfa_enabled),
             avatar_sha256=user.avatar_sha256,
             default_avatar_preset_id=user.default_avatar_preset_id,
+            inbound_reachability=(
+                getattr(user, "inbound_reachability", None) or "peered_servers"
+            ),
             federation_discoverability=(
-                getattr(user, "federation_discoverability", None) or "constellation"
+                getattr(user, "federation_discoverability", None) or "leases_only"
+            ),
+            federation_discoverability_override=bool(
+                getattr(user, "federation_discoverability_override", False)
+            ),
+            quarantine_unpeered_requests=bool(
+                getattr(user, "quarantine_unpeered_requests", True)
             ),
             created_at=user.created_at,
             session_expires_at=ensure_utc(session_expires_at),
@@ -408,8 +429,17 @@ class AuthSessionCache:
             mfa_enabled=bool(user.mfa_enabled),
             avatar_sha256=user.avatar_sha256,
             default_avatar_preset_id=user.default_avatar_preset_id,
+            inbound_reachability=(
+                getattr(user, "inbound_reachability", None) or "peered_servers"
+            ),
             federation_discoverability=(
-                getattr(user, "federation_discoverability", None) or "constellation"
+                getattr(user, "federation_discoverability", None) or "leases_only"
+            ),
+            federation_discoverability_override=bool(
+                getattr(user, "federation_discoverability_override", False)
+            ),
+            quarantine_unpeered_requests=bool(
+                getattr(user, "quarantine_unpeered_requests", True)
             ),
             created_at=user.created_at,
             expires_at=ensure_utc(bot_token.expires_at) if bot_token.expires_at else None,

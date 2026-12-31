@@ -15,6 +15,7 @@ import hmac
 import json
 import logging
 import secrets
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -22,7 +23,7 @@ from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError
@@ -42,8 +43,10 @@ from campfire_server.db.models import (
     FederatedDomainRule,
     FederatedGuestGrant,
     FederatedPeer,
+    FederationConstellation,
     FederationDmOutbox,
     FederationReplayNonce,
+    FederationSpamSignal,
     Friendship,
     Message,
     ModerationLog,
@@ -51,6 +54,8 @@ from campfire_server.db.models import (
     Session,
     User,
     UserIdentityKey,
+    default_discoverability_for_policy,
+    effective_user_discoverability,
     effective_username,
     format_user_handle,
 )
@@ -274,11 +279,25 @@ class WellKnownFederationResponse(BaseModel):
 
 
 DiscoverabilityType = Literal["leases_only", "constellation", "anyone"]
+FederationPostureType = Literal["isolated", "peered_cards", "constellation", "open"]
 _DISCOVERABILITY_RANK: dict[str, int] = {
     "leases_only": 0,
     "constellation": 1,
     "anyone": 2,
 }
+
+
+def derive_federation_posture(server_cfg: ServerSettings) -> FederationPostureType:
+    if not bool(server_cfg.federation_enabled):
+        return "isolated"
+    policy = (server_cfg.dm_federation_policy or "peered_only").strip().lower()
+    if policy == "local_only":
+        return "isolated"
+    if policy == "constellation":
+        return "constellation"
+    if policy == "open":
+        return "open"
+    return "peered_cards"
 
 
 def _is_user_discoverable_to_tier(
@@ -287,8 +306,8 @@ def _is_user_discoverable_to_tier(
     server_ceiling: str | None,
     trust_tier: str,
 ) -> bool:
-    u_rank = _DISCOVERABILITY_RANK.get(user_setting or "constellation", 1)
-    s_rank = _DISCOVERABILITY_RANK.get(server_ceiling or "anyone", 2)
+    u_rank = _DISCOVERABILITY_RANK.get(user_setting or "leases_only", 0)
+    s_rank = _DISCOVERABILITY_RANK.get(server_ceiling or "leases_only", 0)
     eff_rank = min(u_rank, s_rank)
     if eff_rank == 0:
         return False
@@ -301,7 +320,18 @@ class FederationSettingsPublic(BaseModel):
     federation_enabled: bool
     dm_federation_policy: DmPolicyType
     allow_contact_card_dms: bool = False
-    default_federation_discoverability: DiscoverabilityType = "anyone"
+    default_federation_discoverability: DiscoverabilityType = "leases_only"
+    allow_nexus_domain_fallback: bool = False
+    effective_contact_card_dms_allowed: bool = False
+    federation_posture: FederationPostureType = "peered_cards"
+    min_constellation_domain_age_hours: int = 0
+    s2s_intro_pow_difficulty_bits: int = 0
+    s2s_intro_pow_mode: Literal["fixed", "auto"] = "fixed"
+    s2s_cold_intro_origin_limit_per_hour: int = 15
+    s2s_cold_intro_sender_limit_per_hour: int = 4
+    max_pending_inbound_requests_per_origin: int = 25
+    spam_circuit_breaker_unique_users: int = 3
+    spam_circuit_breaker_cooldown_days: int = 7
 
 
 class FederationSettingsPatch(BaseModel):
@@ -311,6 +341,16 @@ class FederationSettingsPatch(BaseModel):
     dm_federation_policy: DmPolicyType | None = None
     allow_contact_card_dms: bool | None = None
     default_federation_discoverability: DiscoverabilityType | None = None
+    allow_nexus_domain_fallback: bool | None = None
+    federation_posture: FederationPostureType | None = None
+    min_constellation_domain_age_hours: int | None = Field(default=None, ge=0, le=720)
+    s2s_intro_pow_difficulty_bits: int | None = Field(default=None, ge=0, le=24)
+    s2s_intro_pow_mode: Literal["fixed", "auto"] | None = None
+    s2s_cold_intro_origin_limit_per_hour: int | None = Field(default=None, ge=1, le=1000)
+    s2s_cold_intro_sender_limit_per_hour: int | None = Field(default=None, ge=1, le=200)
+    max_pending_inbound_requests_per_origin: int | None = Field(default=None, ge=1, le=1000)
+    spam_circuit_breaker_unique_users: int | None = Field(default=None, ge=0, le=100)
+    spam_circuit_breaker_cooldown_days: int | None = Field(default=None, ge=1, le=365)
 
 
 class PeerPublic(BaseModel):
@@ -365,15 +405,45 @@ class DomainRuleInput(BaseModel):
 
     rule: DomainRuleType
     reason: str | None = Field(default=None, max_length=512)
+    expires_in_days: int | None = Field(default=None, ge=1, le=365)
 
 
 class DomainRulePublic(BaseModel):
     domain: str
     rule: DomainRuleType
     reason: str | None = None
+    expires_at: datetime | None = None
     created_by: UUID | None = None
     created_at: datetime
     updated_at: datetime
+
+
+class SpamSignalDomainSummary(BaseModel):
+    origin_domain: str
+    unique_reporters_24h: int
+    total_signals: int
+    latest_signal_at: datetime
+    issuer_nexus_id: str | None = None
+    issuer_nexus_url: str | None = None
+    is_blocked: bool = False
+    block_expires_at: datetime | None = None
+    block_reason: str | None = None
+
+
+class ReportSpamToNexusRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str = Field(default="spam", min_length=2, max_length=64)
+    details: str = Field(default="", max_length=2000)
+    nexus_url: str | None = Field(default=None, max_length=512)
+
+
+class ReportSpamToNexusResponse(BaseModel):
+    ok: bool = True
+    domain: str
+    nexus_url: str
+    report_id: str | None = None
+    status: str = "open"
 
 
 class ChannelFederationPeersBody(BaseModel):
@@ -545,11 +615,11 @@ async def _authorize_s2s_user_lookup(
         )
     server_cfg = await db.get(ServerSettings, 1)
     ceiling = (
-        getattr(server_cfg, "default_federation_discoverability", "anyone")
+        getattr(server_cfg, "default_federation_discoverability", "leases_only")
         if server_cfg is not None
-        else "anyone"
+        else "leases_only"
     )
-    user_setting = getattr(user, "federation_discoverability", "constellation")
+    user_setting = effective_user_discoverability(user)
 
     from campfire_server.federation.constellation import (
         INTRO_TOKEN_HEADER,
@@ -573,7 +643,19 @@ async def _authorize_s2s_user_lookup(
             detail="peer_not_trusted",
         )
 
-    if _is_user_discoverable_to_tier(
+    # Explicitly peered domains can look up users whose reachability is peered_servers+
+    # (unless the user explicitly overrode discoverability to leases_only).
+    if verified.trust_tier == "peered":
+        if bool(getattr(user, "federation_discoverability_override", False)):
+            if getattr(user, "federation_discoverability", "leases_only") != "leases_only":
+                return user
+        else:
+            mode = (
+                getattr(user, "inbound_reachability", "peered_servers") or "peered_servers"
+            ).strip().lower()
+            if mode not in ("friends_only", "contact_card_only"):
+                return user
+    elif _is_user_discoverable_to_tier(
         user_setting=user_setting,
         server_ceiling=ceiling,
         trust_tier=verified.trust_tier,
@@ -709,7 +791,7 @@ async def s2s_get_user_avatar(
 async def s2s_receive_friend_request(
     request: Request,
     db: AsyncSession = Depends(get_db),  # noqa: B008
-) -> dict[str, Any]:
+) -> Any:
     """Receive a signed cross-server friend request, accept, or removal action."""
     verified = await verify_s2s_request(
         request, db, require_peered=False, allow_contact_card_intro=True
@@ -740,6 +822,51 @@ async def s2s_receive_friend_request(
             detail="from_domain must match signed X-Campfire-Origin-Domain",
         )
 
+    # Preserve non-request action rejection for contact_card_intro BEFORE target lookup (no enum).
+    if verified.trust_tier == "contact_card_intro" and action != "request":
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="valid_contact_card_required",
+        )
+
+    from campfire_server.db.models import UserContactCard
+    from campfire_server.federation.constellation import has_active_dm_lease
+    from campfire_server.federation.pow import (
+        INTRO_POW_DIFFICULTY_HEADER,
+        INTRO_POW_HEADER,
+        effective_intro_pow_bits,
+        get_cold_intro_load_tracker,
+        verify_intro_pow,
+    )
+    from campfire_server.routers.portals_party import hash_intro_token
+    from campfire_server.security.tokens import ensure_utc
+
+    _sentinel_uid = UUID(int=0)
+
+    async def _deny_non_peered_uniform() -> None:
+        # Constant-shape dummy reachability work + negative-lookup budget to close CF-6 enum.
+        _ = hash_intro_token(intro_tok or "dummy")
+        await db.execute(
+            select(UserContactCard.id)
+            .where(UserContactCard.user_id == _sentinel_uid)
+            .limit(1)
+        )
+        await acheck_rate_limit(
+            request,
+            "federation_s2s_neg_lookup",
+            limit=10,
+            window_seconds=3600,
+            extra_key=verified.origin_domain,
+            include_ip=False,
+        )
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="reachability_denied",
+        )
+
+    server_cfg = await db.get(ServerSettings, 1)
     target = (
         await db.execute(
             select(User).where(
@@ -765,31 +892,152 @@ async def s2s_receive_friend_request(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=reason or "federation_denied",
         )
+
+    now = datetime.now(UTC)
+    existing_edge = (
+        (
+            await db.execute(
+                select(Friendship).where(
+                    Friendship.user_id == target.id,
+                    Friendship.peer_handle == from_handle,
+                )
+            )
+        ).scalar_one_or_none()
+        if target is not None
+        else None
+    )
+    peer_row = await db.get(FederatedPeer, from_domain)
+    is_peered = peer_row is not None and peer_row.status == "peered"
+    dom_rule = await db.get(FederatedDomainRule, from_domain)
+    is_allow_rule = False
+    if dom_rule is not None and dom_rule.rule == "allow":
+        r_exp = getattr(dom_rule, "expires_at", None)
+        is_allow_rule = r_exp is None or ensure_utc(r_exp) > now
+    has_active_lease = (
+        await has_active_dm_lease(db, target.id, from_handle, from_domain)
+        if target is not None
+        else False
+    )
+
+    is_cold_unpeered_intro = (
+        action == "request"
+        and not is_peered
+        and not is_allow_rule
+        and not has_active_lease
+        and (existing_edge is None or existing_edge.status == "pending_in")
+    )
+
+    # Phase 29 (CF-7): Domain-age probation BEFORE target lookup to prevent side-channel leaks.
+    if (
+        is_cold_unpeered_intro
+        and verified.trust_tier == "constellation"
+        and not intro_tok
+        and verified.voucher_admission_tier != "curated"
+    ):
+        min_age_hours = int(
+            getattr(server_cfg, "min_constellation_domain_age_hours", 0) or 0
+        )
+        if min_age_hours > 0:
+            first_seen = verified.voucher_domain_first_seen_at
+            age_seconds = (int(time.time()) - int(first_seen)) if first_seen is not None else 0
+            if age_seconds < min_age_hours * 3600:
+                await db.rollback()
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="domain_in_probation",
+                )
+
+    # Phase 29 (CF-7): Stateless SHA-384 intro PoW BEFORE target lookup.
+    if (
+        is_cold_unpeered_intro
+        and verified.trust_tier not in ("peered", "lease", "contact_card_intro")
+        and not intro_tok
+        and not (
+            verified.trust_tier == "constellation"
+            and verified.voucher_admission_tier == "curated"
+        )
+    ):
+        get_cold_intro_load_tracker(request.app.state).record()
+        req_pow_bits = effective_intro_pow_bits(request.app.state, server_cfg)
+        if req_pow_bits > 0:
+            pow_hdr = request.headers.get(INTRO_POW_HEADER)
+            pow_ok = verify_intro_pow(
+                pow_hdr,
+                required_bits=req_pow_bits,
+                origin_domain=verified.origin_domain,
+                target_domain=verified.target_domain,
+                from_handle=from_handle,
+                to_username=to_username,
+                timestamp=verified.timestamp,
+                s2s_nonce=verified.nonce,
+            )
+            if not pow_ok:
+                await db.rollback()
+                return JSONResponse(
+                    status_code=status.HTTP_428_PRECONDITION_REQUIRED,
+                    content={
+                        "detail": {
+                            "error": "intro_pow_required",
+                            "difficulty_bits": req_pow_bits,
+                        }
+                    },
+                    headers={INTRO_POW_DIFFICULTY_HEADER: str(req_pow_bits)},
+                )
+
+    # Phase 29 (CF-7): Dedicated cold-intro budgets (strictly separate from active DM leases).
+    if is_cold_unpeered_intro:
+        origin_limit = int(
+            getattr(server_cfg, "s2s_cold_intro_origin_limit_per_hour", 15) or 15
+        )
+        sender_limit = int(
+            getattr(server_cfg, "s2s_cold_intro_sender_limit_per_hour", 4) or 4
+        )
+        max_pending = int(
+            getattr(server_cfg, "max_pending_inbound_requests_per_origin", 25) or 25
+        )
+        await acheck_rate_limit(
+            request,
+            "federation_s2s_cold_intro_origin",
+            limit=origin_limit,
+            window_seconds=3600,
+            extra_key=verified.origin_domain,
+            include_ip=False,
+        )
+        await acheck_rate_limit(
+            request,
+            "federation_s2s_cold_intro_sender",
+            limit=sender_limit,
+            window_seconds=3600,
+            extra_key=from_handle,
+            include_ip=False,
+        )
+        if existing_edge is None:
+            pending_count = int(
+                (
+                    await db.execute(
+                        select(func.count(Friendship.id)).where(
+                            Friendship.peer_domain == verified.origin_domain,
+                            Friendship.status == "pending_in",
+                        )
+                    )
+                ).scalar_one()
+                or 0
+            )
+            if pending_count >= max_pending:
+                await db.rollback()
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="pending_inbound_requests_limit_exceeded",
+                )
+
+    # Phase 29 (CF-6): Uniform 403 reachability_denied for missing/unreachable non-peered targets.
     if target is None:
-        if verified.trust_tier == "contact_card_intro":
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="valid_contact_card_required",
-            )
-        if verified.trust_tier == "lease":
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="peer_not_trusted",
-            )
+        if verified.trust_tier != "peered":
+            await _deny_non_peered_uniform()
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Target user not found",
         )
-    now = datetime.now(UTC)
-
-    existing_edge = (
-        await db.execute(
-            select(Friendship).where(
-                Friendship.user_id == target.id,
-                Friendship.peer_handle == from_handle,
-            )
-        )
-    ).scalar_one_or_none()
 
     # Never override or leak local user's block.
     if existing_edge is not None and existing_edge.status == "blocked":
@@ -798,20 +1046,12 @@ async def s2s_receive_friend_request(
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
 
     if verified.trust_tier == "contact_card_intro":
-        if action != "request" or existing_edge is not None:
-            await db.rollback()
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="valid_contact_card_required",
-            )
+        if existing_edge is not None:
+            await _deny_non_peered_uniform()
         from campfire_server.federation.constellation import peek_valid_contact_card
 
         if not await peek_valid_contact_card(db, target.id, intro_tok):
-            await db.rollback()
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="valid_contact_card_required",
-            )
+            await _deny_non_peered_uniform()
 
     if action == "remove":
         from campfire_server.db.models import FederatedDmLease
@@ -837,6 +1077,8 @@ async def s2s_receive_friend_request(
         return {"ok": True, "status": "removed"}
 
     if action == "accept" and (existing_edge is None or existing_edge.status != "pending_out"):
+        if verified.trust_tier != "peered":
+            await _deny_non_peered_uniform()
         await db.rollback()
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND
@@ -878,31 +1120,47 @@ async def s2s_receive_friend_request(
         assert existing_edge is not None and existing_edge.status == "pending_out"
         existing_edge.peer_user_id = remote_user.id
         existing_edge.status = "accepted"
+        existing_edge.is_quarantined = False
         existing_edge.updated_at = now
+        from campfire_server.federation.constellation import upsert_dm_lease
+
+        await upsert_dm_lease(
+            db,
+            target.id,
+            from_handle,
+            from_domain,
+            source="mutual_friend",
+        )
     else:  # 'request'
         if existing_edge is not None and existing_edge.status == "accepted":
+            from campfire_server.federation.constellation import upsert_dm_lease
+
+            await upsert_dm_lease(
+                db,
+                target.id,
+                from_handle,
+                from_domain,
+                source="mutual_friend",
+            )
+            await db.commit()
             return {"ok": True, "status": "accepted"}
         if existing_edge is not None and existing_edge.status == "pending_out":
-            if intro_tok or verified.trust_tier == "contact_card_intro":
-                s_cfg_row = await db.get(ServerSettings, 1)
-                if s_cfg_row is not None and bool(s_cfg_row.allow_contact_card_dms):
-                    from campfire_server.federation.constellation import upsert_dm_lease
+            from campfire_server.federation.constellation import upsert_dm_lease
 
-                    await upsert_dm_lease(
-                        db,
-                        target.id,
-                        from_handle,
-                        from_domain,
-                        source="contact_card",
-                    )
+            await upsert_dm_lease(
+                db,
+                target.id,
+                from_handle,
+                from_domain,
+                source="mutual_friend",
+            )
             existing_edge.peer_user_id = remote_user.id
             existing_edge.status = "accepted"
+            existing_edge.is_quarantined = False
             existing_edge.updated_at = now
         elif existing_edge is None:
             from campfire_server.routers.portals_party import check_inbound_reachability
 
-            peer_row = await db.get(FederatedPeer, from_domain)
-            is_peered = peer_row is not None and peer_row.status == "peered"
             reach_ok, reach_reason = await check_inbound_reachability(
                 db,
                 target,
@@ -913,16 +1171,21 @@ async def s2s_receive_friend_request(
                 intro_token=intro_tok,
             )
             if not reach_ok:
+                if verified.trust_tier != "peered":
+                    await _deny_non_peered_uniform()
                 await db.rollback()
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail=reach_reason or "reachability_denied",
                 )
-            if intro_tok:
-                s_cfg_row = await db.get(ServerSettings, 1)
-                if s_cfg_row is not None and bool(s_cfg_row.allow_contact_card_dms):
-                    from campfire_server.federation.constellation import upsert_dm_lease
+            used_contact_card = bool(intro_tok)
+            if used_contact_card:
+                from campfire_server.federation.constellation import (
+                    is_contact_card_intro_allowed,
+                    upsert_dm_lease,
+                )
 
+                if is_contact_card_intro_allowed(server_cfg):
                     await upsert_dm_lease(
                         db,
                         target.id,
@@ -930,6 +1193,19 @@ async def s2s_receive_friend_request(
                         from_domain,
                         source="contact_card",
                     )
+            if is_peered:
+                intro_tier = "peered"
+            elif used_contact_card:
+                intro_tier = "contact_card"
+            elif verified.trust_tier == "constellation":
+                intro_tier = "constellation"
+            else:
+                intro_tier = "open"
+            is_quarantined = bool(
+                intro_tier in ("constellation", "open")
+                and not has_active_lease
+                and bool(getattr(target, "quarantine_unpeered_requests", True))
+            )
             existing_edge = Friendship(
                 id=uuid4(),
                 user_id=target.id,
@@ -937,6 +1213,11 @@ async def s2s_receive_friend_request(
                 peer_handle=from_handle,
                 peer_domain=from_domain,
                 status="pending_in",
+                intro_trust_tier=intro_tier,
+                is_quarantined=is_quarantined,
+                issuer_nexus_id=(
+                    verified.voucher_issuer_nexus_id if intro_tier == "constellation" else None
+                ),
                 created_at=now,
                 updated_at=now,
             )
@@ -959,6 +1240,9 @@ async def s2s_receive_friend_request(
         "avatar_sha256": remote_user.avatar_sha256,
         "presence": None,
         "status": existing_edge.status,
+        "intro_trust_tier": getattr(existing_edge, "intro_trust_tier", "local"),
+        "is_quarantined": bool(getattr(existing_edge, "is_quarantined", False)),
+        "issuer_nexus_id": getattr(existing_edge, "issuer_nexus_id", None),
         "created_at": existing_edge.created_at.isoformat(),
         "updated_at": existing_edge.updated_at.isoformat(),
     }
@@ -3358,6 +3642,50 @@ async def guest_leave_channel(
 # ---------------------------------------------------------------------------
 
 
+def _build_federation_settings_public(server_cfg: ServerSettings) -> FederationSettingsPublic:
+    from campfire_server.federation.constellation import is_contact_card_intro_allowed
+
+    return FederationSettingsPublic(
+        federation_enabled=bool(server_cfg.federation_enabled),
+        dm_federation_policy=server_cfg.dm_federation_policy,  # type: ignore[arg-type]
+        allow_contact_card_dms=bool(server_cfg.allow_contact_card_dms),
+        default_federation_discoverability=getattr(
+            server_cfg, "default_federation_discoverability", "leases_only"
+        ),  # type: ignore[arg-type]
+        allow_nexus_domain_fallback=bool(
+            getattr(server_cfg, "allow_nexus_domain_fallback", False)
+        ),
+        effective_contact_card_dms_allowed=is_contact_card_intro_allowed(server_cfg),
+        federation_posture=derive_federation_posture(server_cfg),
+        min_constellation_domain_age_hours=int(
+            getattr(server_cfg, "min_constellation_domain_age_hours", 0) or 0
+        ),
+        s2s_intro_pow_difficulty_bits=int(
+            getattr(server_cfg, "s2s_intro_pow_difficulty_bits", 0) or 0
+        ),
+        s2s_intro_pow_mode=str(
+            getattr(server_cfg, "s2s_intro_pow_mode", "fixed") or "fixed"
+        ),  # type: ignore[arg-type]
+        s2s_cold_intro_origin_limit_per_hour=int(
+            getattr(server_cfg, "s2s_cold_intro_origin_limit_per_hour", 15) or 15
+        ),
+        s2s_cold_intro_sender_limit_per_hour=int(
+            getattr(server_cfg, "s2s_cold_intro_sender_limit_per_hour", 4) or 4
+        ),
+        max_pending_inbound_requests_per_origin=int(
+            getattr(server_cfg, "max_pending_inbound_requests_per_origin", 25) or 25
+        ),
+        spam_circuit_breaker_unique_users=int(
+            getattr(server_cfg, "spam_circuit_breaker_unique_users", 3)
+            if getattr(server_cfg, "spam_circuit_breaker_unique_users", None) is not None
+            else 3
+        ),
+        spam_circuit_breaker_cooldown_days=int(
+            getattr(server_cfg, "spam_circuit_breaker_cooldown_days", 7) or 7
+        ),
+    )
+
+
 @router.get(
     "/api/v1/admin/federation/settings",
     response_model=FederationSettingsPublic,
@@ -3372,14 +3700,7 @@ async def get_federation_settings(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Server settings not initialized",
         )
-    return FederationSettingsPublic(
-        federation_enabled=bool(server_cfg.federation_enabled),
-        dm_federation_policy=server_cfg.dm_federation_policy,  # type: ignore[arg-type]
-        allow_contact_card_dms=bool(server_cfg.allow_contact_card_dms),
-        default_federation_discoverability=getattr(
-            server_cfg, "default_federation_discoverability", "anyone"
-        ),  # type: ignore[arg-type]
-    )
+    return _build_federation_settings_public(server_cfg)
 
 
 @router.patch(
@@ -3400,14 +3721,24 @@ async def patch_federation_settings(
         )
     fields = payload.model_fields_set
     eviction_plan: GuestEvictionPlan | None = None
+    was_enabled = bool(server_cfg.federation_enabled)
+    prev_policy = (server_cfg.dm_federation_policy or "peered_only").strip().lower()
+
+    if "federation_posture" in fields and payload.federation_posture is not None:
+        posture_map: dict[str, tuple[bool, str, bool, str]] = {
+            "isolated": (False, "local_only", False, "leases_only"),
+            "peered_cards": (True, "peered_only", True, "leases_only"),
+            "constellation": (True, "constellation", True, "constellation"),
+            "open": (True, "open", True, "anyone"),
+        }
+        p_enabled, p_policy, p_cc, p_disc = posture_map[payload.federation_posture]
+        server_cfg.federation_enabled = p_enabled
+        server_cfg.dm_federation_policy = p_policy
+        server_cfg.allow_contact_card_dms = p_cc
+        server_cfg.default_federation_discoverability = p_disc
+
     if "federation_enabled" in fields and payload.federation_enabled is not None:
-        was_enabled = bool(server_cfg.federation_enabled)
         server_cfg.federation_enabled = payload.federation_enabled
-        if was_enabled and not payload.federation_enabled:
-            eviction_plan = await revoke_guest_grants_matching(
-                db,
-                revoke_sessions=True,
-            )
     if "dm_federation_policy" in fields and payload.dm_federation_policy is not None:
         server_cfg.dm_federation_policy = payload.dm_federation_policy
     if "allow_contact_card_dms" in fields and payload.allow_contact_card_dms is not None:
@@ -3417,19 +3748,89 @@ async def patch_federation_settings(
         and payload.default_federation_discoverability is not None
     ):
         server_cfg.default_federation_discoverability = payload.default_federation_discoverability
+    elif (
+        "federation_posture" not in fields
+        and "dm_federation_policy" in fields
+        and payload.dm_federation_policy is not None
+        and server_cfg.default_federation_discoverability
+        == default_discoverability_for_policy(prev_policy)
+    ):
+        # Auto-track ceiling when admin hadn't manually customized it away from the policy default.
+        server_cfg.default_federation_discoverability = default_discoverability_for_policy(
+            server_cfg.dm_federation_policy
+        )
+    if (
+        "allow_nexus_domain_fallback" in fields
+        and payload.allow_nexus_domain_fallback is not None
+    ):
+        server_cfg.allow_nexus_domain_fallback = payload.allow_nexus_domain_fallback
+    if (
+        "min_constellation_domain_age_hours" in fields
+        and payload.min_constellation_domain_age_hours is not None
+    ):
+        server_cfg.min_constellation_domain_age_hours = payload.min_constellation_domain_age_hours
+    if (
+        "s2s_intro_pow_difficulty_bits" in fields
+        and payload.s2s_intro_pow_difficulty_bits is not None
+    ):
+        bits = int(payload.s2s_intro_pow_difficulty_bits)
+        if bits != 0 and not (16 <= bits <= 24):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="s2s_intro_pow_difficulty_bits must be 0 or between 16 and 24",
+            )
+        server_cfg.s2s_intro_pow_difficulty_bits = bits
+    if "s2s_intro_pow_mode" in fields and payload.s2s_intro_pow_mode is not None:
+        server_cfg.s2s_intro_pow_mode = payload.s2s_intro_pow_mode
+    if (
+        "s2s_cold_intro_origin_limit_per_hour" in fields
+        and payload.s2s_cold_intro_origin_limit_per_hour is not None
+    ):
+        server_cfg.s2s_cold_intro_origin_limit_per_hour = (
+            payload.s2s_cold_intro_origin_limit_per_hour
+        )
+    if (
+        "s2s_cold_intro_sender_limit_per_hour" in fields
+        and payload.s2s_cold_intro_sender_limit_per_hour is not None
+    ):
+        server_cfg.s2s_cold_intro_sender_limit_per_hour = (
+            payload.s2s_cold_intro_sender_limit_per_hour
+        )
+    if (
+        "max_pending_inbound_requests_per_origin" in fields
+        and payload.max_pending_inbound_requests_per_origin is not None
+    ):
+        server_cfg.max_pending_inbound_requests_per_origin = (
+            payload.max_pending_inbound_requests_per_origin
+        )
+    if (
+        "spam_circuit_breaker_unique_users" in fields
+        and payload.spam_circuit_breaker_unique_users is not None
+    ):
+        server_cfg.spam_circuit_breaker_unique_users = payload.spam_circuit_breaker_unique_users
+    if (
+        "spam_circuit_breaker_cooldown_days" in fields
+        and payload.spam_circuit_breaker_cooldown_days is not None
+    ):
+        server_cfg.spam_circuit_breaker_cooldown_days = payload.spam_circuit_breaker_cooldown_days
+
+    if was_enabled and not bool(server_cfg.federation_enabled):
+        eviction_plan = await revoke_guest_grants_matching(
+            db,
+            revoke_sessions=True,
+        )
+
     await db.commit()
     await db.refresh(server_cfg)
+    from campfire_server.federation.constellation import invalidate_voucher_sessions
     from campfire_server.info_cache import invalidate_info_cache
 
     invalidate_info_cache(request)
-    out = FederationSettingsPublic(
-        federation_enabled=bool(server_cfg.federation_enabled),
-        dm_federation_policy=server_cfg.dm_federation_policy,  # type: ignore[arg-type]
-        allow_contact_card_dms=bool(server_cfg.allow_contact_card_dms),
-        default_federation_discoverability=getattr(
-            server_cfg, "default_federation_discoverability", "anyone"
-        ),  # type: ignore[arg-type]
-    )
+    if not bool(server_cfg.federation_enabled) or (
+        prev_policy == "constellation" and server_cfg.dm_federation_policy != "constellation"
+    ):
+        invalidate_voucher_sessions(request.app.state, clear_all=True)
+    out = _build_federation_settings_public(server_cfg)
     if eviction_plan is not None:
         await db.close()
         await execute_guest_eviction_post_commit(
@@ -3732,6 +4133,9 @@ async def admin_suspend_peer(
     )
     await db.commit()
     await db.refresh(peer)
+    from campfire_server.federation.constellation import invalidate_voucher_sessions
+
+    invalidate_voucher_sessions(request.app.state, domain=norm_domain)
     out = _peer_to_public(peer)
     await db.close()
     await _evict_peer_guests_post_commit(
@@ -3825,6 +4229,7 @@ async def admin_list_domain_rules(
                 domain=r.domain,
                 rule=r.rule,  # type: ignore[arg-type]
                 reason=reason_text,
+                expires_at=getattr(r, "expires_at", None),
                 created_by=r.created_by,
                 created_at=r.created_at,
                 updated_at=r.updated_at,
@@ -3849,12 +4254,18 @@ async def admin_put_domain_rule(
         else None
     )
     now = datetime.now(UTC)
+    expires_at = (
+        now + timedelta(days=int(payload.expires_in_days))
+        if payload.expires_in_days is not None
+        else None
+    )
     row = await db.get(FederatedDomainRule, norm_domain)
     if row is None:
         row = FederatedDomainRule(
             domain=norm_domain,
             rule=payload.rule,
             reason_encrypted=reason_enc,
+            expires_at=expires_at,
             created_by=auth.user.id,
             created_at=now,
             updated_at=now,
@@ -3863,6 +4274,7 @@ async def admin_put_domain_rule(
     else:
         row.rule = payload.rule
         row.reason_encrypted = reason_enc
+        row.expires_at = expires_at
         row.updated_at = now
     await db.commit()
     await db.refresh(row)
@@ -3879,12 +4291,16 @@ async def admin_put_domain_rule(
         domain=row.domain,
         rule=row.rule,  # type: ignore[arg-type]
         reason=payload.reason,
+        expires_at=getattr(row, "expires_at", None),
         created_by=row.created_by,
         created_at=row.created_at,
         updated_at=row.updated_at,
     )
     await db.close()
     if payload.rule == "block":
+        from campfire_server.federation.constellation import invalidate_voucher_sessions
+
+        invalidate_voucher_sessions(request.app.state, domain=norm_domain)
         await _evict_peer_guests_post_commit(
             request,
             peer_domain=norm_domain,
@@ -4170,4 +4586,235 @@ async def admin_retry_outbox(
         delivered=summary["delivered"],
         retried=summary["retried"],
         failed=summary["failed"],
+    )
+
+
+def _resolve_issuer_nexus_url(
+    hubs: list[FederationConstellation],
+    issuer_nexus_id: str | None,
+) -> str | None:
+    if not issuer_nexus_id:
+        return None
+    norm_id = issuer_nexus_id.strip().lower()
+    for hub in hubs:
+        if hub.nexus_id and hub.nexus_id.strip().lower() == norm_id:
+            return hub.nexus_url.rstrip("/")
+        for peer in hub.endorsed_mesh_peers_json or []:
+            if isinstance(peer, dict):
+                pid = str(peer.get("nexus_id") or "").strip().lower()
+                purl = str(peer.get("url") or "").strip().rstrip("/")
+                if pid == norm_id and purl:
+                    return purl
+    return None
+
+
+@router.get(
+    "/api/v1/admin/federation/spam-signals",
+    response_model=list[SpamSignalDomainSummary],
+)
+async def admin_list_spam_signals(
+    request: Request,
+    _auth: AuthContext = Depends(require_role("owner", "admin")),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> list[SpamSignalDomainSummary]:
+    """Return privacy-preserving domain spam signal aggregates for local admins."""
+    from campfire_server.security.tokens import ensure_utc
+
+    cfg: Settings = request.app.state.settings
+    now = datetime.now(UTC)
+    cutoff_24h = now - timedelta(hours=24)
+    signals = (
+        await db.execute(
+            select(FederationSpamSignal).order_by(FederationSpamSignal.created_at.desc())
+        )
+    ).scalars().all()
+    if not signals:
+        return []
+
+    hubs = list((await db.execute(select(FederationConstellation))).scalars().all())
+    rules_by_dom = {
+        r.domain: r
+        for r in (await db.execute(select(FederatedDomainRule))).scalars().all()
+    }
+
+    grouped: dict[str, dict[str, Any]] = {}
+    for sig in signals:
+        dom = sig.origin_domain.strip().lower()
+        entry = grouped.get(dom)
+        created = ensure_utc(sig.created_at)
+        if entry is None:
+            entry = {
+                "origin_domain": dom,
+                "reporters_24h": set(),
+                "total": 0,
+                "latest": created,
+                "issuer_nexus_id": sig.issuer_nexus_id,
+            }
+            grouped[dom] = entry
+        entry["total"] += 1
+        if created >= cutoff_24h:
+            entry["reporters_24h"].add(sig.reporter_user_id)
+        if created > entry["latest"]:
+            entry["latest"] = created
+        if not entry["issuer_nexus_id"] and sig.issuer_nexus_id:
+            entry["issuer_nexus_id"] = sig.issuer_nexus_id
+
+    out: list[SpamSignalDomainSummary] = []
+    for dom, entry in grouped.items():
+        rule = rules_by_dom.get(dom)
+        is_blocked = False
+        block_exp: datetime | None = None
+        block_reason: str | None = None
+        if rule is not None and rule.rule == "block":
+            r_exp = getattr(rule, "expires_at", None)
+            if r_exp is None or ensure_utc(r_exp) > now:
+                is_blocked = True
+                block_exp = r_exp
+                block_reason, _ = decrypt_mod_log_note(cfg.secret_key_bytes, rule.reason_encrypted)
+        issuer_id = entry["issuer_nexus_id"]
+        out.append(
+            SpamSignalDomainSummary(
+                origin_domain=dom,
+                unique_reporters_24h=len(entry["reporters_24h"]),
+                total_signals=int(entry["total"]),
+                latest_signal_at=entry["latest"],
+                issuer_nexus_id=issuer_id,
+                issuer_nexus_url=_resolve_issuer_nexus_url(hubs, issuer_id),
+                is_blocked=is_blocked,
+                block_expires_at=block_exp,
+                block_reason=block_reason,
+            )
+        )
+    out.sort(key=lambda x: (-x.unique_reporters_24h, -x.total_signals, x.origin_domain))
+    return out
+
+
+@router.post(
+    "/api/v1/admin/federation/spam-signals/{domain}/report-nexus",
+    response_model=ReportSpamToNexusResponse,
+)
+async def admin_report_spam_domain_to_nexus(
+    domain: str,
+    payload: ReportSpamToNexusRequest,
+    request: Request,
+    auth: AuthContext = Depends(require_role("owner", "admin")),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> ReportSpamToNexusResponse:
+    """Proxy a 1-click abuse report for a flagged domain to its issuing Nexus hub."""
+    from campfire_server.federation.constellation import validate_nexus_hub_url
+    from campfire_server.federation.service import get_federation_client
+    from campfire_server.federation.transport import FederationTransportError
+    from campfire_server.security.ssrf import SsrfValidationError
+
+    norm_domain = _norm_domain(domain)
+    cfg: Settings = request.app.state.settings
+
+    hubs = list((await db.execute(select(FederationConstellation))).scalars().all())
+    target_nexus_url = (payload.nexus_url or "").strip() or None
+    if not target_nexus_url:
+        sig = (
+            await db.execute(
+                select(FederationSpamSignal)
+                .where(
+                    FederationSpamSignal.origin_domain == norm_domain,
+                    FederationSpamSignal.issuer_nexus_id.is_not(None),
+                )
+                .order_by(FederationSpamSignal.created_at.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        target_nexus_url = _resolve_issuer_nexus_url(
+            hubs, sig.issuer_nexus_id if sig is not None else None
+        )
+    if not target_nexus_url and hubs:
+        target_nexus_url = hubs[0].nexus_url.rstrip("/")
+    if not target_nexus_url:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No issuing Nexus hub configured for this domain",
+        )
+    try:
+        safe_nexus_url = validate_nexus_hub_url(target_nexus_url, cfg)
+    except (ValueError, SsrfValidationError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"Invalid nexus_url: {exc}",
+        ) from exc
+
+    details_text = payload.details.strip()
+    if not details_text:
+        cnt = int(
+            (
+                await db.execute(
+                    select(func.count(FederationSpamSignal.id)).where(
+                        FederationSpamSignal.origin_domain == norm_domain
+                    )
+                )
+            ).scalar_one()
+            or 0
+        )
+        details_text = f"Reported by server {cfg.home_domain} ({cnt} unique local spam flags)."
+
+    client = get_federation_client(request.app.state)
+    report_body = json.dumps(
+        {
+            "domain": norm_domain,
+            "reason": payload.reason.strip(),
+            "details": details_text[:2000],
+        },
+        separators=(",", ":"),
+    ).encode("utf-8")
+    try:
+        resp = await client.request(
+            "POST",
+            f"{safe_nexus_url}/api/v1/nexus/reports",
+            headers={"Content-Type": "application/json", "Accept": "application/json"},
+            content=report_body,
+            allowlist=cfg.federation_allowlist_hosts,
+        )
+    except FederationTransportError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Failed submitting abuse report to Nexus: {type(exc).__name__}",
+        ) from exc
+
+    if resp.status_code not in (200, 201):
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Nexus rejected abuse report with HTTP {resp.status_code}",
+        )
+    report_id: str | None = None
+    report_status = "open"
+    try:
+        parsed = json.loads((resp.content or b"{}").decode("utf-8"))
+        if isinstance(parsed, dict):
+            report_id = str(parsed.get("id")) if parsed.get("id") is not None else None
+            report_status = str(parsed.get("status") or "open")
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        pass
+
+    db.add(
+        ModerationLog(
+            id=uuid4(),
+            action="federation_nexus_abuse_reported",
+            actor_id=auth.user.id,
+            target_user_id=None,
+            notes_encrypted=encrypt_mod_log_note(
+                cfg.secret_key_bytes,
+                {
+                    "domain": norm_domain,
+                    "nexus_url": safe_nexus_url,
+                    "report_id": report_id,
+                    "reason": payload.reason.strip(),
+                },
+            ),
+        )
+    )
+    await db.commit()
+    return ReportSpamToNexusResponse(
+        ok=True,
+        domain=norm_domain,
+        nexus_url=safe_nexus_url,
+        report_id=report_id,
+        status=report_status,
     )

@@ -482,6 +482,7 @@ class CreateConstellationHubRequest(BaseModel):
     enable_constellation_dms: bool = False
     trust_hop1_vouchers: bool = True
     bootstrap: bool = True
+    invite_token: str | None = Field(default=None, max_length=256)
 
 
 class UpdateConstellationHubRequest(BaseModel):
@@ -491,6 +492,7 @@ class UpdateConstellationHubRequest(BaseModel):
     list_publicly: bool | None = None
     enable_constellation_dms: bool | None = None
     trust_hop1_vouchers: bool | None = None
+    invite_token: str | None = Field(default=None, max_length=256)
 
 
 class ConstellationSyncResponse(BaseModel):
@@ -629,7 +631,16 @@ async def add_constellation_hub(
     ):
         from campfire_server.federation.constellation import sync_constellation_hubs
 
-        await sync_constellation_hubs(request.app.state, request.app.state.db_session_factory)
+        invite_map = (
+            {hub_id: payload.invite_token.strip()}
+            if (payload.invite_token and payload.invite_token.strip())
+            else None
+        )
+        await sync_constellation_hubs(
+            request.app.state,
+            request.app.state.db_session_factory,
+            invite_tokens_by_hub_id=invite_map,
+        )
         hub = await db.get(FederationConstellation, hub_id) or hub
     return _hub_to_public(hub)
 
@@ -659,8 +670,10 @@ async def update_constellation_hub(
     if "list_publicly" in fields and payload.list_publicly is not None:
         hub.list_publicly = payload.list_publicly
         should_sync = should_sync or payload.list_publicly
+    should_invalidate_sessions = False
     if "enable_constellation_dms" in fields and payload.enable_constellation_dms is not None:
         hub.enable_constellation_dms = payload.enable_constellation_dms
+        should_invalidate_sessions = True
         if not payload.enable_constellation_dms:
             hub.cached_voucher_json = None
             hub.voucher_expires_at = None
@@ -668,16 +681,32 @@ async def update_constellation_hub(
             should_sync = True
     if "trust_hop1_vouchers" in fields and payload.trust_hop1_vouchers is not None:
         hub.trust_hop1_vouchers = payload.trust_hop1_vouchers
+        should_invalidate_sessions = True
+    if payload.invite_token and payload.invite_token.strip():
+        should_sync = True
     hub.updated_at = datetime.now(UTC)
     await db.commit()
     await db.refresh(hub)
     from campfire_server.info_cache import invalidate_info_cache
 
     invalidate_info_cache(request)
+    if should_invalidate_sessions:
+        from campfire_server.federation.constellation import invalidate_voucher_sessions
+
+        invalidate_voucher_sessions(request.app.state, clear_all=True)
     if should_sync and getattr(request.app.state, "db_session_factory", None) is not None:
         from campfire_server.federation.constellation import sync_constellation_hubs
 
-        await sync_constellation_hubs(request.app.state, request.app.state.db_session_factory)
+        invite_map = (
+            {hub_id: payload.invite_token.strip()}
+            if (payload.invite_token and payload.invite_token.strip())
+            else None
+        )
+        await sync_constellation_hubs(
+            request.app.state,
+            request.app.state.db_session_factory,
+            invite_tokens_by_hub_id=invite_map,
+        )
         hub = await db.get(FederationConstellation, hub_id) or hub
     return _hub_to_public(hub)
 
@@ -700,9 +729,11 @@ async def delete_constellation_hub(
         )
     await db.delete(hub)
     await db.commit()
+    from campfire_server.federation.constellation import invalidate_voucher_sessions
     from campfire_server.info_cache import invalidate_info_cache
 
     invalidate_info_cache(request)
+    invalidate_voucher_sessions(request.app.state, clear_all=True)
 
 
 @router.post("/api/v1/admin/constellations/sync", response_model=ConstellationSyncResponse)
