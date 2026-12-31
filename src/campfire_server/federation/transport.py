@@ -325,23 +325,27 @@ class HttpFederationClient:
         bounded_max = min(max(int(max_bytes), 1024), FEDERATION_MAX_RESPONSE_BYTES)
 
         try:
-            client = httpx.AsyncClient(
-                transport=entry.transport,
-                follow_redirects=False,
-                timeout=bounded_timeout,
-            )
-            async with client.stream(
-                method.upper(),
-                normalized_url,
-                headers=headers,
-                content=content,
-            ) as resp:
-                body = await _read_bounded_body(resp, bounded_max)
-                return FederationHttpResponse(
-                    status_code=resp.status_code,
-                    headers={k.lower(): v for k, v in resp.headers.items()},
-                    content=body,
+            async with asyncio.timeout(bounded_timeout):
+                client = httpx.AsyncClient(
+                    transport=entry.transport,
+                    follow_redirects=False,
+                    timeout=bounded_timeout,
+                    trust_env=False,
                 )
+                async with client.stream(
+                    method.upper(),
+                    normalized_url,
+                    headers=headers,
+                    content=content,
+                ) as resp:
+                    body = await _read_bounded_body(resp, bounded_max)
+                    return FederationHttpResponse(
+                        status_code=resp.status_code,
+                        headers={k.lower(): v for k, v in resp.headers.items()},
+                        content=body,
+                    )
+        except TimeoutError as exc:
+            raise FederationTransportError("Federation HTTP request timed out") from exc
         except httpx.HTTPError as exc:
             raise FederationTransportError(
                 f"Federation HTTP request failed: {type(exc).__name__}"
@@ -382,6 +386,7 @@ class HttpFederationClient:
             transport=entry.transport,
             follow_redirects=False,
             timeout=bounded_timeout,
+            trust_env=False,
         )
         stream_ctx = client.stream(
             method.upper(),
@@ -390,7 +395,11 @@ class HttpFederationClient:
             content=content,
         )
         try:
-            resp = await stream_ctx.__aenter__()
+            async with asyncio.timeout(bounded_timeout):
+                resp = await stream_ctx.__aenter__()
+        except TimeoutError as exc:
+            await self._release_transport(entry)
+            raise FederationTransportError("Federation streaming HTTP request timed out") from exc
         except httpx.HTTPError as exc:
             await self._release_transport(entry)
             raise FederationTransportError(
@@ -409,15 +418,18 @@ class HttpFederationClient:
         async def _iter_bounded() -> AsyncIterator[bytes]:
             total = 0
             try:
-                async for chunk in resp.aiter_bytes(chunk_size=64 * 1024):
-                    if not chunk:
-                        continue
-                    total += len(chunk)
-                    if total > bounded_max:
-                        raise FederationTransportError(
-                            f"Federation stream exceeded {bounded_max} byte limit"
-                        )
-                    yield chunk
+                async with asyncio.timeout(bounded_timeout):
+                    async for chunk in resp.aiter_bytes(chunk_size=64 * 1024):
+                        if not chunk:
+                            continue
+                        total += len(chunk)
+                        if total > bounded_max:
+                            raise FederationTransportError(
+                                f"Federation stream exceeded {bounded_max} byte limit"
+                            )
+                        yield chunk
+            except TimeoutError as exc:
+                raise FederationTransportError("Federation HTTP stream timed out") from exc
             except httpx.HTTPError as exc:
                 raise FederationTransportError(
                     f"Federation HTTP stream failed: {type(exc).__name__}"

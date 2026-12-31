@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import re
+import ssl
 import time
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
@@ -509,12 +510,22 @@ class _PinnedAsyncNetworkBackend(httpcore.AsyncNetworkBackend):
         await self._delegate.sleep(seconds)
 
 
+_SHARED_SSL_CONTEXT: ssl.SSLContext | None = None
+
+
+def _get_shared_ssl_context() -> ssl.SSLContext:
+    global _SHARED_SSL_CONTEXT
+    if _SHARED_SSL_CONTEXT is None:
+        _SHARED_SSL_CONTEXT = httpx.create_ssl_context(verify=True)
+    return _SHARED_SSL_CONTEXT
+
+
 class _PinnedAsyncTransport(httpx.AsyncBaseTransport):
     """httpx transport using ``_PinnedAsyncNetworkBackend`` while preserving Host/TLS SNI."""
 
     def __init__(self, expected_host: str, pinned_ips: tuple[str, ...]) -> None:
         self._pool = httpcore.AsyncConnectionPool(
-            ssl_context=httpx.create_ssl_context(verify=True),
+            ssl_context=_get_shared_ssl_context(),
             network_backend=_PinnedAsyncNetworkBackend(expected_host, pinned_ips),
             retries=0,
         )
@@ -1331,6 +1342,7 @@ async def test_ai_agent_handshake(
             timeout=_HANDSHAKE_TIMEOUT_SECONDS,
             follow_redirects=False,
             transport=transport,
+            trust_env=False,
         ) as client:
             resp = await client.get(probe_url, headers=headers)
         elapsed_ms = round((time.monotonic() - started) * 1000.0, 2)

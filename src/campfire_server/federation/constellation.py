@@ -118,7 +118,9 @@ async def bootstrap_hub_identity(
         hub.pinned_nexus_sig_pub = pub_bytes
         roster_env = info.get("mesh_roster")
         if isinstance(roster_env, dict):
-            roster = verify_constellation_mesh_roster(roster_env, pub_bytes, now=ts)
+            roster = await asyncio.to_thread(
+                verify_constellation_mesh_roster, roster_env, pub_bytes, now=ts
+            )
             r_exp = int(roster.get("expires_at") or (ts + 7 * 86400))
             hub.endorsed_mesh_peers_json = [
                 {**dict(p), "roster_expires_at": r_exp}
@@ -128,7 +130,11 @@ async def bootstrap_hub_identity(
         hub.last_error = None
         return True
     except (FederationTransportError, ValueError, KeyError, TypeError) as exc:
-        hub.last_error = f"bootstrap_failed:{str(exc)[:180]}"
+        logger.warning(
+            "constellation hub bootstrap failed",
+            extra={"nexus_url": hub.nexus_url, "error": type(exc).__name__},
+        )
+        hub.last_error = f"bootstrap_failed:{type(exc).__name__}"
         return False
 
 
@@ -614,7 +620,9 @@ async def verify_inbound_constellation_voucher(
     if issuer_pub is None:
         raise ValueError("Voucher issuer is neither pinned nor 1-hop endorsed")
 
-    voucher = verify_constellation_voucher(envelope, issuer_pub, now=ts)
+    voucher = await asyncio.to_thread(
+        verify_constellation_voucher, envelope, issuer_pub, now=ts
+    )
     if voucher["domain"].strip().lower() != origin_domain.strip().lower():
         raise ValueError("Voucher domain does not match X-Campfire-Origin-Domain")
     if not hmac.compare_digest(
@@ -776,6 +784,31 @@ async def upsert_dm_lease(
     )
     db.add(lease)
     return lease
+
+
+async def has_any_valid_contact_card_token(
+    db: AsyncSession,
+    intro_token: str | None,
+) -> bool:
+    """Return ``True`` iff ``intro_token`` matches an unrevoked, unexpired local contact card."""
+    if not isinstance(intro_token, str):
+        return False
+    cleaned = intro_token.strip()
+    if not cleaned or len(cleaned) > 256:
+        return False
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        return False
+    token_hash = _hash_intro_token(cleaned)
+    card = (
+        await db.execute(
+            select(UserContactCard).where(UserContactCard.intro_token_hash == token_hash)
+        )
+    ).scalar_one_or_none()
+    if card is None or card.revoked_at is not None:
+        return False
+    if card.expires_at is not None and ensure_utc(card.expires_at) <= datetime.now(UTC):
+        return False
+    return int(card.uses_count) < int(card.max_uses)
 
 
 async def peek_valid_contact_card(

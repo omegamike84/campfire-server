@@ -130,17 +130,46 @@ def normalize_base_url(raw_url: str) -> str:
     return raw_url.strip().rstrip("/")
 
 
+def _extract_app_state(request_or_state: Any) -> Any:
+    app = getattr(request_or_state, "app", None)
+    return app.state if app is not None else request_or_state
+
+
+def _get_discovery_locks(app_state: Any) -> dict[tuple[str, str], asyncio.Lock]:
+    locks = getattr(app_state, "federation_discovery_locks", None)
+    if locks is None:
+        locks = {}
+        app_state.federation_discovery_locks = locks
+    return locks
+
+
+def is_discovery_cached(
+    request_or_state: Any,
+    *,
+    domain: str,
+    base_url: str | None = None,
+) -> bool:
+    """Return ``True`` if a fresh positive or negative discovery entry is cached."""
+    app_state = _extract_app_state(request_or_state)
+    norm_domain = domain.strip().lower().rstrip(".")
+    norm_base = normalize_base_url(base_url) if (base_url and base_url.strip()) else ""
+    cache = _get_discovery_cache(app_state)
+    cached = cache.get((norm_domain, norm_base))
+    return cached is not None and cached[0] > time.monotonic()
+
+
 async def discover_and_verify_peer(
-    request: Request,
+    request_or_state: Any,
     *,
     domain: str,
     base_url: str | None = None,
     use_cache: bool = True,
 ) -> DiscoveredPeerInfo:
     """Discover ``/.well-known/campfire-server`` -> ``/api/v1/info`` and verify PQ key."""
-    cfg: Settings = request.app.state.settings
+    app_state = _extract_app_state(request_or_state)
+    cfg: Settings = app_state.settings
     allowlist = cfg.federation_allowlist_hosts
-    client = get_federation_client(request.app.state)
+    client = get_federation_client(app_state)
 
     norm_domain = domain.strip().lower().rstrip(".")
     if not norm_domain:
@@ -162,7 +191,7 @@ async def discover_and_verify_peer(
         norm_domain,
         normalize_base_url(base_url) if (base_url and base_url.strip()) else "",
     )
-    cache = _get_discovery_cache(request.app.state)
+    cache = _get_discovery_cache(app_state)
     if use_cache:
         cached = cache.get(cache_key)
         if cached is not None:
@@ -172,6 +201,51 @@ async def discover_and_verify_peer(
                     return cached_val
                 raise HTTPException(status_code=cached_val[0], detail=cached_val[1])
             cache.pop(cache_key, None)
+
+    locks = _get_discovery_locks(app_state)
+    if len(locks) >= DISCOVERY_CACHE_MAX_ENTRIES:
+        stale_keys = [k for k, lk in locks.items() if not lk.locked() and k != cache_key]
+        for k in stale_keys:
+            locks.pop(k, None)
+    lock = locks.get(cache_key)
+    if lock is None:
+        lock = asyncio.Lock()
+        locks[cache_key] = lock
+
+    async with lock:
+        if use_cache:
+            cached = cache.get(cache_key)
+            if cached is not None:
+                exp, cached_val = cached
+                if exp > time.monotonic():
+                    if isinstance(cached_val, DiscoveredPeerInfo):
+                        return cached_val
+                    raise HTTPException(status_code=cached_val[0], detail=cached_val[1])
+                cache.pop(cache_key, None)
+
+        return await _discover_and_verify_peer_uncached(
+            client=client,
+            allowlist=allowlist,
+            cache=cache,
+            cache_key=cache_key,
+            norm_domain=norm_domain,
+            candidate_base=candidate_base,
+            explicit_base_host=explicit_base_host,
+            use_cache=use_cache,
+        )
+
+
+async def _discover_and_verify_peer_uncached(
+    *,
+    client: FederationClientProtocol,
+    allowlist: tuple[str, ...],
+    cache: dict[tuple[str, str], tuple[float, DiscoveredPeerInfo | tuple[int, str]]],
+    cache_key: tuple[str, str],
+    norm_domain: str,
+    candidate_base: str,
+    explicit_base_host: str | None,
+    use_cache: bool,
+) -> DiscoveredPeerInfo:
 
     def _neg(code: int, detail: str) -> HTTPException:
         if use_cache:
@@ -464,9 +538,9 @@ async def resolve_peer_base_url(
                 base_url=None,
                 use_cache=True,
             )
-            if discovered.api_base_url:
-                return normalize_base_url(discovered.api_base_url)
-        except Exception as exc:
+            if discovered.base_url:
+                return normalize_base_url(discovered.base_url)
+        except (HTTPException, FederationTransportError) as exc:
             logger.debug(
                 "origin .well-known discovery failed, trying Constellation fallback",
                 extra={"domain": norm_domain, "error": type(exc).__name__},

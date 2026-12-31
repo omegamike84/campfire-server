@@ -970,6 +970,7 @@ async def run_load_bot(args: argparse.Namespace) -> dict[str, Any]:
                 app.state.rate_limiter = unlimited
                 app.state.security_rate_limiter = unlimited
                 app.state.auth_rate_limiter = unlimited
+                app.state.s2s_rate_limiter = unlimited
                 return await _execute_load_scenario(
                     client,
                     bots=args.bots,

@@ -6,6 +6,7 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import re
 import secrets
 import time
@@ -34,14 +35,22 @@ from campfire_server.pqc import (
     sig_sign_async,
     sig_verify_async,
 )
-from campfire_server.security.rate_limit import acheck_rate_limit
+from campfire_server.security.rate_limit import (
+    acheck_not_limited,
+    acheck_rate_limit,
+    arecord_rate_limit_hit,
+)
 from campfire_server.security.tokens import b64_encode, decode_b64_bytes
 
+logger = logging.getLogger("campfire_server.federation.crypto")
+
 S2S_MAX_CLOCK_SKEW_SECONDS: Final[int] = 300
-S2S_NONCE_TTL_SECONDS: Final[int] = 600
+S2S_NONCE_TTL_SECONDS: Final[int] = 660
 S2S_MAX_BODY_BYTES: Final[int] = 256 * 1024  # 256 KiB
 S2S_RATE_LIMIT_PER_IP: Final[int] = 120
 S2S_RATE_LIMIT_PER_ORIGIN: Final[int] = 120
+S2S_DISCOVERY_RATE_LIMIT_PER_IP: Final[int] = 30
+S2S_FAILED_SIG_LIMIT_PER_PAIR: Final[int] = 30
 S2S_RATE_LIMIT_WINDOW_SECONDS: Final[int] = 60
 PASSPORT_PREFIX: Final[str] = "cfp1"
 PASSPORT_MAX_TTL_SECONDS: Final[int] = 300
@@ -316,19 +325,20 @@ async def verify_s2s_request(
         exact_len=HYBRID_SIG_LEN,
     )
 
-    # 3. Per-origin-domain rate limit (across IPs) + per-IP-per-origin bucket.
-    await acheck_rate_limit(
-        request,
-        "federation_s2s_origin",
-        limit=S2S_RATE_LIMIT_PER_ORIGIN,
-        window_seconds=S2S_RATE_LIMIT_WINDOW_SECONDS,
-        extra_key=origin_domain,
-        include_ip=False,
-    )
+    # 3. Pre-auth per-(IP, origin) and failed-signature budgets.
+    # NOTE: Global per-origin quota (federation_s2s_origin) is charged strictly AFTER
+    # hybrid PQ signature verification so spoofed headers cannot DoS legitimate peers.
     await acheck_rate_limit(
         request,
         "federation_s2s_pair",
         limit=S2S_RATE_LIMIT_PER_ORIGIN,
+        window_seconds=S2S_RATE_LIMIT_WINDOW_SECONDS,
+        extra_key=origin_domain,
+    )
+    await acheck_not_limited(
+        request,
+        "federation_s2s_bad_sig",
+        limit=S2S_FAILED_SIG_LIMIT_PER_PAIR,
         window_seconds=S2S_RATE_LIMIT_WINDOW_SECONDS,
         extra_key=origin_domain,
     )
@@ -384,9 +394,28 @@ async def verify_s2s_request(
             CONSTELLATION_VOUCHER_HEADER,
             INTRO_TOKEN_HEADER,
             has_any_active_lease_for_domain,
+            has_any_valid_contact_card_token,
             verify_inbound_constellation_voucher,
         )
-        from campfire_server.federation.service import discover_and_verify_peer
+        from campfire_server.federation.service import (
+            discover_and_verify_peer,
+            is_discovery_cached,
+        )
+
+        async def _discover_origin_guarded() -> Any:
+            if not is_discovery_cached(request, domain=origin_domain):
+                await acheck_rate_limit(
+                    request,
+                    "federation_s2s_discovery",
+                    limit=S2S_DISCOVERY_RATE_LIMIT_PER_IP,
+                    window_seconds=S2S_RATE_LIMIT_WINDOW_SECONDS,
+                )
+            return await discover_and_verify_peer(
+                request,
+                domain=origin_domain,
+                base_url=None,
+                use_cache=True,
+            )
 
         voucher_hdr = (request.headers.get(CONSTELLATION_VOUCHER_HEADER) or "").strip()
         resolved_base_url: str | None = None
@@ -399,19 +428,18 @@ async def verify_s2s_request(
                     expected_key_id=key_id,
                 )
             except ValueError as exc:
+                logger.warning(
+                    "invalid constellation voucher",
+                    extra={"origin_domain": origin_domain, "error": str(exc)},
+                )
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
-                    detail=f"Invalid constellation voucher: {exc}",
+                    detail="invalid_constellation_voucher",
                 ) from exc
             resolved_base_url = str(voucher.get("api_base_url") or "").strip() or None
             # Dual-key MITM guard: ALWAYS anchor origin verification at origin_domain
             # (never trust the voucher-supplied api_base_url to locate the origin key).
-            discovered = await discover_and_verify_peer(
-                request,
-                domain=origin_domain,
-                base_url=None,
-                use_cache=True,
-            )
+            discovered = await _discover_origin_guarded()
             if not hmac.compare_digest(discovered.fingerprint_sha384.lower(), key_id):
                 raise HTTPException(
                     status_code=status.HTTP_401_UNAUTHORIZED,
@@ -421,12 +449,7 @@ async def verify_s2s_request(
             trust_tier = "constellation"
             voucher_api_base_url = resolved_base_url
         elif policy == "open":
-            discovered = await discover_and_verify_peer(
-                request,
-                domain=origin_domain,
-                base_url=None,
-                use_cache=True,
-            )
+            discovered = await _discover_origin_guarded()
             if not hmac.compare_digest(discovered.fingerprint_sha384.lower(), key_id):
                 raise HTTPException(
                     status_code=status.HTTP_401_UNAUTHORIZED,
@@ -438,27 +461,24 @@ async def verify_s2s_request(
             has_lease = await has_any_active_lease_for_domain(db, origin_domain)
             has_intro = False
             if not has_lease and allow_contact_card_intro:
-                if (request.headers.get(INTRO_TOKEN_HEADER) or "").strip():
-                    has_intro = True
-                elif raw_body:
+                candidate_intro = (request.headers.get(INTRO_TOKEN_HEADER) or "").strip()
+                if not candidate_intro and raw_body:
                     try:
                         parsed_body = json.loads(raw_body.decode("utf-8"))
                         if isinstance(parsed_body, dict):
                             tok = parsed_body.get("intro_token")
-                            has_intro = isinstance(tok, str) and bool(tok.strip())
+                            if isinstance(tok, str):
+                                candidate_intro = tok.strip()
                     except (UnicodeDecodeError, json.JSONDecodeError):
-                        has_intro = False
+                        candidate_intro = ""
+                if candidate_intro:
+                    has_intro = await has_any_valid_contact_card_token(db, candidate_intro)
             if not has_lease and not has_intro:
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail="Origin domain is not a trusted peer",
                 )
-            discovered = await discover_and_verify_peer(
-                request,
-                domain=origin_domain,
-                base_url=None,
-                use_cache=True,
-            )
+            discovered = await _discover_origin_guarded()
             if not hmac.compare_digest(discovered.fingerprint_sha384.lower(), key_id):
                 raise HTTPException(
                     status_code=status.HTTP_401_UNAUTHORIZED,
@@ -487,10 +507,26 @@ async def verify_s2s_request(
         sig_bytes,
         domain_prefix=FED_S2S_SIG_DOMAIN,
     ):
+        await arecord_rate_limit_hit(
+            request,
+            "federation_s2s_bad_sig",
+            window_seconds=S2S_RATE_LIMIT_WINDOW_SECONDS,
+            extra_key=origin_domain,
+        )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid hybrid S2S request signature",
         )
+
+    # Charge global per-origin quota strictly after signature verification succeeds.
+    await acheck_rate_limit(
+        request,
+        "federation_s2s_origin",
+        limit=S2S_RATE_LIMIT_PER_ORIGIN,
+        window_seconds=S2S_RATE_LIMIT_WINDOW_SECONDS,
+        extra_key=origin_domain,
+        include_ip=False,
+    )
 
     # Atomic replay protection INSERT (commit nonce so replay fails even if later logic errors).
     expires_at = datetime.now(UTC) + timedelta(seconds=S2S_NONCE_TTL_SECONDS)
