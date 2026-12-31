@@ -487,6 +487,9 @@ async def reap_expired_guest_grants(
     session_factory: Any,
 ) -> dict[str, int]:
     """Expire stale ``FederatedGuestGrant`` rows, purge envelopes, evict LiveKit & rotate CEK."""
+    from campfire_server.routers.federation import prune_expired_guest_channel_scopes
+
+    prune_expired_guest_channel_scopes(app_state)
     if session_factory is None:
         return {"grants_expired": 0, "channels_affected": 0}
     now = datetime.now(UTC)

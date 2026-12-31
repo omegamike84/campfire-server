@@ -493,6 +493,8 @@ async def get_advertised_constellation_nexus_ids(
     for hub in hubs:
         if hub.nexus_id:
             ids.add(hub.nexus_id.strip().lower())
+        if not bool(getattr(hub, "trust_hop1_vouchers", True)):
+            continue
         for peer in hub.endorsed_mesh_peers_json or []:
             if not isinstance(peer, dict):
                 continue
@@ -597,6 +599,8 @@ async def verify_inbound_constellation_voucher(
             issuer_pub = bytes(hub.pinned_nexus_sig_pub)
             break
         # Strict Hop 1: peer directly endorsed in this pinned hub's signed roster (unexpired).
+        if not bool(getattr(hub, "trust_hop1_vouchers", True)):
+            continue
         for peer in hub.endorsed_mesh_peers_json or []:
             if not isinstance(peer, dict):
                 continue

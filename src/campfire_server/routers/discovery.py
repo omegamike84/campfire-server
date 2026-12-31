@@ -443,16 +443,25 @@ async def trigger_nexus_checkin(
 # ---------------------------------------------------------------------------
 
 
+class EndorsedMeshPeerPublic(BaseModel):
+    nexus_id: str
+    url: str
+    accept_failover: bool = True
+    roster_expires_at: int | None = None
+
+
 class ConstellationHubPublic(BaseModel):
     id: UUID
     nexus_url: str
     nexus_id: str | None = None
     endorsed_mesh_peers_count: int = 0
+    endorsed_mesh_peers: list[EndorsedMeshPeerPublic] = Field(default_factory=list)
     active_failover_url: str | None = None
     active_failover_nexus_id: str | None = None
     send_telemetry: bool = False
     list_publicly: bool = False
     enable_constellation_dms: bool = False
+    trust_hop1_vouchers: bool = True
     has_cached_voucher: bool = False
     voucher_expires_at: datetime | None = None
     last_synced_at: datetime | None = None
@@ -468,6 +477,7 @@ class CreateConstellationHubRequest(BaseModel):
     send_telemetry: bool = False
     list_publicly: bool = False
     enable_constellation_dms: bool = False
+    trust_hop1_vouchers: bool = True
     bootstrap: bool = True
 
 
@@ -477,6 +487,7 @@ class UpdateConstellationHubRequest(BaseModel):
     send_telemetry: bool | None = None
     list_publicly: bool | None = None
     enable_constellation_dms: bool | None = None
+    trust_hop1_vouchers: bool | None = None
 
 
 class ConstellationSyncResponse(BaseModel):
@@ -488,16 +499,37 @@ class ConstellationSyncResponse(BaseModel):
 
 
 def _hub_to_public(hub: FederationConstellation) -> ConstellationHubPublic:
+    endorsed: list[EndorsedMeshPeerPublic] = []
+    for raw_peer in hub.endorsed_mesh_peers_json or []:
+        if not isinstance(raw_peer, dict):
+            continue
+        pid = str(raw_peer.get("nexus_id") or "").strip().lower()
+        purl = str(raw_peer.get("url") or "").strip()
+        if not pid or not purl:
+            continue
+        r_exp = raw_peer.get("roster_expires_at")
+        endorsed.append(
+            EndorsedMeshPeerPublic(
+                nexus_id=pid,
+                url=purl,
+                accept_failover=bool(raw_peer.get("accept_failover", True)),
+                roster_expires_at=(
+                    r_exp if isinstance(r_exp, int) and not isinstance(r_exp, bool) else None
+                ),
+            )
+        )
     return ConstellationHubPublic(
         id=hub.id,
         nexus_url=hub.nexus_url,
         nexus_id=hub.nexus_id,
-        endorsed_mesh_peers_count=len(hub.endorsed_mesh_peers_json or []),
+        endorsed_mesh_peers_count=len(endorsed),
+        endorsed_mesh_peers=endorsed,
         active_failover_url=hub.active_failover_url,
         active_failover_nexus_id=hub.active_failover_nexus_id,
         send_telemetry=bool(hub.send_telemetry),
         list_publicly=bool(hub.list_publicly),
         enable_constellation_dms=bool(hub.enable_constellation_dms),
+        trust_hop1_vouchers=bool(getattr(hub, "trust_hop1_vouchers", True)),
         has_cached_voucher=bool(hub.cached_voucher_json),
         voucher_expires_at=hub.voucher_expires_at,
         last_synced_at=hub.last_synced_at,
@@ -574,6 +606,7 @@ async def add_constellation_hub(
         send_telemetry=bool(payload.send_telemetry),
         list_publicly=bool(payload.list_publicly),
         enable_constellation_dms=bool(payload.enable_constellation_dms),
+        trust_hop1_vouchers=bool(payload.trust_hop1_vouchers),
         created_at=now,
         updated_at=now,
     )
@@ -627,6 +660,8 @@ async def update_constellation_hub(
             hub.voucher_expires_at = None
         else:
             should_sync = True
+    if "trust_hop1_vouchers" in fields and payload.trust_hop1_vouchers is not None:
+        hub.trust_hop1_vouchers = payload.trust_hop1_vouchers
     hub.updated_at = datetime.now(UTC)
     await db.commit()
     await db.refresh(hub)

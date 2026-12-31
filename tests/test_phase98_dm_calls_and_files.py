@@ -982,7 +982,7 @@ def test_migration_0019_single_head_sqlite_and_pg_sql(tmp_path: Path, capsys) ->
 
     script_dir = ScriptDirectory.from_config(alembic_cfg)
     heads = script_dir.get_heads()
-    assert heads == ["0031_phase19_constellation_and_leases"]
+    assert heads == ["0032_phase22_privacy_and_constellation"]
 
     db_file = tmp_path / "mig0019.db"
     alembic_cfg.set_main_option("sqlalchemy.url", f"sqlite:///{db_file}")

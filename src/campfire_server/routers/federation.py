@@ -193,11 +193,19 @@ def _get_guest_channel_scopes(app_state: Any) -> dict[str, tuple[UUID, datetime]
     if scopes is None:
         scopes = {}
         app_state.guest_channel_scopes = scopes
+    return scopes
+
+
+def prune_expired_guest_channel_scopes(app_state: Any) -> int:
+    """Reap expired in-memory ``guest_channel_scopes`` entries (called by background reaper)."""
+    scopes = getattr(app_state, "guest_channel_scopes", None)
+    if not scopes:
+        return 0
     now = datetime.now(UTC)
-    expired = [sid for sid, (_, exp) in scopes.items() if exp <= now]
+    expired = [sid for sid, (_, exp) in list(scopes.items()) if exp <= now]
     for sid in expired:
         scopes.pop(sid, None)
-    return scopes
+    return len(expired)
 
 
 async def _set_guest_channel_scope(
@@ -242,7 +250,12 @@ async def _get_guest_channel_scope(app_state: Any, session_id: UUID | None) -> U
             return None
     scopes = _get_guest_channel_scopes(app_state)
     entry = scopes.get(skey)
-    return entry[0] if entry is not None else None
+    if entry is None:
+        return None
+    if entry[1] <= datetime.now(UTC):
+        scopes.pop(skey, None)
+        return None
+    return entry[0]
 
 
 # ---------------------------------------------------------------------------
@@ -260,10 +273,35 @@ class WellKnownFederationResponse(BaseModel):
     constellation_nexus_ids: list[str] = Field(default_factory=list)
 
 
+DiscoverabilityType = Literal["leases_only", "constellation", "anyone"]
+_DISCOVERABILITY_RANK: dict[str, int] = {
+    "leases_only": 0,
+    "constellation": 1,
+    "anyone": 2,
+}
+
+
+def _is_user_discoverable_to_tier(
+    *,
+    user_setting: str | None,
+    server_ceiling: str | None,
+    trust_tier: str,
+) -> bool:
+    u_rank = _DISCOVERABILITY_RANK.get(user_setting or "constellation", 1)
+    s_rank = _DISCOVERABILITY_RANK.get(server_ceiling or "anyone", 2)
+    eff_rank = min(u_rank, s_rank)
+    if eff_rank == 0:
+        return False
+    if eff_rank == 1:
+        return trust_tier in ("peered", "constellation")
+    return trust_tier in ("peered", "constellation", "open")
+
+
 class FederationSettingsPublic(BaseModel):
     federation_enabled: bool
     dm_federation_policy: DmPolicyType
     allow_contact_card_dms: bool = False
+    default_federation_discoverability: DiscoverabilityType = "anyone"
 
 
 class FederationSettingsPatch(BaseModel):
@@ -272,6 +310,7 @@ class FederationSettingsPatch(BaseModel):
     federation_enabled: bool | None = None
     dm_federation_policy: DmPolicyType | None = None
     allow_contact_card_dms: bool | None = None
+    default_federation_discoverability: DiscoverabilityType | None = None
 
 
 class PeerPublic(BaseModel):
@@ -492,6 +531,67 @@ async def well_known_campfire_server(
 # ---------------------------------------------------------------------------
 
 
+async def _authorize_s2s_user_lookup(
+    request: Request,
+    db: AsyncSession,
+    verified: Any,
+    user: User | None,
+) -> User:
+    """Enforce per-user discoverability + server ceiling with enumeration-safe 403."""
+    if user is None or user.status != "active" or user.is_banned:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="peer_not_trusted",
+        )
+    server_cfg = await db.get(ServerSettings, 1)
+    ceiling = (
+        getattr(server_cfg, "default_federation_discoverability", "anyone")
+        if server_cfg is not None
+        else "anyone"
+    )
+    user_setting = getattr(user, "federation_discoverability", "constellation")
+
+    from campfire_server.federation.constellation import (
+        INTRO_TOKEN_HEADER,
+        has_any_active_lease_for_user_and_domain,
+        peek_valid_contact_card,
+    )
+
+    # Always allow if the origin holds an active user-pair lease or valid contact card intro.
+    if verified.trust_tier in ("lease", "contact_card_intro"):
+        has_lease = (
+            await has_any_active_lease_for_user_and_domain(db, user.id, verified.origin_domain)
+            if verified.trust_tier == "lease"
+            else False
+        )
+        tok = (request.headers.get(INTRO_TOKEN_HEADER) or "").strip()
+        has_card = await peek_valid_contact_card(db, user.id, tok) if tok else False
+        if has_lease or has_card:
+            return user
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="peer_not_trusted",
+        )
+
+    if _is_user_discoverable_to_tier(
+        user_setting=user_setting,
+        server_ceiling=ceiling,
+        trust_tier=verified.trust_tier,
+    ):
+        return user
+
+    # Even for peered/constellation/open peers, allow if the specific user granted a lease/card.
+    if await has_any_active_lease_for_user_and_domain(db, user.id, verified.origin_domain):
+        return user
+    tok = (request.headers.get(INTRO_TOKEN_HEADER) or "").strip()
+    if tok and await peek_valid_contact_card(db, user.id, tok):
+        return user
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="peer_not_trusted",
+    )
+
+
 @router.get("/api/v1/federation/users/{username}/keys")
 async def s2s_get_user_keys(
     username: str,
@@ -501,6 +601,14 @@ async def s2s_get_user_keys(
     """Return a local non-bot, non-remote user's active PQ device keys to a verified peer."""
     verified = await verify_s2s_request(
         request, db, require_peered=False, allow_contact_card_intro=True
+    )
+    await acheck_rate_limit(
+        request,
+        "federation_s2s_user_lookup",
+        limit=60,
+        window_seconds=60,
+        extra_key=verified.origin_domain,
+        include_ip=False,
     )
     uname = username.strip().lower()
     user = (
@@ -512,49 +620,7 @@ async def s2s_get_user_keys(
             )
         )
     ).scalar_one_or_none()
-    if user is None or user.status != "active" or user.is_banned:
-        if verified.trust_tier == "contact_card_intro":
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="valid_contact_card_required",
-            )
-        if verified.trust_tier == "lease":
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="peer_not_trusted",
-            )
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="User not found",
-        )
-    if verified.trust_tier == "contact_card_intro":
-        from campfire_server.federation.constellation import (
-            INTRO_TOKEN_HEADER,
-            peek_valid_contact_card,
-        )
-
-        tok = (request.headers.get(INTRO_TOKEN_HEADER) or "").strip()
-        if not await peek_valid_contact_card(db, user.id, tok):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="valid_contact_card_required",
-            )
-    elif verified.trust_tier == "lease":
-        from campfire_server.federation.constellation import (
-            INTRO_TOKEN_HEADER,
-            has_any_active_lease_for_user_and_domain,
-            peek_valid_contact_card,
-        )
-
-        has_user_lease = await has_any_active_lease_for_user_and_domain(
-            db, user.id, verified.origin_domain
-        )
-        tok = (request.headers.get(INTRO_TOKEN_HEADER) or "").strip()
-        if not has_user_lease and not await peek_valid_contact_card(db, user.id, tok):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="peer_not_trusted",
-            )
+    user = await _authorize_s2s_user_lookup(request, db, verified, user)
     keys = (
         await db.execute(
             select(UserIdentityKey)
@@ -596,36 +662,29 @@ async def s2s_get_user_avatar(
     verified = await verify_s2s_request(
         request, db, require_peered=False, allow_contact_card_intro=True
     )
+    await acheck_rate_limit(
+        request,
+        "federation_s2s_user_lookup",
+        limit=60,
+        window_seconds=60,
+        extra_key=verified.origin_domain,
+        include_ip=False,
+    )
     uname = username.strip().lower()
-    if verified.trust_tier in ("lease", "contact_card_intro"):
-        from campfire_server.federation.constellation import (
-            has_any_active_lease_for_user_and_domain,
-        )
-
-        target_uid = (
-            await db.execute(
-                select(User.id).where(
-                    User.username == uname,
-                    User.is_remote.is_(False),
-                    User.is_bot.is_(False),
-                )
-            )
-        ).scalar_one_or_none()
-        if target_uid is None or not await has_any_active_lease_for_user_and_domain(
-            db, target_uid, verified.origin_domain
-        ):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="peer_not_trusted",
-            )
-    row = (
+    user = (
         await db.execute(
-            select(User.avatar_bytes, User.avatar_mime, User.avatar_sha256).where(
+            select(User).where(
                 User.username == uname,
                 User.is_remote.is_(False),
                 User.is_bot.is_(False),
-                User.status == "active",
-                User.is_banned.is_(False),
+            )
+        )
+    ).scalar_one_or_none()
+    user = await _authorize_s2s_user_lookup(request, db, verified, user)
+    row = (
+        await db.execute(
+            select(User.avatar_bytes, User.avatar_mime, User.avatar_sha256).where(
+                User.id == user.id
             )
         )
     ).first()
@@ -3304,6 +3363,9 @@ async def get_federation_settings(
         federation_enabled=bool(server_cfg.federation_enabled),
         dm_federation_policy=server_cfg.dm_federation_policy,  # type: ignore[arg-type]
         allow_contact_card_dms=bool(server_cfg.allow_contact_card_dms),
+        default_federation_discoverability=getattr(
+            server_cfg, "default_federation_discoverability", "anyone"
+        ),  # type: ignore[arg-type]
     )
 
 
@@ -3337,12 +3399,20 @@ async def patch_federation_settings(
         server_cfg.dm_federation_policy = payload.dm_federation_policy
     if "allow_contact_card_dms" in fields and payload.allow_contact_card_dms is not None:
         server_cfg.allow_contact_card_dms = payload.allow_contact_card_dms
+    if (
+        "default_federation_discoverability" in fields
+        and payload.default_federation_discoverability is not None
+    ):
+        server_cfg.default_federation_discoverability = payload.default_federation_discoverability
     await db.commit()
     await db.refresh(server_cfg)
     out = FederationSettingsPublic(
         federation_enabled=bool(server_cfg.federation_enabled),
         dm_federation_policy=server_cfg.dm_federation_policy,  # type: ignore[arg-type]
         allow_contact_card_dms=bool(server_cfg.allow_contact_card_dms),
+        default_federation_discoverability=getattr(
+            server_cfg, "default_federation_discoverability", "anyone"
+        ),  # type: ignore[arg-type]
     )
     if eviction_plan is not None:
         await db.close()

@@ -56,6 +56,10 @@ class ServerSettings(Base):
             "dm_federation_policy IN ('local_only','peered_only','constellation','open')",
             name="dm_federation_policy_valid",
         ),
+        CheckConstraint(
+            "default_federation_discoverability IN ('leases_only','constellation','anyone')",
+            name="default_federation_discoverability_valid",
+        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
@@ -126,6 +130,13 @@ class ServerSettings(Base):
     allow_contact_card_dms: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=text("false")
     )
+    # Phase 22: server-wide ceiling for per-user federation_discoverability
+    default_federation_discoverability: Mapped[str] = mapped_column(
+        String(24),
+        nullable=False,
+        default="anyone",
+        server_default=text("'anyone'"),
+    )
     # Phase 15: Immortal Communities M-of-N quorum root metadata
     community_id: Mapped[str | None] = mapped_column(String(96), nullable=True, index=True)
     quorum_threshold: Mapped[int | None] = mapped_column(Integer, nullable=True)
@@ -181,6 +192,10 @@ class User(Base):
             "('friends_only','peered_servers','constellation_servers','message_requests',"
             "'contact_card_only')",
             name="inbound_reachability_valid",
+        ),
+        CheckConstraint(
+            "federation_discoverability IN ('leases_only','constellation','anyone')",
+            name="federation_discoverability_valid",
         ),
         Index(
             "uq_users_remote_identity",
@@ -245,6 +260,12 @@ class User(Base):
         nullable=False,
         default="peered_servers",
         server_default=text("'peered_servers'"),
+    )
+    federation_discoverability: Mapped[str] = mapped_column(
+        String(24),
+        nullable=False,
+        default="constellation",
+        server_default=text("'constellation'"),
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
@@ -2134,6 +2155,9 @@ class FederationConstellation(Base):
     )
     enable_constellation_dms: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    trust_hop1_vouchers: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=text("true")
     )
     cached_voucher_json: Mapped[dict[str, Any] | None] = mapped_column(_JSONB, nullable=True)
     voucher_expires_at: Mapped[datetime | None] = mapped_column(

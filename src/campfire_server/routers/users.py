@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from typing import Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
@@ -52,6 +53,7 @@ class UserDirectoryEntry(BaseModel):
     has_avatar: bool = False
     avatar_sha256: str | None = None
     ai_agent: AiAgentBadgePublic | None = None
+    federation_discoverability: Literal["leases_only", "constellation", "anyone"] = "constellation"
 
 
 class UserDirectoryWithPresence(UserDirectoryEntry):
@@ -66,6 +68,12 @@ class UserDirectoryPageResponse(BaseModel):
     items: list[UserDirectoryWithPresence]
     has_more: bool
     next_cursor: str | None = None
+
+
+class UpdateDiscoverabilityRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    federation_discoverability: Literal["leases_only", "constellation", "anyone"]
 
 
 class UpdateAvatarRequest(BaseModel):
@@ -94,6 +102,7 @@ def _user_to_profile(
         has_avatar=has_avatar,
         avatar_sha256=user.avatar_sha256 if has_avatar else None,
         ai_agent=ai_agent,
+        federation_discoverability=getattr(user, "federation_discoverability", "constellation"),  # type: ignore[arg-type]
     )
 
 
@@ -136,6 +145,32 @@ async def get_my_profile(
                 provider_label=ai_cfg.provider_label,
             )
     return _user_to_profile(auth.user, ai_agent=ai_badge)
+
+
+@router.put("/me/federation-discoverability")
+async def update_my_federation_discoverability(
+    payload: UpdateDiscoverabilityRequest,
+    request: Request,
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> dict[str, str]:
+    """Update the caller's per-user S2S key/avatar discoverability preference."""
+    ensure_not_bot(auth)
+    ensure_not_guest(auth)
+    await acheck_rate_limit(
+        request,
+        "user_pref_update",
+        limit=20,
+        window_seconds=60,
+        extra_key=str(auth.user.id),
+    )
+    user = await db.get(User, auth.user.id)
+    if user is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+    user.federation_discoverability = payload.federation_discoverability
+    await db.commit()
+    invalidate_auth_cache(request, user_id=user.id)
+    return {"federation_discoverability": user.federation_discoverability}
 
 
 @router.get("", response_model=list[UserDirectoryWithPresence] | UserDirectoryPageResponse)

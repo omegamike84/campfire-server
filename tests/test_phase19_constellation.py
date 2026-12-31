@@ -1160,7 +1160,7 @@ def test_http_admin_constellations_and_s2s_e2e(tmp_path: Path) -> None:
             )
             assert r_bad_act.status_code == 403
             assert r_bad_act.json()["detail"] == "valid_contact_card_required"
-            # Under contact_card_intro, missing user also returns 403 valid_contact_card_required.
+            # Under contact_card_intro, missing user returns uniform 403 peer_not_trusted (RM-4).
             r_miss_cc = tc.get(
                 p_missing,
                 headers=_signed_headers(
@@ -1168,7 +1168,7 @@ def test_http_admin_constellations_and_s2s_e2e(tmp_path: Path) -> None:
                 ),
             )
             assert r_miss_cc.status_code == 403
-            assert r_miss_cc.json()["detail"] == "valid_contact_card_required"
+            assert r_miss_cc.json()["detail"] == "peer_not_trusted"
     finally:
         db_b.dispose()
 
