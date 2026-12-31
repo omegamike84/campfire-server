@@ -22,12 +22,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from campfire_server.config import Settings
 from campfire_server.db.models import (
     Attachment,
+    BotChannelGrant,
     Channel,
     ChannelKeyEpoch,
+    ChannelMember,
     ChannelReadState,
     DmDeliveryReceipt,
     DmParticipant,
     DmThread,
+    Friendship,
     Message,
     MessageReaction,
     ModerationLog,
@@ -57,8 +60,12 @@ from campfire_server.routers.attachments import (
     load_attachments_by_message_ids,
     safe_unlink_upload,
 )
-from campfire_server.routers.channels import ensure_channel_access, require_active_device
-from campfire_server.routers.friends import ensure_dm_not_blocked
+from campfire_server.routers.channels import (
+    can_guest_access_channel,
+    ensure_channel_access,
+    require_active_device,
+)
+from campfire_server.routers.friends import _BLOCKED_GENERIC_DETAIL, ensure_dm_not_blocked
 from campfire_server.routers.reactions import load_reactions_by_message_ids
 from campfire_server.routers.rooms import get_channel_member_ids
 from campfire_server.routers.schemas import (
@@ -321,6 +328,20 @@ async def _increment_unread_counts(
     await _advance_read_seq_for_users(db, channel.id, skip_ids, delta=1, now=now)
 
 
+def _dialect_insert_for_session(db: AsyncSession) -> Any:
+    if hasattr(db, "get_bind"):
+        bind = db.get_bind()
+    else:
+        raw_session = getattr(db, "_s", None)
+        bind = raw_session.get_bind() if raw_session is not None else None
+    dialect_name = bind.dialect.name if bind is not None else "postgresql"
+    if dialect_name == "sqlite":
+        from sqlalchemy.dialects.sqlite import insert as dialect_insert
+    else:
+        from sqlalchemy.dialects.postgresql import insert as dialect_insert
+    return dialect_insert
+
+
 @router.post("", response_model=MessagePublic, status_code=status.HTTP_201_CREATED)
 async def post_message(
     channel_id: UUID,
@@ -343,9 +364,74 @@ async def post_message(
                 detail="Only staff may send system messages",
             )
         await ensure_staff_mfa_enrolled(db, auth)
-    channel = await ensure_channel_access(
-        db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
-    )
+
+    # RM-8: Consolidate channel + membership + DM thread + active device + epoch
+    # checks into a single joined SELECT on the standard hot path.
+    pre_row = (
+        await db.execute(
+            select(
+                Channel,
+                ChannelMember.user_id,
+                DmThread,
+                UserIdentityKey,
+                ChannelKeyEpoch.epoch,
+            )
+            .outerjoin(
+                ChannelMember,
+                (ChannelMember.channel_id == Channel.id)
+                & (ChannelMember.user_id == auth.user.id),
+            )
+            .outerjoin(DmThread, DmThread.id == Channel.id)
+            .outerjoin(
+                UserIdentityKey,
+                (UserIdentityKey.user_id == auth.user.id)
+                & (UserIdentityKey.device_id == payload.sender_device_id)
+                & (UserIdentityKey.revoked_at.is_(None)),
+            )
+            .outerjoin(
+                ChannelKeyEpoch,
+                (ChannelKeyEpoch.channel_id == Channel.id)
+                & (ChannelKeyEpoch.epoch == payload.epoch),
+            )
+            .where(Channel.id == channel_id)
+        )
+    ).first()
+    if pre_row is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Channel not found",
+        )
+    channel, member_user_id, dm_row, sender_key, epoch_val = pre_row
+
+    if auth.user.is_bot:
+        if channel.type == "dm":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Bots cannot access direct message channels",
+            )
+        bot_grant = await db.get(BotChannelGrant, (auth.user.id, channel.id))
+        if bot_grant is None:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Bot is not granted access to this channel",
+            )
+    elif auth.role == "guest" or auth.user.is_remote:
+        if auth.scoped_channel_id is not None and channel.id != auth.scoped_channel_id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="passport_channel_scope_mismatch",
+            )
+        if not await can_guest_access_channel(db, auth.user, channel):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Guest access to this channel is not permitted",
+            )
+    elif (channel.is_private or channel.type == "dm") and member_user_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Not a member of this private channel",
+        )
+
     if channel.is_archived:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -363,14 +449,47 @@ async def post_message(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Cannot post message below guest min_epoch",
             )
-    await ensure_dm_not_blocked(db, channel, auth.user.id)
+
+    is_dm_channel = channel.type == "dm"
+    if is_dm_channel and dm_row is not None and not dm_row.is_group:
+        # Single-query DM block check for 1:1 threads.
+        blocked_row = (
+            await db.execute(
+                select(Friendship.id)
+                .join(
+                    ChannelMember,
+                    (ChannelMember.channel_id == channel.id)
+                    & (ChannelMember.user_id != auth.user.id),
+                )
+                .where(
+                    Friendship.status == "blocked",
+                    or_(
+                        (Friendship.user_id == auth.user.id)
+                        & (Friendship.peer_user_id == ChannelMember.user_id),
+                        (Friendship.user_id == ChannelMember.user_id)
+                        & (Friendship.peer_user_id == auth.user.id),
+                    ),
+                )
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if blocked_row is not None:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=_BLOCKED_GENERIC_DETAIL,
+            )
+
     room_state = getattr(request.app.state, "room_state", None)
     if room_state is not None and await room_state.ais_kicked_excluded(channel.id, auth.user.id):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You were recently kicked from this channel and cannot post yet",
         )
-    sender_key = await require_active_device(db, auth.user.id, payload.sender_device_id)
+    if sender_key is None:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Active registered identity key not found for device",
+        )
 
     if payload.epoch > channel.current_key_epoch:
         raise HTTPException(
@@ -385,8 +504,7 @@ async def post_message(
                 f"(current is {channel.current_key_epoch}); rotate/refresh CEK and retry"
             ),
         )
-    epoch_row = await db.get(ChannelKeyEpoch, (channel.id, payload.epoch))
-    if epoch_row is None:
+    if epoch_val is None:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=f"Channel epoch {payload.epoch} does not exist",
@@ -399,9 +517,6 @@ async def post_message(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="reply_to_id does not reference a message in this channel",
             )
-
-    is_dm_channel = channel.type == "dm"
-    dm_row: DmThread | None = await db.get(DmThread, channel.id) if is_dm_channel else None
 
     nonce = decode_b64_bytes(
         payload.nonce, field_name="nonce", exact_len=AES256GCM_NONCE_LEN
@@ -480,13 +595,6 @@ async def post_message(
                 detail="Invalid hybrid sender_sig signature over message envelope",
             )
 
-    existing = await db.get(Message, payload.id)
-    if existing is not None:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Message ID already exists",
-        )
-
     attached_summaries: list[AttachmentSummary] = []
     if payload.attachment_ids:
         if len(set(payload.attachment_ids)) != len(payload.attachment_ids):
@@ -546,12 +654,42 @@ async def post_message(
             now + timedelta(seconds=int(ttl_seconds)) if ttl_seconds is not None else None
         )
         queue_expires_at = None
-    member_ids = await get_channel_member_ids(db, channel)
     excluded_ids = (
         await room_state.aexcluded_user_ids(channel.id)
         if room_state is not None and not channel.is_private
         else set()
     )
+    dialect_insert = _dialect_insert_for_session(db)
+    ins_stmt = (
+        dialect_insert(Message)
+        .values(
+            id=payload.id,
+            channel_id=channel.id,
+            author_id=auth.user.id,
+            sender_device_id=payload.sender_device_id,
+            epoch=payload.epoch,
+            reply_to_id=payload.reply_to_id,
+            message_type=payload.message_type,
+            nonce=nonce,
+            ciphertext=ciphertext,
+            sender_sig=sender_sig,
+            chain_index=payload.chain_index,
+            ratchet_header_json=ratchet_header_json,
+            expires_at=expires_at,
+            queue_expires_at=queue_expires_at,
+            remote_ack_pending=False,
+            created_at=now,
+        )
+        .on_conflict_do_nothing(index_elements=[Message.id])
+        .returning(Message.id)
+    )
+    inserted_id = (await db.execute(ins_stmt)).scalar_one_or_none()
+    if inserted_id is None:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Message ID already exists",
+        )
     msg = Message(
         id=payload.id,
         channel_id=channel.id,
@@ -570,16 +708,6 @@ async def post_message(
         remote_ack_pending=False,
         created_at=now,
     )
-    db.add(msg)
-    if payload.attachment_ids or is_delete_on_delivery:
-        try:
-            await db.flush()
-        except IntegrityError as exc:
-            await db.rollback()
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Message ID already exists",
-            ) from exc
     if payload.attachment_ids:
         link_result = await db.execute(
             update(Attachment)
@@ -705,8 +833,13 @@ async def post_message(
                 ],
             }
             if is_delete_on_delivery:
-                msg.remote_ack_pending = True
                 fed_payload["request_delivery_ack"] = True
+                await db.execute(
+                    update(Message)
+                    .where(Message.id == msg.id)
+                    .values(remote_ack_pending=True)
+                )
+                msg.remote_ack_pending = True
             if msg.chain_index is not None:
                 fed_payload["chain_index"] = msg.chain_index
             if payload.ratchet_header is not None:
@@ -731,8 +864,9 @@ async def post_message(
             status_code=status.HTTP_409_CONFLICT,
             detail="Message ID already exists",
         ) from exc
-    await db.refresh(msg)
     public_msg = _message_to_public(msg, attachments=attached_summaries)
+    ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
+    member_ids = await get_channel_member_ids(db, channel) if ws_hub is not None else []
     # Release DB connection back to pool before WS fan-out / best-effort S2S flush.
     await db.close()
 
@@ -749,7 +883,6 @@ async def post_message(
                 extra={"error": type(exc).__name__},
             )
 
-    ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
     if ws_hub is not None:
         ws_payload: dict[str, Any] = {
             "id": str(public_msg.id),

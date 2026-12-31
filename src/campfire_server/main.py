@@ -68,6 +68,7 @@ from campfire_server.federation.service import (
     flush_federation_outbox,
 )
 from campfire_server.federation.transport import FederationClientProtocol, HttpFederationClient
+from campfire_server.info_cache import InfoIconCache
 from campfire_server.logging_config import configure_logging
 from campfire_server.pqc import (
     HYBRID_SIG_PRIV_LEN,
@@ -1123,6 +1124,7 @@ def create_app(
     app.state.room_backend = room_backend
     app.state.leader_election = leader_election
     app.state.auth_cache = AuthSessionCache()
+    app.state.info_icon_cache = InfoIconCache()
     app.state.healthz_cache = None
     app.state.healthz_lock_by_loop = {}
     app.state.room_manifests = room_manifests or RoomManifestRegistry(cfg.room_manifests_dir)
@@ -1183,7 +1185,15 @@ def create_app(
         )
 
     @app.get("/api/v1/info", response_model=ServerInfoResponse, tags=["discovery"])
-    async def get_server_info() -> ServerInfoResponse:
+    async def get_server_info(request: Request) -> ServerInfoResponse:
+        from campfire_server.security.rate_limit import acheck_rate_limit
+
+        await acheck_rate_limit(request, "public_info", limit=180, window_seconds=60)
+        info_cache: InfoIconCache | None = getattr(app.state, "info_icon_cache", None)
+        if info_cache is not None:
+            cached_info = info_cache.get_info()
+            if cached_info is not None:
+                return cached_info
         server_cfg: ServerSettings | None = None
         adv_nexus_ids: list[str] = []
         db_factory = getattr(app.state, "db_session_factory", None)
@@ -1283,7 +1293,7 @@ def create_app(
         )
 
         has_icon = bool(server_cfg and server_cfg.icon_sha256)
-        return ServerInfoResponse(
+        info_payload = ServerInfoResponse(
             server_version=cfg.server_version,
             api_version=cfg.api_version,
             min_client_version=cfg.min_client_version,
@@ -1321,27 +1331,47 @@ def create_app(
                 server_cfg.latest_migration_cert_json if server_cfg is not None else None
             ),
         )
+        if info_cache is not None and db_factory is not None:
+            info_cache.set_info(info_payload)
+        return info_payload
 
     @app.get("/api/v1/server-icon", tags=["discovery"])
     async def get_server_icon(request: Request) -> Response:
+        from campfire_server.security.rate_limit import acheck_rate_limit
+
+        await acheck_rate_limit(request, "public_server_icon", limit=180, window_seconds=60)
+        info_cache: InfoIconCache | None = getattr(app.state, "info_icon_cache", None)
         icon_sha256: str | None = None
         icon_mime: str | None = None
-        db_factory = getattr(app.state, "db_session_factory", None)
-        if db_factory is not None:
-            try:
-                async with db_factory() as db_session:
-                    meta_row = (
-                        await db_session.execute(
-                            select(ServerSettings.icon_sha256, ServerSettings.icon_mime).where(
-                                ServerSettings.id == 1
+        icon_bytes: bytes | None = None
+        cache_hit = False
+        if info_cache is not None:
+            cache_hit, icon_sha256, icon_mime, icon_bytes = info_cache.get_icon()
+
+        if not cache_hit:
+            db_factory = getattr(app.state, "db_session_factory", None)
+            if db_factory is not None:
+                try:
+                    async with db_factory() as db_session:
+                        icon_row = (
+                            await db_session.execute(
+                                select(
+                                    ServerSettings.icon_sha256,
+                                    ServerSettings.icon_mime,
+                                    ServerSettings.icon_bytes,
+                                ).where(ServerSettings.id == 1)
                             )
-                        )
-                    ).first()
-                    if meta_row is not None:
-                        icon_sha256, icon_mime = meta_row
-            except (SQLAlchemyError, OSError):
-                icon_sha256 = None
-        if not icon_sha256:
+                        ).first()
+                        if icon_row is not None:
+                            icon_sha256, icon_mime, icon_bytes = icon_row
+                except (SQLAlchemyError, OSError):
+                    icon_sha256 = None
+                    icon_mime = None
+                    icon_bytes = None
+            if info_cache is not None:
+                info_cache.set_icon(icon_sha256, icon_mime, icon_bytes)
+
+        if not icon_sha256 or not icon_bytes:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="No server icon configured",
@@ -1355,23 +1385,6 @@ def create_app(
         }
         if request.headers.get("if-none-match", "").strip() == etag:
             return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers=headers)
-
-        icon_bytes: bytes | None = None
-        if db_factory is not None:
-            try:
-                async with db_factory() as db_session:
-                    icon_bytes = (
-                        await db_session.execute(
-                            select(ServerSettings.icon_bytes).where(ServerSettings.id == 1)
-                        )
-                    ).scalar_one_or_none()
-            except (SQLAlchemyError, OSError):
-                icon_bytes = None
-        if not icon_bytes:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="No server icon configured",
-            )
         return Response(
             content=icon_bytes,
             media_type=icon_mime or "image/png",

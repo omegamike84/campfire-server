@@ -1496,6 +1496,9 @@ async def update_admin_settings(
 
     await db.commit()
     await db.refresh(row)
+    from campfire_server.info_cache import invalidate_info_cache
+
+    invalidate_info_cache(request)
 
     for ai_bot_id in ai_agent_ids_to_disconnect:
         invalidate_auth_cache(request, user_id=ai_bot_id)
@@ -1564,6 +1567,9 @@ async def upload_server_icon(
     )
     await db.commit()
     await db.refresh(row)
+    from campfire_server.info_cache import invalidate_info_cache
+
+    invalidate_info_cache(request, include_icon=True)
 
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
     await _broadcast_server_settings(ws_hub, row)
@@ -1606,6 +1612,9 @@ async def delete_server_icon(
     )
     await db.commit()
     await db.refresh(row)
+    from campfire_server.info_cache import invalidate_info_cache
+
+    invalidate_info_cache(request, include_icon=True)
 
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
     await _broadcast_server_settings(ws_hub, row)

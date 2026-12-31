@@ -301,6 +301,7 @@ class CallWsRelayRegistry:
     ) -> None:
         self._ttl_seconds = ttl_seconds
         self._max_entries = max_entries
+        self._max_per_user = 2
         self._entries: dict[str, CallWsRelayEntry] = {}
 
     def _prune_expired(self, now: float) -> None:
@@ -327,6 +328,12 @@ class CallWsRelayRegistry:
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="WebSocket relay capacity reached",
+            )
+        user_active = sum(1 for e in self._entries.values() if e.user_id == user_id)
+        if user_active >= self._max_per_user:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Per-user WebSocket relay limit reached",
             )
         relay_id = secrets.token_urlsafe(32)
         entry = CallWsRelayEntry(
@@ -1504,7 +1511,8 @@ async def _handle_call_ws_relay(
 
     connector = getattr(websocket.app.state, "ws_relay_connector", None)
     try:
-        norm_base, _ = _validate_remote_livekit_ws_url(
+        norm_base, resolved_ips = await asyncio.to_thread(
+            _validate_remote_livekit_ws_url,
             entry.remote_ws_url,
             allowlist=cfg.federation_allowlist_hosts,
             resolve_dns=connector is None,
@@ -1524,13 +1532,29 @@ async def _handle_call_ws_relay(
         if connector is not None:
             upstream = await connector(target_url)
         else:
+            import socket
+            from urllib.parse import urlsplit
+
             import websockets
 
-            upstream = await websockets.connect(
-                target_url,
-                open_timeout=10,
-                max_size=2 * 1024 * 1024,
+            parsed_target = urlsplit(target_url)
+            target_host = parsed_target.hostname or ""
+            target_port = parsed_target.port or (443 if parsed_target.scheme == "wss" else 80)
+            pinned_ip = resolved_ips[0] if resolved_ips else target_host
+            sock = await asyncio.to_thread(
+                socket.create_connection,
+                (pinned_ip, target_port),
+                10,
             )
+            connect_kwargs: dict[str, Any] = {
+                "sock": sock,
+                "proxy": None,
+                "open_timeout": 10,
+                "max_size": 256 * 1024,
+            }
+            if parsed_target.scheme == "wss":
+                connect_kwargs["server_hostname"] = target_host
+            upstream = await websockets.connect(target_url, **connect_kwargs)
         entry.active_sockets.add(upstream)
 
         async def _client_to_upstream() -> None:
@@ -1552,7 +1576,8 @@ async def _handle_call_ws_relay(
 
         t1 = asyncio.create_task(_client_to_upstream())
         t2 = asyncio.create_task(_upstream_to_client())
-        done, pending = await asyncio.wait({t1, t2}, return_when=asyncio.FIRST_COMPLETED)
+        async with asyncio.timeout(3600):
+            done, pending = await asyncio.wait({t1, t2}, return_when=asyncio.FIRST_COMPLETED)
         for task in pending:
             task.cancel()
         for task in pending:

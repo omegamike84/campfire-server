@@ -56,6 +56,7 @@ from campfire_server.security.deps import (
     get_current_auth,
     get_current_auth_allow_unregistered_bot,
     get_db,
+    invalidate_auth_cache,
     require_role,
 )
 from campfire_server.security.rate_limit import acheck_rate_limit
@@ -1047,6 +1048,9 @@ async def update_ai_agent(
     await db.close()
 
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
+    if ws_hub is not None and "enabled" in fields and not ai_cfg.enabled:
+        invalidate_auth_cache(request, user_id=bot.id)
+        await ws_hub.disconnect_user(bot.id, code=4403, reason="ai_agent_disabled")
     room_state = getattr(request.app.state, "room_state", None)
     if ws_hub is not None and channel_broadcasts:
         for ch, target_members, bot_names, ai_badges, bridges in channel_broadcasts:
@@ -1156,6 +1160,7 @@ async def delete_ai_agent(
         )
     )
     await db.commit()
+    invalidate_auth_cache(request, user_id=bot.id)
 
     channel_broadcasts: list[
         tuple[
@@ -1342,15 +1347,24 @@ async def test_ai_agent_handshake(
     expected_host = urlsplit(probe_url).hostname or ""
     transport = _PinnedAsyncTransport(expected_host, resolved_ips)
     try:
-        async with httpx.AsyncClient(
-            timeout=_HANDSHAKE_TIMEOUT_SECONDS,
-            follow_redirects=False,
-            transport=transport,
-            trust_env=False,
-        ) as client:
-            resp = await client.get(probe_url, headers=headers)
+        async with (
+            asyncio.timeout(_HANDSHAKE_TIMEOUT_SECONDS),
+            httpx.AsyncClient(
+                timeout=_HANDSHAKE_TIMEOUT_SECONDS,
+                follow_redirects=False,
+                transport=transport,
+                trust_env=False,
+            ) as client,
+            client.stream("GET", probe_url, headers=headers) as resp,
+        ):
+            status_code = resp.status_code
+            raw_bytes = bytearray()
+            async for chunk in resp.aiter_bytes(chunk_size=16 * 1024):
+                raw_bytes.extend(chunk)
+                if len(raw_bytes) >= 64 * 1024:
+                    break
         elapsed_ms = round((time.monotonic() - started) * 1000.0, 2)
-        if 200 <= resp.status_code < 300:
+        if 200 <= status_code < 300:
             return AiHandshakeResponse(
                 ok=True,
                 provider_kind=provider_kind,  # type: ignore[arg-type]
@@ -1364,9 +1378,9 @@ async def test_ai_agent_handshake(
             provider_type=provider_type,  # type: ignore[arg-type]
             model_name=model_name,
             latency_ms=elapsed_ms,
-            error=f"Provider returned HTTP {resp.status_code}",
+            error=f"Provider returned HTTP {status_code}",
         )
-    except httpx.HTTPError as exc:
+    except (httpx.HTTPError, TimeoutError) as exc:
         elapsed_ms = round((time.monotonic() - started) * 1000.0, 2)
         return AiHandshakeResponse(
             ok=False,
@@ -1393,12 +1407,31 @@ async def get_my_ai_config(
     _require_bot_caller(auth)
     await _require_ai_agents_enabled(db)
     ai_cfg = await db.get(AiAgentConfig, auth.user.id)
-    if ai_cfg is None:
+    if ai_cfg is None or not ai_cfg.enabled:
+        err_code = (
+            status.HTTP_403_FORBIDDEN if ai_cfg is not None else status.HTTP_404_NOT_FOUND
+        )
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="AI agent configuration not found for this bot",
+            status_code=err_code,
+            detail="AI agent is disabled"
+            if ai_cfg is not None
+            else "AI agent configuration not found for this bot",
         )
     cfg: Settings = request.app.state.settings
+    if ai_cfg.endpoint_url:
+        try:
+            validate_and_resolve_provider_endpoint(
+                ai_cfg.endpoint_url,
+                provider_kind=ai_cfg.provider_kind,
+                allow_local_endpoint=ai_cfg.allow_local_endpoint,
+                ollama_allowlist=cfg.ollama_allowlist_hosts,
+                resolve_dns=False,
+            )
+        except SsrfValidationError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Configured AI endpoint no longer permitted: {exc}",
+            ) from exc
     used_today, used_month, today, month = _effective_usage(ai_cfg)
     budget_exceeded = (
         used_today >= ai_cfg.daily_token_cap or used_month >= ai_cfg.monthly_token_cap
@@ -1479,11 +1512,19 @@ async def record_my_ai_usage(
 
 @router.get("/bots/me/memory-requests", response_model=list[AiMemoryRequestPublic])
 async def list_my_memory_requests(
+    request: Request,
     auth: AuthContext = Depends(get_current_auth_allow_unregistered_bot),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> list[AiMemoryRequestPublic]:
     """List pending memory view/forget/ban_purge requests addressed to this bot."""
     _require_bot_caller(auth)
+    await acheck_rate_limit(
+        request,
+        "bot_memory_requests_list",
+        limit=60,
+        window_seconds=60,
+        extra_key=str(auth.user.id),
+    )
     await _require_ai_agents_enabled(db)
     rows = (
         await db.execute(
@@ -1493,6 +1534,7 @@ async def list_my_memory_requests(
                 AiMemoryRequest.status == "pending",
             )
             .order_by(AiMemoryRequest.created_at.asc())
+            .limit(100)
         )
     ).scalars().all()
     return [_mem_req_to_public(row) for row in rows]
@@ -1664,12 +1706,29 @@ async def forget_my_ai_memories(
         window_seconds=60,
         extra_key=str(auth.user.id),
     )
+    await _require_ai_agents_enabled(db)
     ai_cfg = await db.get(AiAgentConfig, bot_id)
     if ai_cfg is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="AI agent not found",
         )
+
+    existing_pending = (
+        await db.execute(
+            select(AiMemoryRequest)
+            .where(
+                AiMemoryRequest.bot_user_id == bot_id,
+                AiMemoryRequest.user_id == auth.user.id,
+                AiMemoryRequest.action == "forget",
+                AiMemoryRequest.status == "pending",
+            )
+            .order_by(AiMemoryRequest.created_at.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if existing_pending is not None:
+        return _mem_req_to_public(existing_pending)
 
     now = datetime.now(UTC)
     row = AiMemoryRequest(

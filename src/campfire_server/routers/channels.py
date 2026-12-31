@@ -1307,6 +1307,8 @@ async def delete_channel(
 
     if room_state is not None:
         finished = await room_state.mark_room_finished(channel_id)
+        if hasattr(room_state, "delete_channel_state"):
+            await room_state.delete_channel_state(channel_id)
         if lk_service is not None and finished.removed_occupant_ids:
             room_name = build_room_name(channel_id)
             for occ_uid in finished.removed_occupant_ids:

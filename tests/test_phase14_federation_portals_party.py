@@ -635,7 +635,10 @@ def test_party_travel_atomic_reserve_whisper_and_return_home(tmp_path: Path) -> 
             )
             assert depart.status_code == 200, depart.text
             passports = depart.json()["passports"]
-            assert len(passports) == 2
+            # Wave 23.3 security fix: HTTP response returns ONLY the caller's own passport;
+            # other party members receive theirs exclusively via private ws_hub.send_to_user.
+            assert len(passports) == 1
+            assert passports[0]["user_id"] == str(owner["user_id"])
             verified_claims = asyncio.run(
                 verify_guest_passport_token(
                     passports[0]["passport"],

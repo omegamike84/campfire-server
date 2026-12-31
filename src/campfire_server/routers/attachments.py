@@ -9,8 +9,11 @@ or file contents.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import hashlib
 import logging
 import os
+import shutil
 import uuid
 from collections import defaultdict
 from collections.abc import AsyncIterator, Iterator
@@ -20,7 +23,7 @@ from typing import BinaryIO, Final
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
-from fastapi.responses import StreamingResponse
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
@@ -57,7 +60,7 @@ from campfire_server.security.deps import (
     get_current_auth,
     get_db,
 )
-from campfire_server.security.rate_limit import acheck_rate_limit
+from campfire_server.security.rate_limit import acheck_rate_limit, acheck_weighted_rate_limit
 
 logger = logging.getLogger("campfire_server.routers.attachments")
 
@@ -69,6 +72,8 @@ DEFAULT_MAX_UPLOAD_BYTES: Final[int] = 50 * 1024 * 1024  # 50 MiB
 DEFAULT_USER_QUOTA_BYTES: Final[int] = 2 * 1024 * 1024 * 1024  # 2 GiB
 MAX_PREVIEW_BYTES: Final[int] = 2 * 1024 * 1024  # 2 MiB encrypted thumbnail cap
 MAX_ATTACHMENTS_PER_MESSAGE: Final[int] = 10
+DEFAULT_FED_CACHE_MAX_BYTES: Final[int] = 256 * 1024 * 1024  # 256 MiB LRU disk cache
+FED_PROXY_BYTES_LIMIT_PER_MIN: Final[int] = 100 * 1024 * 1024  # 100 MiB/min/user
 
 _DOWNLOAD_SECURITY_HEADERS: Final[dict[str, str]] = {
     "X-Content-Type-Options": "nosniff",
@@ -296,6 +301,130 @@ def _flush_and_fsync(handle: BinaryIO) -> None:
     os.fsync(handle.fileno())
 
 
+def _fed_cache_dir(uploads_dir: Path) -> Path:
+    d = uploads_dir / "fed_cache"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _fed_cache_key_prefix(origin_domain: str, attachment_id: UUID, *, preview: bool) -> str:
+    tag = "p" if preview else "b"
+    raw = f"{origin_domain.strip().lower()}|{attachment_id}|{tag}".encode()
+    return hashlib.sha256(raw).hexdigest()[:32]
+
+
+def _fed_cache_lookup(uploads_dir: Path, key_prefix: str) -> Path | None:
+    cache_dir = uploads_dir / "fed_cache"
+    if not cache_dir.is_dir():
+        return None
+    for cand in cache_dir.glob(f"{key_prefix}_*.enc"):
+        if cand.is_file():
+            with contextlib.suppress(OSError):
+                os.utime(cand, None)
+            return cand
+    return None
+
+
+def _fed_cache_evict_lru(cache_dir: Path, max_bytes: int) -> None:
+    if max_bytes <= 0 or not cache_dir.is_dir():
+        return
+    entries: list[tuple[float, int, Path]] = []
+    total = 0
+    for p in cache_dir.glob("*.enc"):
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        if p.name.endswith(".tmp"):
+            continue
+        entries.append((st.st_mtime, st.st_size, p))
+        total += st.st_size
+    if total <= max_bytes:
+        return
+    entries.sort(key=lambda item: item[0])
+    for _mtime, sz, p in entries:
+        if total <= max_bytes:
+            break
+        try:
+            p.unlink(missing_ok=True)
+            total -= sz
+        except OSError:
+            continue
+
+
+async def _fetch_and_cache_fed_blob(
+    stream_resp: FederationStreamResponse,
+    uploads_dir: Path,
+    key_prefix: str,
+    *,
+    expected_max_bytes: int,
+    cache_max_bytes: int,
+) -> Path:
+    cache_dir = await asyncio.to_thread(_fed_cache_dir, uploads_dir)
+    expected_sha = (stream_resp.headers.get("x-campfire-blob-sha384") or "").strip().lower()
+    if expected_sha and (
+        len(expected_sha) != 96 or any(c not in "0123456789abcdef" for c in expected_sha)
+    ):
+        expected_sha = ""
+    tmp_path = cache_dir / f".{key_prefix}_{uuid.uuid4().hex}.tmp"
+    hasher = hashlib.sha384()
+    total = 0
+    buf = bytearray()
+    handle = await asyncio.to_thread(
+        lambda: os.fdopen(
+            os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb"
+        )
+    )
+    try:
+        try:
+            async for chunk in stream_resp.iter_bytes():
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > expected_max_bytes:
+                    raise HTTPException(
+                        status_code=status.HTTP_502_BAD_GATEWAY,
+                        detail="Remote attachment exceeded expected size limit",
+                    )
+                hasher.update(chunk)
+                buf.extend(chunk)
+                if len(buf) >= UPLOAD_WRITE_BUFFER_BYTES:
+                    await asyncio.to_thread(handle.write, bytes(buf))
+                    buf.clear()
+            if buf:
+                await asyncio.to_thread(handle.write, bytes(buf))
+                buf.clear()
+            await asyncio.to_thread(_flush_and_fsync, handle)
+        finally:
+            await asyncio.to_thread(handle.close)
+            await stream_resp.aclose()
+        actual_sha = hasher.hexdigest()
+        if expected_sha and actual_sha != expected_sha:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Remote attachment checksum mismatch",
+            )
+        final_path = cache_dir / f"{key_prefix}_{actual_sha}.enc"
+        await asyncio.to_thread(os.replace, tmp_path, final_path)
+        await asyncio.to_thread(_fed_cache_evict_lru, cache_dir, cache_max_bytes)
+        return final_path
+    except BaseException:
+        await asyncio.to_thread(_safe_unlink_path, tmp_path)
+        raise
+
+
+def _stream_ensure_free_disk(uploads_dir: Path, required_bytes: int) -> None:
+    try:
+        usage = shutil.disk_usage(uploads_dir)
+    except OSError:
+        return
+    if usage.free < required_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_507_INSUFFICIENT_STORAGE,
+            detail="Insufficient server disk space for upload",
+        )
+
+
 def _safe_unlink_path(path: Path) -> None:
     path.unlink(missing_ok=True)
 
@@ -333,6 +462,9 @@ async def _stream_request_to_temp_file(
             detail="User attachment storage quota exceeded",
         )
 
+    await asyncio.to_thread(
+        _stream_ensure_free_disk, uploads_dir, content_length or STREAM_CHUNK_BYTES
+    )
     tmp_path, handle = await asyncio.to_thread(_open_temp_upload_file, uploads_dir)
     total_bytes = 0
     write_buf = bytearray()
@@ -740,6 +872,28 @@ async def download_attachment(
             )
         ch_id = channel.id
         proxy_max = min(int(row.ciphertext_byte_size) + 1024, FEDERATION_MAX_STREAM_BYTES)
+        cfg: Settings = request.app.state.settings
+        cache_max = int(getattr(cfg, "fed_cache_max_bytes", DEFAULT_FED_CACHE_MAX_BYTES))
+        key_prefix = _fed_cache_key_prefix(origin_domain, attachment_id, preview=False)
+        cached_path = await asyncio.to_thread(_fed_cache_lookup, cfg.uploads_dir, key_prefix)
+        if cached_path is not None:
+            await db.close()
+            return FileResponse(
+                cached_path,
+                media_type="application/octet-stream",
+                headers={
+                    "Content-Disposition": f'attachment; filename="{attachment_id}.enc"',
+                    **_DOWNLOAD_SECURITY_HEADERS,
+                },
+            )
+        await acheck_weighted_rate_limit(
+            request,
+            "fed_attach_proxy_bytes",
+            weight=max(1, int(row.ciphertext_byte_size)),
+            limit=FED_PROXY_BYTES_LIMIT_PER_MIN,
+            window_seconds=60,
+            extra_key=str(auth.user.id),
+        )
         await db.close()
         session_factory = getattr(request.app.state, "db_session_factory", None)
         if session_factory is None:
@@ -779,8 +933,15 @@ async def download_attachment(
                 status_code=status.HTTP_502_BAD_GATEWAY,
                 detail=f"Remote attachment fetch returned HTTP {code}",
             )
-        return StreamingResponse(
-            _iter_s2s_stream_and_close(stream_resp),
+        cached_file = await _fetch_and_cache_fed_blob(
+            stream_resp,
+            cfg.uploads_dir,
+            key_prefix,
+            expected_max_bytes=proxy_max,
+            cache_max_bytes=cache_max,
+        )
+        return FileResponse(
+            cached_file,
             media_type="application/octet-stream",
             headers={
                 "Content-Disposition": f'attachment; filename="{attachment_id}.enc"',
@@ -788,7 +949,7 @@ async def download_attachment(
             },
         )
 
-    cfg: Settings = request.app.state.settings
+    cfg = request.app.state.settings
     blob_path = resolve_safe_upload_path(cfg.uploads_dir, row.storage_uuid_path)
     if blob_path is None or not blob_path.is_file():
         raise HTTPException(
@@ -796,8 +957,8 @@ async def download_attachment(
             detail="Attachment blob not found",
         )
     await db.close()
-    return StreamingResponse(
-        _iter_file_chunks(blob_path),
+    return FileResponse(
+        blob_path,
         media_type="application/octet-stream",
         headers={
             "Content-Disposition": f'attachment; filename="{attachment_id}.enc"',
@@ -876,6 +1037,28 @@ async def download_attachment_preview(
                 detail=deny_reason or "federation_denied",
             )
         ch_id = channel.id
+        cfg: Settings = request.app.state.settings
+        cache_max = int(getattr(cfg, "fed_cache_max_bytes", DEFAULT_FED_CACHE_MAX_BYTES))
+        key_prefix = _fed_cache_key_prefix(origin_domain, attachment_id, preview=True)
+        cached_path = await asyncio.to_thread(_fed_cache_lookup, cfg.uploads_dir, key_prefix)
+        if cached_path is not None:
+            await db.close()
+            return FileResponse(
+                cached_path,
+                media_type="application/octet-stream",
+                headers={
+                    "Content-Disposition": f'attachment; filename="{attachment_id}.preview.enc"',
+                    **_DOWNLOAD_SECURITY_HEADERS,
+                },
+            )
+        await acheck_weighted_rate_limit(
+            request,
+            "fed_attach_proxy_bytes",
+            weight=max(1, min(int(row.ciphertext_byte_size), MAX_PREVIEW_BYTES)),
+            limit=FED_PROXY_BYTES_LIMIT_PER_MIN,
+            window_seconds=60,
+            extra_key=str(auth.user.id),
+        )
         await db.close()
         session_factory = getattr(request.app.state, "db_session_factory", None)
         if session_factory is None:
@@ -917,8 +1100,15 @@ async def download_attachment_preview(
                 status_code=status.HTTP_502_BAD_GATEWAY,
                 detail=f"Remote attachment preview fetch returned HTTP {code}",
             )
-        return StreamingResponse(
-            _iter_s2s_stream_and_close(stream_resp),
+        cached_file = await _fetch_and_cache_fed_blob(
+            stream_resp,
+            cfg.uploads_dir,
+            key_prefix,
+            expected_max_bytes=MAX_PREVIEW_BYTES,
+            cache_max_bytes=cache_max,
+        )
+        return FileResponse(
+            cached_file,
             media_type="application/octet-stream",
             headers={
                 "Content-Disposition": f'attachment; filename="{attachment_id}.preview.enc"',
@@ -926,7 +1116,7 @@ async def download_attachment_preview(
             },
         )
 
-    cfg: Settings = request.app.state.settings
+    cfg = request.app.state.settings
     blob_path = resolve_safe_upload_path(cfg.uploads_dir, row.preview_uuid_path or "")
     if blob_path is None or not blob_path.is_file():
         raise HTTPException(
@@ -934,8 +1124,8 @@ async def download_attachment_preview(
             detail="Attachment preview blob not found",
         )
     await db.close()
-    return StreamingResponse(
-        _iter_file_chunks(blob_path),
+    return FileResponse(
+        blob_path,
         media_type="application/octet-stream",
         headers={
             "Content-Disposition": f'attachment; filename="{attachment_id}.preview.enc"',

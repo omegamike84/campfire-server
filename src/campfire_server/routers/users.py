@@ -102,7 +102,9 @@ def _user_to_profile(
         has_avatar=has_avatar,
         avatar_sha256=user.avatar_sha256 if has_avatar else None,
         ai_agent=ai_agent,
-        federation_discoverability=getattr(user, "federation_discoverability", "constellation"),  # type: ignore[arg-type]
+        federation_discoverability=(
+            getattr(user, "federation_discoverability", None) or "constellation"
+        ),  # type: ignore[arg-type]
     )
 
 

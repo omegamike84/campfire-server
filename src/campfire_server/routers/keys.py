@@ -208,6 +208,7 @@ async def register_device(
             detail="device_id is already registered",
         ) from exc
     await db.refresh(row)
+    invalidate_auth_cache(request, user_id=auth.user.id, device_id=payload.device_id)
     return _key_to_public(row)
 
 

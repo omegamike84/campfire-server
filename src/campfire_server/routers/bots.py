@@ -11,7 +11,7 @@ from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -48,6 +48,7 @@ from campfire_server.security.deps import (
     ensure_not_guest,
     get_current_auth,
     get_db,
+    invalidate_auth_cache,
     require_role,
 )
 from campfire_server.security.rate_limit import acheck_rate_limit
@@ -790,6 +791,7 @@ async def delete_bot_bridge(
         )
     )
     await db.commit()
+    invalidate_auth_cache(request, user_id=bot.id)
 
     channel_broadcasts: list[
         tuple[
@@ -871,6 +873,13 @@ async def mint_bot_token(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> MintBotTokenResponse:
     """Mint a new ``cfb_`` token bound to the bot's device (returned once)."""
+    await acheck_rate_limit(
+        request,
+        "admin_mint_bot_token",
+        limit=20,
+        window_seconds=60,
+        extra_key=str(auth.user.id),
+    )
     bot = await db.get(User, bot_id)
     if bot is None or not bot.is_bot or bot.status == "deleted":
         raise HTTPException(
@@ -881,6 +890,24 @@ async def mint_bot_token(
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Bot account is not active",
+        )
+    active_tok_count = int(
+        (
+            await db.execute(
+                select(func.count())
+                .select_from(BotToken)
+                .where(
+                    BotToken.bot_user_id == bot.id,
+                    BotToken.revoked_at.is_(None),
+                )
+            )
+        ).scalar_one()
+        or 0
+    )
+    if active_tok_count >= 10:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Maximum active bot tokens (10) reached; revoke unused tokens first",
         )
 
     active_key = (
@@ -1007,6 +1034,7 @@ async def revoke_bot_token(
         )
         await db.commit()
     await db.close()
+    invalidate_auth_cache(request, user_id=bot_id, session_id=token_id)
 
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
     if ws_hub is not None:
@@ -1315,6 +1343,7 @@ async def delete_bot(
         )
     )
     await db.commit()
+    invalidate_auth_cache(request, user_id=bot.id)
 
     channel_broadcasts: list[
         tuple[

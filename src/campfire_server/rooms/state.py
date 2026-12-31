@@ -1191,6 +1191,32 @@ class RoomStateManager:
         self._party_epoch_floors: dict[tuple[str, str], int] = {}
         self._visit_epoch_floors: dict[str, int] = {}
 
+    async def delete_channel_state(self, channel_id: str | UUID) -> None:
+        """Remove all in-memory & backend room state, epoch floors, and locks for a channel."""
+        ckey = _norm_id(channel_id)
+        if self._backend is not None:
+            del_fn = getattr(self._backend, "delete_channel", None)
+            if callable(del_fn):
+                res = del_fn(ckey)
+                if asyncio.iscoroutine(res):
+                    await res
+        self._rooms.pop(ckey, None)
+        for map_obj in (
+            self._booth_epoch_floors,
+            self._table_epoch_floors,
+            self._party_epoch_floors,
+        ):
+            for k in [k for k in map_obj if k[0] == ckey]:
+                map_obj.pop(k, None)
+        self._visit_epoch_floors.pop(ckey, None)
+        self._locks.pop(ckey, None)
+
+    def _cap_party_epoch_floors(self, ckey: str, *, max_per_channel: int = 256) -> None:
+        channel_keys = [k for k in self._party_epoch_floors if k[0] == ckey]
+        if len(channel_keys) > max_per_channel:
+            for k in channel_keys[: len(channel_keys) - max_per_channel]:
+                self._party_epoch_floors.pop(k, None)
+
     def _hydrate_channel(
         self,
         ckey: str,
@@ -2111,6 +2137,9 @@ class RoomStateManager:
                         room.toast_expires_at = None
                         room.bard = BardModeState()
                         room.cowatch = CoWatchState()
+                        room.parties.clear()
+                        room.visit_envelopes.clear()
+                        self._cap_party_epoch_floors(ck)
                         self._rooms.pop(ck, None)
                         return True
                     return False
@@ -2155,6 +2184,9 @@ class RoomStateManager:
                     room.toast_expires_at = None
                     room.bard = BardModeState()
                     room.cowatch = CoWatchState()
+                    room.parties.clear()
+                    room.visit_envelopes.clear()
+                    self._cap_party_epoch_floors(ckey)
                     self._rooms.pop(ckey, None)
                     if self._locks.get(ckey) is lock:
                         self._locks.pop(ckey, None)
@@ -3917,6 +3949,9 @@ class RoomStateManager:
             if visit_epoch > floor:
                 room.visit_epoch = visit_epoch
                 self._visit_epoch_floors[ckey] = visit_epoch
+                # Clear superseded visit envelopes so repeated epoch bumps cannot exhaust RAM.
+                for stale_k in [k for k in room.visit_envelopes if k[0] < visit_epoch]:
+                    room.visit_envelopes.pop(stale_k, None)
             new_count = sum(
                 1
                 for rec in records

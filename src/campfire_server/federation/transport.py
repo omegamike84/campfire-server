@@ -208,9 +208,27 @@ async def _read_bounded_body(resp: httpx.Response, max_bytes: int) -> bytes:
 @dataclass(slots=True)
 class _PooledTransport:
     transport: _PinnedAsyncTransport
+    client: httpx.AsyncClient | None = None
     in_flight: int = 0
     evicted: bool = False
     closed: bool = False
+
+    def ensure_client(self) -> httpx.AsyncClient:
+        if self.client is None:
+            self.client = httpx.AsyncClient(
+                transport=self.transport,
+                follow_redirects=False,
+                trust_env=False,
+            )
+        return self.client
+
+    async def aclose_entry(self) -> None:
+        if self.client is not None:
+            aclose_fn = getattr(self.client, "aclose", None)
+            if callable(aclose_fn):
+                await aclose_fn()
+                return
+        await self.transport.aclose()
 
 
 class HttpFederationClient:
@@ -243,25 +261,32 @@ class HttpFederationClient:
             if acquire:
                 existing.in_flight += 1
             return existing
+        pinned = _PinnedAsyncTransport(
+            hostname,
+            resolved_ips,
+            ssl_context=self._get_ssl_context(),
+        )
+        client = httpx.AsyncClient(
+            transport=pinned,
+            follow_redirects=False,
+            trust_env=False,
+        )
         entry = _PooledTransport(
-            transport=_PinnedAsyncTransport(
-                hostname,
-                resolved_ips,
-                ssl_context=self._get_ssl_context(),
-            ),
+            transport=pinned,
+            client=client,
             in_flight=1 if acquire else 0,
         )
         # Insert the new transport before evicting LRU entries.
         self._transports[key] = entry
-        evicted: list[_PinnedAsyncTransport] = []
+        evicted: list[_PooledTransport] = []
         while len(self._transports) > self._max_origins:
             _, old_entry = self._transports.popitem(last=False)
             old_entry.evicted = True
             if old_entry.in_flight == 0 and not old_entry.closed:
                 old_entry.closed = True
-                evicted.append(old_entry.transport)
+                evicted.append(old_entry)
         for old in evicted:
-            await old.aclose()
+            await old.aclose_entry()
         return entry
 
     async def _get_transport(
@@ -285,7 +310,7 @@ class HttpFederationClient:
         entry.in_flight = max(0, entry.in_flight - 1)
         if entry.evicted and entry.in_flight == 0 and not entry.closed:
             entry.closed = True
-            await entry.transport.aclose()
+            await entry.aclose_entry()
 
     async def aclose(self) -> None:
         entries = list(self._transports.values())
@@ -294,7 +319,7 @@ class HttpFederationClient:
             entry.evicted = True
             if entry.in_flight == 0 and not entry.closed:
                 entry.closed = True
-                await entry.transport.aclose()
+                await entry.aclose_entry()
 
     async def request(
         self,
@@ -325,25 +350,22 @@ class HttpFederationClient:
         bounded_max = min(max(int(max_bytes), 1024), FEDERATION_MAX_RESPONSE_BYTES)
 
         try:
-            async with asyncio.timeout(bounded_timeout):
-                client = httpx.AsyncClient(
-                    transport=entry.transport,
-                    follow_redirects=False,
-                    timeout=bounded_timeout,
-                    trust_env=False,
-                )
-                async with client.stream(
+            async with (
+                asyncio.timeout(bounded_timeout),
+                entry.ensure_client().stream(
                     method.upper(),
                     normalized_url,
                     headers=headers,
                     content=content,
-                ) as resp:
-                    body = await _read_bounded_body(resp, bounded_max)
-                    return FederationHttpResponse(
-                        status_code=resp.status_code,
-                        headers={k.lower(): v for k, v in resp.headers.items()},
-                        content=body,
-                    )
+                    timeout=bounded_timeout,
+                ) as resp,
+            ):
+                body = await _read_bounded_body(resp, bounded_max)
+                return FederationHttpResponse(
+                    status_code=resp.status_code,
+                    headers={k.lower(): v for k, v in resp.headers.items()},
+                    content=body,
+                )
         except TimeoutError as exc:
             raise FederationTransportError("Federation HTTP request timed out") from exc
         except httpx.HTTPError as exc:
@@ -382,17 +404,12 @@ class HttpFederationClient:
         bounded_timeout = min(max(float(timeout), 0.5), FEDERATION_STREAM_TIMEOUT_SECONDS)
         bounded_max = min(max(int(max_bytes), 1024), FEDERATION_MAX_STREAM_BYTES)
 
-        client = httpx.AsyncClient(
-            transport=entry.transport,
-            follow_redirects=False,
-            timeout=bounded_timeout,
-            trust_env=False,
-        )
-        stream_ctx = client.stream(
+        stream_ctx = entry.ensure_client().stream(
             method.upper(),
             normalized_url,
             headers=headers,
             content=content,
+            timeout=bounded_timeout,
         )
         try:
             async with asyncio.timeout(bounded_timeout):

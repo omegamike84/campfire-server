@@ -409,6 +409,9 @@ async def update_admin_discovery_settings(
     await db.commit()
     await db.refresh(server_cfg)
     invalidate_local_server_card_cache(request.app.state)
+    from campfire_server.info_cache import invalidate_info_cache
+
+    invalidate_info_cache(request)
     return await _build_settings_response(db, server_cfg)
 
 
@@ -615,6 +618,9 @@ async def add_constellation_hub(
     db.add(hub)
     await db.commit()
     await db.refresh(hub)
+    from campfire_server.info_cache import invalidate_info_cache
+
+    invalidate_info_cache(request)
     hub_id = hub.id
     if (
         payload.bootstrap
@@ -665,6 +671,9 @@ async def update_constellation_hub(
     hub.updated_at = datetime.now(UTC)
     await db.commit()
     await db.refresh(hub)
+    from campfire_server.info_cache import invalidate_info_cache
+
+    invalidate_info_cache(request)
     if should_sync and getattr(request.app.state, "db_session_factory", None) is not None:
         from campfire_server.federation.constellation import sync_constellation_hubs
 
@@ -679,6 +688,7 @@ async def update_constellation_hub(
 )
 async def delete_constellation_hub(
     hub_id: UUID,
+    request: Request,
     _auth: AuthContext = Depends(require_role("owner", "admin")),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> None:
@@ -690,6 +700,9 @@ async def delete_constellation_hub(
         )
     await db.delete(hub)
     await db.commit()
+    from campfire_server.info_cache import invalidate_info_cache
+
+    invalidate_info_cache(request)
 
 
 @router.post("/api/v1/admin/constellations/sync", response_model=ConstellationSyncResponse)

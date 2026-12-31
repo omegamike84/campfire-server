@@ -5,8 +5,23 @@ from __future__ import annotations
 import ipaddress
 import re
 import socket
+import threading
+import time
+from collections import OrderedDict
 from collections.abc import Iterable
 from urllib.parse import urlsplit, urlunsplit
+
+_ORIG_GETADDRINFO = socket.getaddrinfo
+_DNS_CACHE_TTL_SECONDS = 30.0
+_DNS_CACHE_MAX_ENTRIES = 512
+_DNS_CACHE_LOCK = threading.Lock()
+_DNS_CACHE: OrderedDict[tuple[str, int, bool], tuple[float, tuple[str, ...]]] = OrderedDict()
+
+
+def clear_ssrf_dns_cache() -> None:
+    """Clear the positive SSRF-validated DNS resolution cache."""
+    with _DNS_CACHE_LOCK:
+        _DNS_CACHE.clear()
 
 _CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
 _NAT64_WELL_KNOWN_NETWORK = ipaddress.ip_network("64:ff9b::/96")
@@ -403,36 +418,58 @@ def validate_and_resolve_federation_url(
             raise SsrfValidationError("Federation hostname 'localhost' is blocked")
         if resolve_dns:
             lookup_port = port if port is not None else (443 if scheme == "https" else 80)
-            try:
-                infos = socket.getaddrinfo(norm_host, lookup_port, type=socket.SOCK_STREAM)
-            except socket.gaierror as exc:
-                raise SsrfValidationError(
-                    f"Could not resolve federation hostname '{norm_host}'"
-                ) from exc
-            if not infos:
-                raise SsrfValidationError(
-                    f"Federation hostname '{norm_host}' resolved to no addresses"
-                )
-            seen_ips: set[str] = set()
-            for info in infos:
-                sockaddr = info[4]
-                if not sockaddr:
-                    continue
-                ip_text = str(sockaddr[0]).split("%", 1)[0]
-                resolved_ip = _parse_literal_ip(ip_text)
-                if resolved_ip is None:
-                    raise SsrfValidationError(
-                        f"Federation hostname '{norm_host}' resolved to an invalid IP"
-                    )
-                _check_ip_allowed(resolved_ip, allow_private=is_allowlisted)
-                canon = str(_unwrap_ip(resolved_ip))
-                if canon not in seen_ips:
-                    seen_ips.add(canon)
-                    resolved_ips.append(canon)
+            use_cache = socket.getaddrinfo is _ORIG_GETADDRINFO
+            cache_key = (norm_host, lookup_port, is_allowlisted)
+            if use_cache:
+                now_mono = time.monotonic()
+                with _DNS_CACHE_LOCK:
+                    cached = _DNS_CACHE.get(cache_key)
+                    if cached is not None:
+                        exp_mono, cached_ips = cached
+                        if now_mono < exp_mono:
+                            _DNS_CACHE.move_to_end(cache_key)
+                            resolved_ips.extend(cached_ips)
+                        else:
+                            _DNS_CACHE.pop(cache_key, None)
             if not resolved_ips:
-                raise SsrfValidationError(
-                    f"Federation hostname '{norm_host}' resolved to no valid addresses"
-                )
+                try:
+                    infos = socket.getaddrinfo(norm_host, lookup_port, type=socket.SOCK_STREAM)
+                except socket.gaierror as exc:
+                    raise SsrfValidationError(
+                        f"Could not resolve federation hostname '{norm_host}'"
+                    ) from exc
+                if not infos:
+                    raise SsrfValidationError(
+                        f"Federation hostname '{norm_host}' resolved to no addresses"
+                    )
+                seen_ips: set[str] = set()
+                for info in infos:
+                    sockaddr = info[4]
+                    if not sockaddr:
+                        continue
+                    ip_text = str(sockaddr[0]).split("%", 1)[0]
+                    resolved_ip = _parse_literal_ip(ip_text)
+                    if resolved_ip is None:
+                        raise SsrfValidationError(
+                            f"Federation hostname '{norm_host}' resolved to an invalid IP"
+                        )
+                    _check_ip_allowed(resolved_ip, allow_private=is_allowlisted)
+                    canon = str(_unwrap_ip(resolved_ip))
+                    if canon not in seen_ips:
+                        seen_ips.add(canon)
+                        resolved_ips.append(canon)
+                if not resolved_ips:
+                    raise SsrfValidationError(
+                        f"Federation hostname '{norm_host}' resolved to no valid addresses"
+                    )
+                if use_cache:
+                    with _DNS_CACHE_LOCK:
+                        while len(_DNS_CACHE) >= _DNS_CACHE_MAX_ENTRIES:
+                            _DNS_CACHE.popitem(last=False)
+                        _DNS_CACHE[cache_key] = (
+                            time.monotonic() + _DNS_CACHE_TTL_SECONDS,
+                            tuple(resolved_ips),
+                        )
         formatted_host = norm_host
 
     netloc = f"{formatted_host}:{port}" if port is not None else formatted_host

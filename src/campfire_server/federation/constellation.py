@@ -314,6 +314,9 @@ async def sync_constellation_hubs(
             if hub.pinned_nexus_sig_pub is None or hub.nexus_id is None:
                 ok_boot = await bootstrap_hub_identity(app_state, hub, now=ts)
                 await db.commit()
+                from campfire_server.info_cache import invalidate_info_cache
+
+                invalidate_info_cache(app_state)
                 if not ok_boot and not hub.endorsed_mesh_peers_json:
                     summary["errors"].append(f"{hub.nexus_url}:{hub.last_error}")
                     continue
@@ -361,6 +364,9 @@ async def sync_constellation_hubs(
                     hub.last_synced_at = now_dt
                     hub.last_error = None
                     await db.commit()
+                from campfire_server.info_cache import invalidate_info_cache
+
+                invalidate_info_cache(app_state)
             summary["synced"] += 1
             if was_on_failover:
                 summary["failed_back"] += 1
@@ -375,6 +381,9 @@ async def sync_constellation_hubs(
                     hub.cached_voucher_json = None
                     hub.voucher_expires_at = None
                     await db.commit()
+                from campfire_server.info_cache import invalidate_info_cache
+
+                invalidate_info_cache(app_state)
             summary["delisted"] += 1
             summary["errors"].append(f"{primary_url}:domain_delisted")
             continue
@@ -459,6 +468,9 @@ async def sync_constellation_hubs(
                     hub.last_error = str(failover_err or p_err or "sync_failed")[:250]
                     summary["errors"].append(f"{primary_url}:{hub.last_error}")
                 await db.commit()
+                from campfire_server.info_cache import invalidate_info_cache
+
+                invalidate_info_cache(app_state)
 
     return summary
 

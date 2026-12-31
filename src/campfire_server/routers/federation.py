@@ -1899,9 +1899,10 @@ async def _serve_federated_dm_attachment(
     *,
     preview: bool,
 ) -> StreamingResponse:
+    from fastapi.responses import FileResponse
+
     from campfire_server.routers.attachments import (
         _DOWNLOAD_SECURITY_HEADERS,
-        _iter_file_chunks,
         resolve_safe_upload_path,
     )
 
@@ -1985,12 +1986,24 @@ async def _serve_federated_dm_attachment(
             detail="Attachment blob not found",
         )
     await db.close()
+
+    def _compute_blob_sha384(p: Path) -> str:
+        import hashlib
+
+        h = hashlib.sha384()
+        with p.open("rb") as fh:
+            for blk in iter(lambda: fh.read(64 * 1024), b""):
+                h.update(blk)
+        return h.hexdigest()
+
+    blob_sha384 = await asyncio.to_thread(_compute_blob_sha384, blob_path)
     suffix = ".preview.enc" if preview else ".enc"
-    return StreamingResponse(
-        _iter_file_chunks(blob_path),
+    return FileResponse(
+        blob_path,
         media_type="application/octet-stream",
         headers={
             "Content-Disposition": f'attachment; filename="{attachment_id}{suffix}"',
+            "X-Campfire-Blob-Sha384": blob_sha384,
             **_DOWNLOAD_SECURITY_HEADERS,
         },
     )
@@ -3406,6 +3419,9 @@ async def patch_federation_settings(
         server_cfg.default_federation_discoverability = payload.default_federation_discoverability
     await db.commit()
     await db.refresh(server_cfg)
+    from campfire_server.info_cache import invalidate_info_cache
+
+    invalidate_info_cache(request)
     out = FederationSettingsPublic(
         federation_enabled=bool(server_cfg.federation_enabled),
         dm_federation_policy=server_cfg.dm_federation_policy,  # type: ignore[arg-type]

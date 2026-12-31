@@ -412,6 +412,11 @@ async def upload_prekeys(
             )
         )
     else:
+        if payload.signed_prekey_id < existing_bundle.signed_prekey_id:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="signed_prekey_id must be monotonically non-decreasing",
+            )
         existing_bundle.signed_prekey_id = payload.signed_prekey_id
         existing_bundle.spk_x25519_pub = spk_x25519_pub
         existing_bundle.spk_mlkem_pub = spk_mlkem_pub
@@ -540,6 +545,14 @@ async def claim_user_prekeys(
         window_seconds=60,
         extra_key=str(auth.user.id),
     )
+    if user_id != auth.user.id:
+        await acheck_rate_limit(
+            request,
+            "prekeys_claim_pair",
+            limit=10,
+            window_seconds=60,
+            extra_key=f"{auth.user.id}:{user_id}",
+        )
     target = await db.get(User, user_id)
     if target is None or target.status != "active" or target.is_banned:
         raise HTTPException(
@@ -575,6 +588,7 @@ async def s2s_claim_user_prekeys(
         limit=60,
         window_seconds=60,
         extra_key=verified.origin_domain,
+        include_ip=False,
     )
     allowed, deny_reason = await check_dm_domain_allowed(
         db, verified.origin_domain, trust_tier=verified.trust_tier
@@ -626,14 +640,9 @@ async def s2s_claim_user_prekeys(
         )
     ).scalar_one_or_none()
     if target is None or target.status != "active" or target.is_banned:
-        if verified.trust_tier == "lease":
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="peer_not_trusted",
-            )
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="User not found",
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="peer_not_trusted",
         )
     if verified.trust_tier == "lease":
         from campfire_server.federation.constellation import has_active_dm_lease
@@ -650,6 +659,15 @@ async def s2s_claim_user_prekeys(
         limit=30,
         window_seconds=60,
         extra_key=str(target.id),
+        include_ip=False,
+    )
+    await acheck_rate_limit(
+        request,
+        "s2s_prekeys_claim_pair",
+        limit=10,
+        window_seconds=60,
+        extra_key=f"{verified.origin_domain}:{target.id}",
+        include_ip=False,
     )
 
     direct_block = (
@@ -705,6 +723,13 @@ async def update_channel_retention(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Only staff may update channel retention settings",
         )
+    await acheck_rate_limit(
+        request,
+        "channel_retention_update",
+        limit=20,
+        window_seconds=60,
+        extra_key=str(auth.user.id),
+    )
     await ensure_staff_mfa_enrolled(db, auth)
     channel = await ensure_channel_access(
         db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id

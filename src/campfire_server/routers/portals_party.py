@@ -380,8 +380,7 @@ async def _ensure_channel_access(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="passport_channel_scope_mismatch",
             )
-        grant = await db.get(FederatedGuestGrant, (auth.user.id, channel.id))
-        if grant is None or ensure_utc(grant.expires_at) <= datetime.now(UTC):
+        if not await can_guest_access_channel(db, auth.user, channel):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Guest access to this channel is not permitted",
@@ -932,7 +931,8 @@ async def depart_party_endpoint(
     ch_id = channel.id
     await db.close()
 
-    passports: list[dict[str, Any]] = []
+    all_passports: list[tuple[UUID, dict[str, Any]]] = []
+    caller_passports: list[dict[str, Any]] = []
     for uid in party_member_uuids:
         u = users_by_id.get(uid)
         k = key_by_user.get(uid)
@@ -956,18 +956,19 @@ async def depart_party_endpoint(
             party_id=party.party_id,
             party_size=party_size,
         )
-        passports.append(
-            {
-                "user_id": str(u.id),
-                "passport": tok,
-                "party_id": party.party_id,
-                "party_size": party_size,
-                "aud": target_domain,
-                "jti": jti,
-                "expires_in_seconds": exp - iat,
-                "exp": exp,
-            }
-        )
+        p_entry = {
+            "user_id": str(u.id),
+            "passport": tok,
+            "party_id": party.party_id,
+            "party_size": party_size,
+            "aud": target_domain,
+            "jti": jti,
+            "expires_in_seconds": exp - iat,
+            "exp": exp,
+        }
+        all_passports.append((u.id, p_entry))
+        if u.id == auth.user.id:
+            caller_passports.append(p_entry)
 
     reservation_status: dict[str, Any] = {"reserved": False, "reason": "no_peer_base_url"}
     if peer_base_url is not None:
@@ -1030,6 +1031,18 @@ async def depart_party_endpoint(
     summary = updated_party.to_dict() if updated_party is not None else party.to_dict()
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
     if ws_hub is not None:
+        # Deliver each member's bearer Guest Passport exclusively to that member.
+        for recipient_uid, p_entry in all_passports:
+            await ws_hub.send_to_user(
+                recipient_uid,
+                "party_depart",
+                {
+                    "channel_id": str(ch_id),
+                    "target_domain": target_domain,
+                    "target_channel_id": str(payload.target_channel_id),
+                    "passport": p_entry,
+                },
+            )
         await ws_hub.broadcast_channel(
             ch_id,
             member_ids,
@@ -1038,7 +1051,7 @@ async def depart_party_endpoint(
         )
     return {
         "party": summary,
-        "passports": passports,
+        "passports": caller_passports,
         "reservation": reservation_status,
     }
 
@@ -1525,7 +1538,9 @@ async def webfinger(
             )
         )
     ).scalar_one_or_none()
-    if user is None:
+    if user is None or (
+        getattr(user, "federation_discoverability", "constellation") == "leases_only"
+    ):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Resource not found",

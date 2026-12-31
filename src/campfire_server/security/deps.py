@@ -173,6 +173,7 @@ class _CachedAuthSnapshot:
     mfa_enabled: bool
     avatar_sha256: str | None
     default_avatar_preset_id: UUID | None
+    federation_discoverability: str
     created_at: datetime
     session_expires_at: datetime
     cached_at_monotonic: float
@@ -192,12 +193,55 @@ class _CachedAuthSnapshot:
             mfa_enabled=self.mfa_enabled,
             avatar_sha256=self.avatar_sha256,
             default_avatar_preset_id=self.default_avatar_preset_id,
+            federation_discoverability=self.federation_discoverability,
+            created_at=self.created_at,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class _CachedBotAuthSnapshot:
+    """Non-secret bot token metadata cached briefly per SHA-384 ``token_hash``."""
+
+    bot_token_id: UUID
+    user_id: UUID
+    device_id: UUID
+    username: str
+    home_domain: str
+    display_name: str
+    status: str
+    is_bot: bool
+    is_remote: bool
+    is_banned: bool
+    mfa_enabled: bool
+    avatar_sha256: str | None
+    default_avatar_preset_id: UUID | None
+    federation_discoverability: str
+    created_at: datetime
+    expires_at: datetime | None
+    has_registered_device: bool
+    cached_at_monotonic: float
+
+    def to_transient_user(self) -> User:
+        return User(
+            id=self.user_id,
+            username=self.username,
+            home_domain=self.home_domain,
+            display_name=self.display_name,
+            role="member",
+            status=self.status,
+            is_bot=self.is_bot,
+            is_remote=self.is_remote,
+            is_banned=self.is_banned,
+            mfa_enabled=self.mfa_enabled,
+            avatar_sha256=self.avatar_sha256,
+            default_avatar_preset_id=self.default_avatar_preset_id,
+            federation_discoverability=self.federation_discoverability,
             created_at=self.created_at,
         )
 
 
 class AuthSessionCache:
-    """Bounded 5-second LRU cache for verified JWT ``(session_id, device_id)`` tuples."""
+    """Bounded 5-second LRU cache for verified JWT sessions and ``cfb_`` bot tokens."""
 
     def __init__(
         self,
@@ -211,6 +255,11 @@ class AuthSessionCache:
         self._by_session: dict[UUID, set[tuple[UUID, UUID]]] = {}
         self._by_user: dict[UUID, set[tuple[UUID, UUID]]] = {}
         self._by_device: dict[tuple[UUID, UUID], set[tuple[UUID, UUID]]] = {}
+        self._bot_entries: OrderedDict[str, _CachedBotAuthSnapshot] = OrderedDict()
+        self._bot_by_user: dict[UUID, set[str]] = {}
+        self._bot_by_device: dict[tuple[UUID, UUID], set[str]] = {}
+        self._bot_by_token_id: dict[UUID, set[str]] = {}
+        self._bot_last_used_write: dict[UUID, float] = {}
 
     def _unlink(self, key: tuple[UUID, UUID], entry: _CachedAuthSnapshot) -> None:
         sess_id, dev_id = key
@@ -284,6 +333,9 @@ class AuthSessionCache:
             mfa_enabled=bool(user.mfa_enabled),
             avatar_sha256=user.avatar_sha256,
             default_avatar_preset_id=user.default_avatar_preset_id,
+            federation_discoverability=(
+                getattr(user, "federation_discoverability", None) or "constellation"
+            ),
             created_at=user.created_at,
             session_expires_at=ensure_utc(session_expires_at),
             cached_at_monotonic=time.monotonic(),
@@ -293,32 +345,132 @@ class AuthSessionCache:
         self._by_user.setdefault(user.id, set()).add(key)
         self._by_device.setdefault((user.id, device_id), set()).add(key)
 
+    def _unlink_bot(self, token_hash: str, entry: _CachedBotAuthSnapshot) -> None:
+        ub = self._bot_by_user.get(entry.user_id)
+        if ub is not None:
+            ub.discard(token_hash)
+            if not ub:
+                del self._bot_by_user[entry.user_id]
+        dk = (entry.user_id, entry.device_id)
+        db_ = self._bot_by_device.get(dk)
+        if db_ is not None:
+            db_.discard(token_hash)
+            if not db_:
+                del self._bot_by_device[dk]
+        tb = self._bot_by_token_id.get(entry.bot_token_id)
+        if tb is not None:
+            tb.discard(token_hash)
+            if not tb:
+                del self._bot_by_token_id[entry.bot_token_id]
+
+    def _drop_bot_key(self, token_hash: str) -> None:
+        entry = self._bot_entries.pop(token_hash, None)
+        if entry is not None:
+            self._unlink_bot(token_hash, entry)
+
+    def get_bot(self, token_hash: str, now: datetime) -> _CachedBotAuthSnapshot | None:
+        entry = self._bot_entries.get(token_hash)
+        if entry is None:
+            return None
+        if (time.monotonic() - entry.cached_at_monotonic) >= self._ttl_seconds or (
+            entry.expires_at is not None and ensure_utc(entry.expires_at) <= now
+        ):
+            self._drop_bot_key(token_hash)
+            return None
+        self._bot_entries.move_to_end(token_hash)
+        return entry
+
+    def set_bot(
+        self,
+        token_hash: str,
+        bot_token: BotToken,
+        user: User,
+        *,
+        has_registered_device: bool,
+    ) -> None:
+        existing = self._bot_entries.pop(token_hash, None)
+        if existing is not None:
+            self._unlink_bot(token_hash, existing)
+        while len(self._bot_entries) >= self._max_entries:
+            oldest_hash, oldest_entry = self._bot_entries.popitem(last=False)
+            self._unlink_bot(oldest_hash, oldest_entry)
+        snap = _CachedBotAuthSnapshot(
+            bot_token_id=bot_token.id,
+            user_id=user.id,
+            device_id=bot_token.device_id,
+            username=user.username,
+            home_domain=user.home_domain,
+            display_name=user.display_name,
+            status=user.status,
+            is_bot=bool(user.is_bot),
+            is_remote=bool(user.is_remote),
+            is_banned=bool(user.is_banned),
+            mfa_enabled=bool(user.mfa_enabled),
+            avatar_sha256=user.avatar_sha256,
+            default_avatar_preset_id=user.default_avatar_preset_id,
+            federation_discoverability=(
+                getattr(user, "federation_discoverability", None) or "constellation"
+            ),
+            created_at=user.created_at,
+            expires_at=ensure_utc(bot_token.expires_at) if bot_token.expires_at else None,
+            has_registered_device=bool(has_registered_device),
+            cached_at_monotonic=time.monotonic(),
+        )
+        self._bot_entries[token_hash] = snap
+        self._bot_by_user.setdefault(user.id, set()).add(token_hash)
+        self._bot_by_device.setdefault((user.id, bot_token.device_id), set()).add(token_hash)
+        self._bot_by_token_id.setdefault(bot_token.id, set()).add(token_hash)
+
+    def should_write_bot_last_used(self, bot_token_id: UUID, now_mono: float) -> bool:
+        prev = self._bot_last_used_write.get(bot_token_id)
+        if prev is not None and (now_mono - prev) < _BOT_LAST_USED_THROTTLE_SECONDS:
+            return False
+        if len(self._bot_last_used_write) >= self._max_entries:
+            self._bot_last_used_write.clear()
+        self._bot_last_used_write[bot_token_id] = now_mono
+        return True
+
     def invalidate_session(self, session_id: UUID) -> None:
         keys = self._by_session.pop(session_id, None)
-        if not keys:
-            return
-        for key in list(keys):
-            self._drop_key(key)
+        if keys:
+            for key in list(keys):
+                self._drop_key(key)
+        bot_hashes = self._bot_by_token_id.pop(session_id, None)
+        if bot_hashes:
+            for th in list(bot_hashes):
+                self._drop_bot_key(th)
+        self._bot_last_used_write.pop(session_id, None)
 
     def invalidate_device(self, user_id: UUID, device_id: UUID) -> None:
         keys = self._by_device.pop((user_id, device_id), None)
-        if not keys:
-            return
-        for key in list(keys):
-            self._drop_key(key)
+        if keys:
+            for key in list(keys):
+                self._drop_key(key)
+        bot_hashes = self._bot_by_device.pop((user_id, device_id), None)
+        if bot_hashes:
+            for th in list(bot_hashes):
+                self._drop_bot_key(th)
 
     def invalidate_user(self, user_id: UUID) -> None:
         keys = self._by_user.pop(user_id, None)
-        if not keys:
-            return
-        for key in list(keys):
-            self._drop_key(key)
+        if keys:
+            for key in list(keys):
+                self._drop_key(key)
+        bot_hashes = self._bot_by_user.pop(user_id, None)
+        if bot_hashes:
+            for th in list(bot_hashes):
+                self._drop_bot_key(th)
 
     def clear(self) -> None:
         self._entries.clear()
         self._by_session.clear()
         self._by_user.clear()
         self._by_device.clear()
+        self._bot_entries.clear()
+        self._bot_by_user.clear()
+        self._bot_by_device.clear()
+        self._bot_by_token_id.clear()
+        self._bot_last_used_write.clear()
 
 
 def get_auth_cache(app_or_request: object) -> AuthSessionCache | None:
@@ -375,9 +527,37 @@ async def _authenticate_bot_token(
     token: str,
     *,
     allow_unregistered_device: bool,
+    auth_cache: AuthSessionCache | None = None,
 ) -> AuthContext:
     token_hash = hash_opaque_token(token)
     now = datetime.now(UTC)
+    now_mono = time.monotonic()
+    if auth_cache is not None:
+        cached = auth_cache.get_bot(token_hash, now)
+        if cached is not None:
+            if not allow_unregistered_device and not cached.has_registered_device:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Bot device identity key is not registered yet",
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
+            if auth_cache.should_write_bot_last_used(cached.bot_token_id, now_mono):
+                await db.execute(
+                    update(BotToken)
+                    .where(BotToken.id == cached.bot_token_id)
+                    .values(last_used_at=now)
+                )
+                await db.commit()
+            return AuthContext(
+                user=cached.to_transient_user(),
+                device_id=cached.device_id,
+                session_id=cached.bot_token_id,
+                role="member",
+                jti=f"bot:{cached.bot_token_id}",
+                is_bot_token=True,
+                bot_token_id=cached.bot_token_id,
+            )
+
     row = (
         await db.execute(
             select(
@@ -422,17 +602,28 @@ async def _authenticate_bot_token(
             detail="Device has been revoked",
             headers={"WWW-Authenticate": "Bearer"},
         )
-    if not allow_unregistered_device and key_id is None:
+    has_reg_dev = key_id is not None
+    if auth_cache is not None and has_reg_dev:
+        auth_cache.set_bot(
+            token_hash,
+            bot_token,
+            user,
+            has_registered_device=True,
+        )
+    if not allow_unregistered_device and not has_reg_dev:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Bot device identity key is not registered yet",
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    if (
+    should_write = (
         bot_token.last_used_at is None
         or (now - ensure_utc(bot_token.last_used_at)).total_seconds()
         >= _BOT_LAST_USED_THROTTLE_SECONDS
+    )
+    if should_write and (
+        auth_cache is None or auth_cache.should_write_bot_last_used(bot_token.id, now_mono)
     ):
         await db.execute(
             update(BotToken)
@@ -440,6 +631,10 @@ async def _authenticate_bot_token(
             .values(last_used_at=now)
         )
         await db.commit()
+    elif auth_cache is not None and bot_token.last_used_at is not None:
+        # Seed throttle watermark from DB row so next cached hit won't immediately write.
+        age = max(0.0, (now - ensure_utc(bot_token.last_used_at)).total_seconds())
+        auth_cache._bot_last_used_write[bot_token.id] = now_mono - age
 
     return AuthContext(
         user=user,
@@ -472,6 +667,7 @@ async def _resolve_auth(
             db,
             raw_token,
             allow_unregistered_device=allow_unregistered_bot,
+            auth_cache=get_auth_cache(request),
         )
 
     settings: Settings = request.app.state.settings

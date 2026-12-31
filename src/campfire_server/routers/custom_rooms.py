@@ -363,6 +363,9 @@ async def create_custom_room(
 
     await db.refresh(row)
     manifests.register_custom_manifest(manifest_from_custom_room(row))
+    from campfire_server.info_cache import invalidate_info_cache
+
+    invalidate_info_cache(request)
     public = _room_to_public(row)
     await db.close()
 
@@ -532,6 +535,9 @@ async def delete_custom_room(
     cfg: Settings = request.app.state.settings
     await db.delete(row)
     await db.commit()
+    from campfire_server.info_cache import invalidate_info_cache
+
+    invalidate_info_cache(request)
     await db.close()
 
     manifests.unregister_custom_manifest(scene_id)

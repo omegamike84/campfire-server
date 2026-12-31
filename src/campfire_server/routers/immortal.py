@@ -779,6 +779,9 @@ async def configure_community_quorum(
     await db.commit()
     await db.refresh(server_cfg)
     invalidate_local_server_card_cache(request.app.state)
+    from campfire_server.info_cache import invalidate_info_cache
+
+    invalidate_info_cache(request)
     return CommunityRootResponse(
         community_id=server_cfg.community_id,
         quorum_threshold=server_cfg.quorum_threshold,
@@ -840,6 +843,11 @@ async def announce_migration_cert(
     )
     monotonic_seq = int(body.cert["monotonic_seq"])
     old_domain = str(body.cert["old_domain"]).strip().lower()
+    if old_domain != cfg.home_domain.strip().lower():
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Migration certificate old_domain must match local home domain",
+        )
     new_domain = str(body.cert["new_domain"]).strip().lower()
     new_fp = str(body.cert["new_server_sig_fp"]).strip().lower()
 
@@ -867,6 +875,9 @@ async def announce_migration_cert(
     )
     await db.commit()
     invalidate_local_server_card_cache(request.app.state)
+    from campfire_server.info_cache import invalidate_info_cache
+
+    invalidate_info_cache(request)
 
     ws_hub = getattr(request.app.state, "ws_hub", None)
     if ws_hub is not None and hasattr(ws_hub, "broadcast_all"):
@@ -1016,9 +1027,23 @@ async def federation_migration_notify(
         )
 
     cfg: Settings = request.app.state.settings
+    new_domain_norm = str(cert["new_domain"]).strip().lower()
+    if new_domain_norm == cfg.home_domain.strip().lower():
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Migration target domain cannot equal local home domain",
+        )
+    from campfire_server.db.models import FederatedDomainRule
+
+    block_rule = await db.get(FederatedDomainRule, new_domain_norm)
+    if block_rule is not None and block_rule.rule == "block":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Migration target domain is blocked by server policy",
+        )
     normalized_url = _validate_migration_target_url(
         str(cert["new_api_base_url"]),
-        str(cert["new_domain"]),
+        new_domain_norm,
         allowlist=cfg.federation_allowlist_hosts,
     )
     new_server_pub = decode_b64_bytes(
@@ -1037,6 +1062,9 @@ async def federation_migration_notify(
     )
     await db.commit()
     invalidate_local_server_card_cache(request.app.state)
+    from campfire_server.info_cache import invalidate_info_cache
+
+    invalidate_info_cache(request)
 
     return MigrationNotifyResponse(
         ok=True,
@@ -1672,17 +1700,11 @@ async def download_keeper_blob(
             detail="Encrypted blob file missing on disk",
         )
     sha384_hex = await asyncio.to_thread(_file_sha384_hex, safe_path)
+    await db.close()
+    from fastapi.responses import FileResponse
 
-    def _iter_bytes():
-        with safe_path.open("rb") as handle:
-            while True:
-                chunk = handle.read(BLOB_STREAM_CHUNK_BYTES)
-                if not chunk:
-                    break
-                yield chunk
-
-    return StreamingResponse(
-        _iter_bytes(),
+    return FileResponse(
+        safe_path,
         media_type="application/octet-stream",
         headers={
             "Content-Disposition": f'attachment; filename="{blob_id}.enc"',
@@ -2366,6 +2388,9 @@ async def repitch_community(
         head_seq, _ = await _get_log_head(db)
 
     invalidate_local_server_card_cache(request.app.state)
+    from campfire_server.info_cache import invalidate_info_cache
+
+    invalidate_info_cache(request)
     if verified_cert_cid is not None and body.migration_cert is not None:
         ws_hub = getattr(request.app.state, "ws_hub", None)
         if ws_hub is not None and hasattr(ws_hub, "broadcast_all"):
