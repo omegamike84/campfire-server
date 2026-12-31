@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import base64
 import os
+import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
@@ -13,8 +15,9 @@ import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from sqlalchemy import select
+from starlette.websockets import WebSocketDisconnect
 
-from campfire_server.db import User
+from campfire_server.db import BotToken, User, UserIdentityKey
 from campfire_server.pqc import (
     ARGON2_SALT_LEN,
     aead_encrypt,
@@ -25,7 +28,8 @@ from campfire_server.pqc import (
     sig_sign,
 )
 from campfire_server.routers import auth as auth_router
-from campfire_server.scale import PostgresRateLimiter
+from campfire_server.routers import ws as ws_router
+from campfire_server.scale import InMemoryBus, InMemoryWsFanout, PostgresRateLimiter
 from campfire_server.security.rate_limit import (
     SlidingWindowRateLimiter,
     acheck_not_limited,
@@ -34,12 +38,18 @@ from campfire_server.security.rate_limit import (
     is_security_bucket,
 )
 from campfire_server.security.tokens import (
+    BOT_TOKEN_PREFIX,
     DEFAULT_KDF_PARAMS,
     DEVICE_SELF_SIG_DOMAIN,
     build_device_self_sig_message,
+    hash_opaque_token,
 )
+from campfire_server.ws_hub import AppWsHub
 from tests.test_phase2_mfa_and_reset import _build_env
-from tests.test_phase16_scale_pq_and_workers import _make_sqlite_async_factory
+from tests.test_phase16_scale_pq_and_workers import (
+    _DummyWebSocket,
+    _make_sqlite_async_factory,
+)
 
 
 def _b64(raw: bytes) -> str:
@@ -321,3 +331,192 @@ def test_banned_and_inactive_login_uniform_401_and_challenge_dummy() -> None:
             assert auth_router._LOGIN_USER_MAX_CONCURRENT_ARGON2 == 2
     finally:
         db.dispose()
+
+
+def _assert_ws_rejected_preauth(client: TestClient) -> None:
+    with pytest.raises(WebSocketDisconnect), client.websocket_connect("/api/v1/ws") as ws:
+        ws.receive_json()
+
+
+def test_ws_preauth_connect_rate_limit_and_failed_auth_penalty() -> None:
+    db, _settings, app = _build_env()
+    try:
+        with TestClient(app) as client:
+            # 1. Hitting WS_PREAUTH_FAILED_LIMIT invalid auth attempts blocks pre-accept.
+            for _ in range(ws_router.WS_PREAUTH_FAILED_LIMIT):
+                with client.websocket_connect("/api/v1/ws") as ws:
+                    ws.send_json({"type": "auth", "token": "not-a-valid-token"})
+                    with pytest.raises(WebSocketDisconnect) as exc_info:
+                        ws.receive_json()
+                    assert exc_info.value.code == ws_router.WS_CLOSE_UNAUTHORIZED
+            _assert_ws_rejected_preauth(client)
+
+            # 2. Reset limiters and verify WS_PREAUTH_CONNECT_LIMIT rejects pre-accept.
+            app.state.rate_limiter = SlidingWindowRateLimiter()
+            app.state.security_rate_limiter = SlidingWindowRateLimiter()
+            for _ in range(ws_router.WS_PREAUTH_CONNECT_LIMIT):
+                req_ip = _fake_conn(app.state, "testclient")
+                asyncio.run(
+                    arecord_rate_limit_hit(req_ip, "ws_auth_connect", window_seconds=60)
+                )
+            _assert_ws_rejected_preauth(client)
+    finally:
+        db.dispose()
+
+
+def test_ws_preauth_concurrent_cap_rejects_excess_and_releases() -> None:
+    db, _settings, app = _build_env()
+    try:
+        with TestClient(app) as client:
+            app.state.ws_preauth_inflight = {"testclient": ws_router.WS_MAX_PREAUTH_PER_IP}
+            _assert_ws_rejected_preauth(client)
+
+            # Clear synthetic saturation and verify normal failed auth releases counter cleanly.
+            app.state.ws_preauth_inflight = {}
+            with client.websocket_connect("/api/v1/ws") as ws:
+                ws.send_json({"type": "auth", "token": "bad-token"})
+                with pytest.raises(WebSocketDisconnect) as exc_info:
+                    ws.receive_json()
+                assert exc_info.value.code == ws_router.WS_CLOSE_UNAUTHORIZED
+            assert app.state.ws_preauth_inflight == {}
+    finally:
+        db.dispose()
+
+
+async def test_bot_ws_session_ttl_capped_at_24h() -> None:
+    db, _settings, app = _build_env()
+    try:
+        bot_id = uuid4()
+        bot_dev_id = uuid4()
+        tok_no_exp = f"{BOT_TOKEN_PREFIX}noexp_{os.urandom(16).hex()}"
+        tok_long_exp = f"{BOT_TOKEN_PREFIX}long_{os.urandom(16).hex()}"
+        ik = sig_keygen()
+        dk = kem_keygen()
+        self_sig = sig_sign(
+            ik.private_key,
+            build_device_self_sig_message(bot_dev_id, ik.public_key, dk.public_key),
+            domain_prefix=DEVICE_SELF_SIG_DOMAIN,
+        )
+        with db.sync_session() as s:
+            s.add(
+                User(
+                    id=bot_id,
+                    username="capbot",
+                    home_domain="campfire.test",
+                    auth_salt=os.urandom(16),
+                    password_hash="!",
+                    recovery_salt=os.urandom(16),
+                    recovery_auth_hash="!",
+                    display_name="Cap Bot",
+                    role="member",
+                    status="active",
+                    is_bot=True,
+                    is_banned=False,
+                )
+            )
+            s.add(
+                UserIdentityKey(
+                    id=uuid4(),
+                    user_id=bot_id,
+                    device_id=bot_dev_id,
+                    device_label_ciphertext=os.urandom(32),
+                    ik_sig_pub=ik.public_key,
+                    dk_kem_pub=dk.public_key,
+                    device_self_sig=self_sig,
+                    fingerprint_sha384="0" * 96,
+                )
+            )
+            s.flush()
+            s.add(
+                BotToken(
+                    id=uuid4(),
+                    bot_user_id=bot_id,
+                    device_id=bot_dev_id,
+                    token_prefix=tok_no_exp[:12],
+                    token_hash=hash_opaque_token(tok_no_exp),
+                    label="no-exp",
+                    scopes_json=[],
+                    expires_at=None,
+                )
+            )
+            s.add(
+                BotToken(
+                    id=uuid4(),
+                    bot_user_id=bot_id,
+                    device_id=bot_dev_id,
+                    token_prefix=tok_long_exp[:12],
+                    token_hash=hash_opaque_token(tok_long_exp),
+                    label="long-exp",
+                    scopes_json=[],
+                    expires_at=datetime.now(UTC) + timedelta(days=365),
+                )
+            )
+            s.commit()
+
+        before = time.time()
+        res_no_exp = await ws_router._authenticate_token(app, tok_no_exp)
+        res_long = await ws_router._authenticate_token(app, tok_long_exp)
+        after = time.time()
+        assert res_no_exp is not None
+        assert res_long is not None
+        assert res_no_exp[3] <= after + 24 * 3600 + 5
+        assert res_no_exp[3] >= before + 24 * 3600 - 5
+        assert res_long[3] <= after + 24 * 3600 + 5
+    finally:
+        db.dispose()
+
+
+async def test_ws_hub_cross_worker_bot_and_guest_revocation_fanout() -> None:
+    bus = InMemoryBus()
+    hub1 = AppWsHub(fanout_backend=InMemoryWsFanout(worker_id="w1", bus=bus))
+    hub2 = AppWsHub(fanout_backend=InMemoryWsFanout(worker_id="w2", bus=bus))
+    await hub1.start_fanout()
+    await hub2.start_fanout()
+    try:
+        ch_a = str(uuid4())
+        ch_b = str(uuid4())
+        bot_id = str(uuid4())
+        guest_id = str(uuid4())
+        bot_dev = str(uuid4())
+        guest_dev = str(uuid4())
+
+        bot_ws = _DummyWebSocket()
+        guest_ws = _DummyWebSocket()
+        hub2.set_bot_channels(bot_id, {ch_a, ch_b})
+        hub2.register(bot_ws, bot_id, bot_dev, "j-bot", is_bot=True)
+        hub2.set_guest_channels(guest_id, "peer.example", {ch_a, ch_b})
+        hub2.register(
+            guest_ws,
+            guest_id,
+            guest_dev,
+            "j-guest",
+            is_guest=True,
+            home_domain="peer.example",
+        )
+
+        # Revoke single bot channel from worker 1 -> takes effect on worker 2.
+        await hub1.arevoke_bot_channel(bot_id, ch_a)
+        assert ch_a not in hub2._bot_channel_grants.get(bot_id, set())
+        assert ch_b in hub2._bot_channel_grants.get(bot_id, set())
+
+        # Clear all bot channels from worker 1.
+        await hub1.aclear_bot_channels(bot_id)
+        assert bot_id not in hub2._bot_channel_grants
+
+        # Revoke single guest channel from worker 1.
+        await hub1.arevoke_guest_channel(guest_id, ch_a)
+        assert not hub2.has_guest_channel_grant(guest_id, ch_a)
+        assert hub2.has_guest_channel_grant(guest_id, ch_b)
+
+        # Disconnect all domain guests from worker 1 -> closes guest socket on worker 2.
+        await hub1.disconnect_domain_guests("peer.example", code=4403, reason="peer_suspended")
+        assert not hub2.has_guest_channel_grant(guest_id, ch_b)
+        assert guest_ws.closed_args == (4403, "peer_suspended")
+
+        # aclear_guest_channels clears grants across workers cleanly.
+        hub2.set_guest_channels(guest_id, "peer2.example", {ch_a})
+        await hub1.aclear_guest_channels(guest_id)
+        assert not hub2.has_guest_channel_grant(guest_id, ch_a)
+    finally:
+        await hub1.stop_fanout()
+        await hub2.stop_fanout()

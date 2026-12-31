@@ -1575,7 +1575,10 @@ async def execute_guest_eviction_post_commit(
                 if leave_result.cowatch_updated is not None:
                     cowatch_updates_by_channel[ch_id] = leave_result.cowatch_updated
             if ws_hub is not None and not disconnect_users and disconnect_domain is None:
-                ws_hub.revoke_guest_channel(uid, ch_id)
+                if hasattr(ws_hub, "arevoke_guest_channel"):
+                    await ws_hub.arevoke_guest_channel(uid, ch_id)
+                else:
+                    ws_hub.revoke_guest_channel(uid, ch_id)
 
     if ws_hub is not None:
         if disconnect_domain is not None:
@@ -1586,7 +1589,10 @@ async def execute_guest_eviction_post_commit(
             )
         if disconnect_users:
             for uid in plan.revoked_user_ids:
-                ws_hub.clear_guest_channels(uid)
+                if hasattr(ws_hub, "aclear_guest_channels"):
+                    await ws_hub.aclear_guest_channels(uid)
+                else:
+                    ws_hub.clear_guest_channels(uid)
                 await ws_hub.disconnect_user(uid, code=4403, reason=reason)
         for ch_id, current_epoch in plan.affected_channels:
             if peer_suspended_event_domain is not None:

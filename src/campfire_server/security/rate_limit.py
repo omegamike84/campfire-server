@@ -20,7 +20,13 @@ from starlette.requests import HTTPConnection
 logger = logging.getLogger("campfire_server.security.rate_limit")
 
 _EVICT_MIN_INTERVAL_SECONDS = 5.0
+_CRITICAL_SECURITY_BUCKET_PREFIXES = ("auth_mfa_", "auth_smtp_reset_")
 _SECURITY_BUCKET_PREFIXES = ("auth_", "ws_auth_")
+
+
+def is_critical_security_bucket(bucket: str) -> bool:
+    """Return ``True`` for MFA/reset lockout buckets isolated from even auth_login churn."""
+    return bucket.startswith(_CRITICAL_SECURITY_BUCKET_PREFIXES)
 
 
 def is_security_bucket(bucket: str) -> bool:
@@ -36,6 +42,7 @@ class SlidingWindowRateLimiter:
         *,
         max_keys: int = 16_384,
         security_limiter: SlidingWindowRateLimiter | None = None,
+        auth_limiter: SlidingWindowRateLimiter | None = None,
         _create_security_limiter: bool = True,
     ) -> None:
         self._lock = Lock()
@@ -55,15 +62,26 @@ class SlidingWindowRateLimiter:
             )
         else:
             self.security_limiter = None
+        if auth_limiter is not None:
+            self.auth_limiter: SlidingWindowRateLimiter | None = auth_limiter
+        elif _create_security_limiter:
+            self.auth_limiter = SlidingWindowRateLimiter(
+                max_keys=min(max_keys, 8_192),
+                _create_security_limiter=False,
+            )
+        else:
+            self.auth_limiter = None
 
     def reset(self) -> None:
-        """Clear all tracked rate-limit buckets (and paired security limiter, if any)."""
+        """Clear all tracked rate-limit buckets (and paired security/auth limiters, if any)."""
         with self._lock:
             self._buckets.clear()
             self._weighted_buckets.clear()
             self._last_evict_monotonic = 0.0
         if self.security_limiter is not None:
             self.security_limiter.reset()
+        if self.auth_limiter is not None:
+            self.auth_limiter.reset()
 
     def _evict_stale(self, now: float) -> None:
         stale_keys = [
@@ -267,9 +285,33 @@ def _build_rate_limit_key(
     return f"{bucket}:{ip}" if extra_key is None else f"{bucket}:{ip}:{extra_key}"
 
 
+_DEFAULT_AUTH_LIMITER: SlidingWindowRateLimiter = (
+    _DEFAULT_LIMITER.auth_limiter
+    if _DEFAULT_LIMITER.auth_limiter is not None
+    else SlidingWindowRateLimiter(max_keys=8_192, _create_security_limiter=False)
+)
+
+
+def get_auth_rate_limiter(request: HTTPConnection) -> SlidingWindowRateLimiter:
+    """Return the isolated auth/ws_auth limiter (separate from general/S2S & MFA lockouts)."""
+    base: SlidingWindowRateLimiter = getattr(
+        request.app.state, "rate_limiter", _DEFAULT_LIMITER
+    )
+    explicit: SlidingWindowRateLimiter | None = getattr(
+        request.app.state, "auth_rate_limiter", None
+    )
+    if explicit is not None:
+        return explicit
+    if base.auth_limiter is not None:
+        return base.auth_limiter
+    return _DEFAULT_AUTH_LIMITER
+
+
 def _get_local_limiter(request: HTTPConnection, bucket: str) -> SlidingWindowRateLimiter:
-    if is_security_bucket(bucket):
+    if is_critical_security_bucket(bucket):
         return get_security_rate_limiter(request)
+    if is_security_bucket(bucket):
+        return get_auth_rate_limiter(request)
     return getattr(request.app.state, "rate_limiter", _DEFAULT_LIMITER)
 
 
@@ -429,3 +471,4 @@ def reset_rate_limits(limiter: SlidingWindowRateLimiter | None = None) -> None:
     target.reset()
     if limiter is None:
         _DEFAULT_SECURITY_LIMITER.reset()
+        _DEFAULT_AUTH_LIMITER.reset()

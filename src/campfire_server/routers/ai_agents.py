@@ -1174,7 +1174,10 @@ async def delete_ai_agent(
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
     room_state = getattr(request.app.state, "room_state", None)
     if ws_hub is not None:
-        ws_hub.clear_bot_channels(bot_id)
+        if hasattr(ws_hub, "aclear_bot_channels"):
+            await ws_hub.aclear_bot_channels(bot_id)
+        else:
+            ws_hub.clear_bot_channels(bot_id)
         await ws_hub.disconnect_user(bot_id, code=4401, reason="ai_agent_deleted")
         for ch, target_members, bot_names, ai_badges, bridges in channel_broadcasts:
             ch_public = _channel_to_public(

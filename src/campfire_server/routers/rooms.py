@@ -1792,9 +1792,15 @@ async def kick_member(
     invalidate_auth_cache(request, user_id=target_id)
     if target_is_guest:
         if payload.ban:
-            ws_hub.clear_guest_channels(target_id)
+            if hasattr(ws_hub, "aclear_guest_channels"):
+                await ws_hub.aclear_guest_channels(target_id)
+            else:
+                ws_hub.clear_guest_channels(target_id)
         else:
-            ws_hub.revoke_guest_channel(target_id, ch_id)
+            if hasattr(ws_hub, "arevoke_guest_channel"):
+                await ws_hub.arevoke_guest_channel(target_id, ch_id)
+            else:
+                ws_hub.revoke_guest_channel(target_id, ch_id)
     elif ch_is_private:
         ws_hub.clear_channel_subscription(target_id, ch_id)
     await ws_hub.disconnect_user(

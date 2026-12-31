@@ -902,7 +902,10 @@ async def ban_user(
     invalidate_auth_cache(request, user_id=target_id)
     if ws_hub is not None:
         if target_is_guest:
-            ws_hub.clear_guest_channels(target_id)
+            if hasattr(ws_hub, "aclear_guest_channels"):
+                await ws_hub.aclear_guest_channels(target_id)
+            else:
+                ws_hub.clear_guest_channels(target_id)
         await ws_hub.disconnect_user(target_id, code=4403, reason="banned")
         await ws_hub.broadcast_all(
             "member_updated",

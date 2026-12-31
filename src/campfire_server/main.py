@@ -571,7 +571,10 @@ async def reap_expired_guest_grants(
     if ws_hub is not None:
         for uid in plan.revoked_user_ids:
             if uid not in users_with_remaining_grants:
-                ws_hub.clear_guest_channels(uid)
+                if hasattr(ws_hub, "aclear_guest_channels"):
+                    await ws_hub.aclear_guest_channels(uid)
+                else:
+                    ws_hub.clear_guest_channels(uid)
     return {
         "grants_expired": expired_count,
         "channels_affected": len(plan.affected_channels),

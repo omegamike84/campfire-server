@@ -820,7 +820,10 @@ async def delete_bot_bridge(
     room_state = getattr(request.app.state, "room_state", None)
     if ws_hub is not None:
         for ch_id in granted_channel_ids:
-            ws_hub.revoke_bot_channel(bot.id, ch_id)
+            if hasattr(ws_hub, "arevoke_bot_channel"):
+                await ws_hub.arevoke_bot_channel(bot.id, ch_id)
+            else:
+                ws_hub.revoke_bot_channel(bot.id, ch_id)
         for ch, target_members, bot_names, ai_badges, bridges in channel_broadcasts:
             ch_public = _channel_to_public(
                 ch,
@@ -1185,7 +1188,10 @@ async def revoke_bot_channel(
 
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
     if ws_hub is not None:
-        ws_hub.revoke_bot_channel(bot_id, channel_id)
+        if hasattr(ws_hub, "arevoke_bot_channel"):
+            await ws_hub.arevoke_bot_channel(bot_id, channel_id)
+        else:
+            ws_hub.revoke_bot_channel(bot_id, channel_id)
         await ws_hub.broadcast_channel(
             channel_id,
             target_members,
@@ -1329,7 +1335,10 @@ async def delete_bot(
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
     room_state = getattr(request.app.state, "room_state", None)
     if ws_hub is not None:
-        ws_hub.clear_bot_channels(bot_id)
+        if hasattr(ws_hub, "aclear_bot_channels"):
+            await ws_hub.aclear_bot_channels(bot_id)
+        else:
+            ws_hub.clear_bot_channels(bot_id)
         await ws_hub.disconnect_user(bot_id, code=4401, reason="bot_deleted")
         for ch, target_members, bot_names, ai_badges, bridges in channel_broadcasts:
             ch_public = _channel_to_public(

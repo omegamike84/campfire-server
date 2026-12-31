@@ -177,6 +177,21 @@ class AppWsHub:
                 reason=str(event.get("reason", "device_revoked")),
                 _from_fanout=True,
             )
+        elif op == "revoke_bot_channel":
+            self.revoke_bot_channel(event["user_id"], event["channel_id"])
+        elif op == "clear_bot_channels":
+            self.clear_bot_channels(event["user_id"])
+        elif op == "revoke_guest_channel":
+            self.revoke_guest_channel(event["user_id"], event["channel_id"])
+        elif op == "clear_guest_channels":
+            self.clear_guest_channels(event["user_id"])
+        elif op == "disconnect_domain_guests":
+            await self.disconnect_domain_guests(
+                event["domain"],
+                code=int(event.get("code", 4403)),
+                reason=str(event.get("reason", "peer_suspended")),
+                _from_fanout=True,
+            )
 
     def set_activity_cleared_callback(
         self,
@@ -277,6 +292,58 @@ class AppWsHub:
         gkey = _norm_id(guest_user_id)
         self._guest_channel_grants.pop(gkey, None)
         self._guest_users.pop(gkey, None)
+
+    async def arevoke_bot_channel(
+        self,
+        bot_user_id: str | UUID,
+        channel_id: str | UUID,
+        *,
+        _from_fanout: bool = False,
+    ) -> None:
+        """Revoke a bot's WS channel grant locally and fan out to sibling workers."""
+        bkey = _norm_id(bot_user_id)
+        ckey = _norm_id(channel_id)
+        self.revoke_bot_channel(bkey, ckey)
+        if not _from_fanout and self._fanout_backend is not None:
+            await self._publish_fanout("revoke_bot_channel", user_id=bkey, channel_id=ckey)
+
+    async def aclear_bot_channels(
+        self,
+        bot_user_id: str | UUID,
+        *,
+        _from_fanout: bool = False,
+    ) -> None:
+        """Clear all cached WS channel grants for a bot locally and across workers."""
+        bkey = _norm_id(bot_user_id)
+        self.clear_bot_channels(bkey)
+        if not _from_fanout and self._fanout_backend is not None:
+            await self._publish_fanout("clear_bot_channels", user_id=bkey)
+
+    async def arevoke_guest_channel(
+        self,
+        guest_user_id: str | UUID,
+        channel_id: str | UUID,
+        *,
+        _from_fanout: bool = False,
+    ) -> None:
+        """Revoke a guest's WS channel grant locally and fan out to sibling workers."""
+        gkey = _norm_id(guest_user_id)
+        ckey = _norm_id(channel_id)
+        self.revoke_guest_channel(gkey, ckey)
+        if not _from_fanout and self._fanout_backend is not None:
+            await self._publish_fanout("revoke_guest_channel", user_id=gkey, channel_id=ckey)
+
+    async def aclear_guest_channels(
+        self,
+        guest_user_id: str | UUID,
+        *,
+        _from_fanout: bool = False,
+    ) -> None:
+        """Clear all cached WS channel grants for a guest locally and across workers."""
+        gkey = _norm_id(guest_user_id)
+        self.clear_guest_channels(gkey)
+        if not _from_fanout and self._fanout_backend is not None:
+            await self._publish_fanout("clear_guest_channels", user_id=gkey)
 
     def _remove_conn_channel(self, conn: WsConnection) -> None:
         old_ch = self._conn_channel.pop(conn, None)
@@ -902,16 +969,35 @@ class AppWsHub:
         *,
         code: int = 4403,
         reason: str = "peer_suspended",
+        _from_fanout: bool = False,
     ) -> int:
         """Disconnect all active WebSocket connections belonging to guests from ``domain``."""
         norm_domain = domain.strip().lower()
+        if not _from_fanout and self._fanout_backend is not None:
+            await self._publish_fanout(
+                "disconnect_domain_guests",
+                domain=norm_domain,
+                code=code,
+                reason=reason,
+            )
         target_users = [
             ukey for ukey, dom in list(self._guest_users.items()) if dom == norm_domain
         ]
         closed = 0
         for ukey in target_users:
             self.clear_guest_channels(ukey)
-            closed += await self.disconnect_user(ukey, code=code, reason=reason)
+            if (
+                self._fanout_backend is None
+                or type(self).disconnect_user is not AppWsHub.disconnect_user
+            ):
+                closed += await self.disconnect_user(ukey, code=code, reason=reason)
+            else:
+                closed += await self.disconnect_user(
+                    ukey,
+                    code=code,
+                    reason=reason,
+                    _from_fanout=True,
+                )
         return closed
 
     async def disconnect_device(

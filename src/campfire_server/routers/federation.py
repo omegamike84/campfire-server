@@ -3194,7 +3194,10 @@ async def guest_leave_channel(
     invalidate_auth_cache(request, user_id=guest_uid)
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
     if ws_hub is not None:
-        ws_hub.revoke_guest_channel(guest_uid, ch_id)
+        if hasattr(ws_hub, "arevoke_guest_channel"):
+            await ws_hub.arevoke_guest_channel(guest_uid, ch_id)
+        else:
+            ws_hub.revoke_guest_channel(guest_uid, ch_id)
         if had_grant:
             await ws_hub.broadcast_channel(
                 ch_id,
