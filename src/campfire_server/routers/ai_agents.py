@@ -110,6 +110,9 @@ _DEFAULT_PROBE_URLS: dict[str, str] = {
 _MAX_API_KEY_CHARS = 4096
 _MAX_SOUL_MD_BYTES = 65_536
 _MAX_MEMORY_RESPONSE_BYTES = 16_384
+_MAX_MODELS_RESPONSE_BYTES = 4 * 1024 * 1024
+_MAX_RETURNED_MODELS = 500
+_COMPANION_SEEN_TTL_SECONDS = 120.0
 _HANDSHAKE_TIMEOUT_SECONDS = 8.0
 _BEARER_RE = re.compile(r"(Bearer\s+)[A-Za-z0-9._\-+/=]+", re.IGNORECASE)
 _API_KEY_HEADER_RE = re.compile(
@@ -150,6 +153,7 @@ class AiAgentAdminPublic(BaseModel):
     usage_day: str | None = None
     usage_month: str | None = None
     granted_channel_ids: list[UUID] = Field(default_factory=list)
+    companion_connected: bool = False
     updated_at: datetime
 
 
@@ -257,6 +261,31 @@ class AiHandshakeResponse(BaseModel):
     provider_kind: AiProviderKind
     provider_type: AiProviderType
     model_name: str
+    latency_ms: float
+    error: str | None = None
+
+
+class AiCompanionStatusResponse(BaseModel):
+    ai_agents_enabled: bool
+    configured_agent_count: int
+    connected_companion_count: int
+    companion_detected: bool
+    connected_bot_ids: list[UUID] = Field(default_factory=list)
+
+
+class ListAiProviderModelsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    provider_kind: AiProviderKind
+    endpoint_url: str | None = Field(default=None, max_length=512)
+    allow_local_endpoint: bool = False
+    api_key: str | None = Field(default=None, max_length=_MAX_API_KEY_CHARS)
+
+
+class ListAiProviderModelsResponse(BaseModel):
+    ok: bool
+    provider_kind: AiProviderKind
+    models: list[str] = Field(default_factory=list)
     latency_ms: float
     error: str | None = None
 
@@ -613,10 +642,96 @@ async def _validate_endpoint_and_resolve_or_400(
         ) from exc
 
 
+def _record_companion_seen(app: object, bot_user_id: UUID) -> None:
+    state = getattr(app, "state", None)
+    if state is None:
+        return
+    last_seen: dict[str, float] | None = getattr(state, "ai_companion_last_seen", None)
+    now_mono = time.monotonic()
+    if last_seen is None:
+        last_seen = {}
+        state.ai_companion_last_seen = last_seen
+    elif len(last_seen) > 1024:
+        cutoff = now_mono - _COMPANION_SEEN_TTL_SECONDS
+        for key, ts in list(last_seen.items()):
+            if ts < cutoff:
+                last_seen.pop(key, None)
+    last_seen[str(bot_user_id).lower()] = now_mono
+
+
+def _clear_companion_seen(app: object, bot_user_id: UUID) -> None:
+    state = getattr(app, "state", None)
+    if state is None:
+        return
+    last_seen: dict[str, float] | None = getattr(state, "ai_companion_last_seen", None)
+    if last_seen is not None:
+        last_seen.pop(str(bot_user_id).lower(), None)
+
+
+def _is_companion_bot_connected(
+    app: object,
+    bot_user_id: UUID,
+    *,
+    ai_agents_enabled: bool,
+) -> bool:
+    if not ai_agents_enabled:
+        return False
+    state = getattr(app, "state", None)
+    if state is None:
+        return False
+    ws_hub: AppWsHub | None = getattr(state, "ws_hub", None)
+    if ws_hub is not None and ws_hub.connection_count(bot_user_id) > 0:
+        return True
+    last_seen: dict[str, float] | None = getattr(state, "ai_companion_last_seen", None)
+    if last_seen is not None:
+        ts = last_seen.get(str(bot_user_id).lower())
+        if ts is not None and (time.monotonic() - ts) <= _COMPANION_SEEN_TTL_SECONDS:
+            return True
+    return False
+
+
+def _extract_provider_models(data: Any, provider_kind: str) -> list[str]:
+    """Extract normalized model identifiers from OpenAI/OpenRouter/Anthropic/Ollama/Gemini."""
+    items: list[Any]
+    if isinstance(data, dict):
+        if isinstance(data.get("data"), list):
+            items = data["data"]
+        elif isinstance(data.get("models"), list):
+            items = data["models"]
+        else:
+            items = []
+    elif isinstance(data, list):
+        items = data
+    else:
+        items = []
+
+    found: set[str] = set()
+    for item in items:
+        raw_id: Any = None
+        if isinstance(item, str):
+            raw_id = item
+        elif isinstance(item, dict):
+            if "data" in data if isinstance(data, dict) else False:
+                raw_id = item.get("id") or item.get("name") or item.get("model")
+            else:
+                raw_id = item.get("name") or item.get("model") or item.get("id")
+        if not isinstance(raw_id, str):
+            continue
+        cleaned = raw_id.strip()
+        if provider_kind == "gemini" and cleaned.startswith("models/"):
+            cleaned = cleaned[len("models/") :].strip()
+        if not cleaned or len(cleaned) > 128:
+            continue
+        found.add(cleaned)
+    return sorted(found)[:_MAX_RETURNED_MODELS]
+
+
 def _agent_to_admin_public(
     user: User,
     ai_cfg: AiAgentConfig,
     granted_channel_ids: list[UUID],
+    *,
+    companion_connected: bool = False,
 ) -> AiAgentAdminPublic:
     used_today, used_month, today, month = _effective_usage(ai_cfg)
     return AiAgentAdminPublic(
@@ -644,6 +759,7 @@ def _agent_to_admin_public(
         usage_day=ai_cfg.usage_day or today,
         usage_month=ai_cfg.usage_month or month,
         granted_channel_ids=granted_channel_ids,
+        companion_connected=companion_connected,
         updated_at=ai_cfg.updated_at,
     )
 
@@ -687,10 +803,13 @@ def _require_bot_caller(auth: AuthContext) -> None:
 
 @router.get("/admin/ai-agents", response_model=list[AiAgentAdminPublic])
 async def list_ai_agents(
+    request: Request,
     _auth: AuthContext = Depends(require_role("owner", "admin")),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> list[AiAgentAdminPublic]:
     """List configured AI agents without ever returning plaintext API keys or SOUL.md."""
+    settings_row = await db.get(ServerSettings, 1)
+    ai_enabled = bool(settings_row is not None and settings_row.ai_agents_enabled)
     rows = (
         await db.execute(
             select(User, AiAgentConfig)
@@ -715,9 +834,215 @@ async def list_ai_agents(
         grants_by_bot.setdefault(buid, []).append(cid)
 
     return [
-        _agent_to_admin_public(user, ai_cfg, grants_by_bot.get(user.id, []))
+        _agent_to_admin_public(
+            user,
+            ai_cfg,
+            grants_by_bot.get(user.id, []),
+            companion_connected=_is_companion_bot_connected(
+                request.app,
+                user.id,
+                ai_agents_enabled=ai_enabled,
+            ),
+        )
         for user, ai_cfg in rows
     ]
+
+
+@router.get("/admin/ai-agents/status", response_model=AiCompanionStatusResponse)
+async def get_ai_companion_status(
+    request: Request,
+    _auth: AuthContext = Depends(require_role("owner", "admin")),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> AiCompanionStatusResponse:
+    """Report whether AI agents are enabled and whether any companion sidecar is connected."""
+    settings_row = await db.get(ServerSettings, 1)
+    ai_enabled = bool(settings_row is not None and settings_row.ai_agents_enabled)
+    bot_ids = list(
+        (
+            await db.execute(
+                select(User.id)
+                .join(AiAgentConfig, AiAgentConfig.bot_user_id == User.id)
+                .where(User.is_bot.is_(True), User.status != "deleted")
+                .order_by(User.created_at.asc())
+            )
+        ).scalars().all()
+    )
+    connected = [
+        buid
+        for buid in bot_ids
+        if _is_companion_bot_connected(
+            request.app,
+            buid,
+            ai_agents_enabled=ai_enabled,
+        )
+    ]
+    return AiCompanionStatusResponse(
+        ai_agents_enabled=ai_enabled,
+        configured_agent_count=len(bot_ids),
+        connected_companion_count=len(connected),
+        companion_detected=len(connected) > 0,
+        connected_bot_ids=connected,
+    )
+
+
+@router.post("/admin/ai-agents/models", response_model=ListAiProviderModelsResponse)
+async def list_ai_provider_models(
+    payload: ListAiProviderModelsRequest,
+    request: Request,
+    auth: AuthContext = Depends(require_role("owner", "admin")),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> ListAiProviderModelsResponse:
+    """Fetch available model IDs from a provider endpoint using SSRF-pinned async HTTP."""
+    await _require_ai_agents_enabled(db)
+    await acheck_rate_limit(
+        request,
+        "admin_ai_agent_models",
+        limit=20,
+        window_seconds=60,
+        extra_key=str(auth.user.id),
+    )
+
+    cfg: Settings = request.app.state.settings
+    explicit_url = (
+        payload.endpoint_url.strip()
+        if payload.endpoint_url is not None and payload.endpoint_url.strip()
+        else None
+    )
+    raw_target_url = explicit_url or _DEFAULT_PROBE_URLS.get(payload.provider_kind)
+    validated_url: str | None = None
+    resolved_ips: tuple[str, ...] = ()
+    if raw_target_url is not None:
+        validated_url, resolved_ips = await _validate_endpoint_and_resolve_or_400(
+            raw_target_url,
+            provider_kind=payload.provider_kind,
+            allow_local_endpoint=payload.allow_local_endpoint,
+            cfg=cfg,
+        )
+
+    probe_url = (
+        _normalize_probe_url(validated_url, payload.provider_kind)
+        if validated_url is not None
+        else None
+    )
+    api_key = (
+        payload.api_key.strip()
+        if payload.api_key is not None and payload.api_key.strip()
+        else None
+    )
+    provider_kind = payload.provider_kind
+    await db.close()
+
+    started = time.monotonic()
+    probe_hook = getattr(request.app.state, "ai_models_probe", None)
+    if probe_hook is not None:
+        try:
+            result = await probe_hook(
+                provider_kind=provider_kind,
+                endpoint_url=probe_url,
+                api_key=api_key,
+                allow_local_endpoint=payload.allow_local_endpoint,
+            )
+            elapsed_ms = round((time.monotonic() - started) * 1000.0, 2)
+            ok = bool(result.get("ok")) if isinstance(result, dict) else bool(result)
+            raw_models = result.get("models") if isinstance(result, dict) else []
+            models = (
+                _extract_provider_models(raw_models, provider_kind)
+                if ok and isinstance(raw_models, list)
+                else []
+            )
+            raw_error = result.get("error") if isinstance(result, dict) else None
+            error = _scrub_secret(str(raw_error), api_key) if raw_error else None
+            latency = (
+                float(result["latency_ms"])
+                if isinstance(result, dict) and result.get("latency_ms") is not None
+                else elapsed_ms
+            )
+            return ListAiProviderModelsResponse(
+                ok=ok,
+                provider_kind=provider_kind,
+                models=models,
+                latency_ms=latency,
+                error=error,
+            )
+        except Exception as exc:
+            elapsed_ms = round((time.monotonic() - started) * 1000.0, 2)
+            return ListAiProviderModelsResponse(
+                ok=False,
+                provider_kind=provider_kind,
+                latency_ms=elapsed_ms,
+                error=_scrub_secret(f"{type(exc).__name__}: {exc}", api_key),
+            )
+
+    if probe_url is None:
+        elapsed_ms = round((time.monotonic() - started) * 1000.0, 2)
+        return ListAiProviderModelsResponse(
+            ok=False,
+            provider_kind=provider_kind,
+            latency_ms=elapsed_ms,
+            error="Enter an endpoint URL for this provider",
+        )
+
+    headers: dict[str, str] = {}
+    if api_key:
+        if provider_kind == "anthropic":
+            headers["x-api-key"] = api_key
+            headers["anthropic-version"] = "2023-06-01"
+        elif provider_kind == "gemini":
+            headers["x-goog-api-key"] = api_key
+        else:
+            headers["Authorization"] = f"Bearer {api_key}"
+
+    expected_host = urlsplit(probe_url).hostname or ""
+    transport = _PinnedAsyncTransport(expected_host, resolved_ips)
+    try:
+        async with (
+            asyncio.timeout(_HANDSHAKE_TIMEOUT_SECONDS),
+            httpx.AsyncClient(
+                timeout=_HANDSHAKE_TIMEOUT_SECONDS,
+                follow_redirects=False,
+                transport=transport,
+                trust_env=False,
+            ) as client,
+            client.stream("GET", probe_url, headers=headers) as resp,
+        ):
+            status_code = resp.status_code
+            raw_bytes = bytearray()
+            async for chunk in resp.aiter_bytes(chunk_size=16 * 1024):
+                remaining = _MAX_MODELS_RESPONSE_BYTES - len(raw_bytes)
+                if remaining <= 0:
+                    break
+                raw_bytes.extend(chunk[:remaining])
+        elapsed_ms = round((time.monotonic() - started) * 1000.0, 2)
+        if not (200 <= status_code < 300):
+            return ListAiProviderModelsResponse(
+                ok=False,
+                provider_kind=provider_kind,
+                latency_ms=elapsed_ms,
+                error=f"Provider returned HTTP {status_code}",
+            )
+        try:
+            parsed = json.loads(raw_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return ListAiProviderModelsResponse(
+                ok=False,
+                provider_kind=provider_kind,
+                latency_ms=elapsed_ms,
+                error="Provider returned invalid JSON for model list",
+            )
+        return ListAiProviderModelsResponse(
+            ok=True,
+            provider_kind=provider_kind,
+            models=_extract_provider_models(parsed, provider_kind),
+            latency_ms=elapsed_ms,
+        )
+    except (httpx.HTTPError, TimeoutError) as exc:
+        elapsed_ms = round((time.monotonic() - started) * 1000.0, 2)
+        return ListAiProviderModelsResponse(
+            ok=False,
+            provider_kind=provider_kind,
+            latency_ms=elapsed_ms,
+            error=_scrub_secret(f"Model lookup failed: {type(exc).__name__}", api_key),
+        )
 
 
 @router.post(
@@ -1226,6 +1551,7 @@ async def delete_ai_agent(
                 "channel_updated",
                 {"channel": ch_public.model_dump(mode="json")},
             )
+    _clear_companion_seen(request.app, bot_id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -1433,6 +1759,7 @@ async def get_my_ai_config(
                 detail=f"Configured AI endpoint no longer permitted: {exc}",
             ) from exc
     used_today, used_month, today, month = _effective_usage(ai_cfg)
+    _record_companion_seen(request.app, auth.user.id)
     budget_exceeded = (
         used_today >= ai_cfg.daily_token_cap or used_month >= ai_cfg.monthly_token_cap
     )

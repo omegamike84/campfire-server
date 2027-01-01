@@ -45,6 +45,7 @@ from campfire_server.pqc import (
     sig_sign,
 )
 from campfire_server.routers.ai_agents import (
+    _extract_provider_models,
     _normalize_probe_url,
     _PinnedAsyncNetworkBackend,
     _scrub_secret,
@@ -1324,4 +1325,192 @@ def test_rate_limits_grant_gate_idempotent_fulfill_and_bot_delete_cleanup(
         row = db.get(AiMemoryRequest, UUID(req_id))
         assert row is not None
         assert row.response_json is None
+
+
+def test_extract_provider_models_formats_and_sanitization() -> None:
+    # OpenAI / OpenRouter / xAI / Anthropic format
+    assert _extract_provider_models(
+        {
+            "data": [
+                {"id": "anthropic/claude-3.5-sonnet"},
+                {"id": "openai/gpt-4o-mini"},
+                {"id": "openai/gpt-4o-mini"},
+                {"id": "   "},
+                {"id": "x" * 129},
+            ]
+        },
+        "openrouter",
+    ) == ["anthropic/claude-3.5-sonnet", "openai/gpt-4o-mini"]
+
+    # Ollama format
+    assert _extract_provider_models(
+        {"models": [{"name": "llama3.2:latest"}, {"model": "qwen2.5:7b"}]},
+        "ollama",
+    ) == ["llama3.2:latest", "qwen2.5:7b"]
+
+    # Gemini format strips leading models/ prefix
+    assert _extract_provider_models(
+        {"models": [{"name": "models/gemini-2.0-flash"}, {"name": "gemini-1.5-pro"}]},
+        "gemini",
+    ) == ["gemini-1.5-pro", "gemini-2.0-flash"]
+
+    # Top-level list
+    assert _extract_provider_models(["b-model", "a-model", "a-model"], "openai_compat") == [
+        "a-model",
+        "b-model",
+    ]
+
+
+def test_ai_companion_status_and_models_endpoints(
+    env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def _fake_getaddrinfo(host: str, port: int, *_args: Any, **_kwargs: Any):
+        if host in ("127.0.0.1", "localhost"):
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))]
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", _fake_getaddrinfo)
+
+    client: TestClient = env["client"]
+    owner = env["owner"]
+    alice = env["alice"]
+    app = env["app"]
+
+    # Disabled by default: /status succeeds (false/false), /models fails closed (403)
+    st_disabled = client.get("/api/v1/admin/ai-agents/status", headers=owner["headers"])
+    assert st_disabled.status_code == 200
+    assert st_disabled.json() == {
+        "ai_agents_enabled": False,
+        "configured_agent_count": 0,
+        "connected_companion_count": 0,
+        "companion_detected": False,
+        "connected_bot_ids": [],
+    }
+    assert (
+        client.get("/api/v1/admin/ai-agents/status", headers=alice["headers"]).status_code
+        == 403
+    )
+    assert (
+        client.post(
+            "/api/v1/admin/ai-agents/models",
+            headers=owner["headers"],
+            json={"provider_kind": "openrouter"},
+        ).status_code
+        == 403
+    )
+
+    # Enable AI agents
+    assert (
+        client.patch(
+            "/api/v1/admin/settings",
+            headers=owner["headers"],
+            json={"ai_agents_enabled": True},
+        ).status_code
+        == 200
+    )
+
+    # Member cannot call /models
+    assert (
+        client.post(
+            "/api/v1/admin/ai-agents/models",
+            headers=alice["headers"],
+            json={"provider_kind": "openrouter"},
+        ).status_code
+        == 403
+    )
+
+    # SSRF guard blocks loopback unless allowlisted
+    blocked = client.post(
+        "/api/v1/admin/ai-agents/models",
+        headers=owner["headers"],
+        json={
+            "provider_kind": "openai_compat",
+            "endpoint_url": "http://127.0.0.1:8080/v1",
+            "allow_local_endpoint": False,
+        },
+    )
+    assert blocked.status_code == 400
+
+    # Successful model listing via probe hook (including OpenRouter) + secret scrubbing
+    seen_calls: list[dict[str, Any]] = []
+
+    async def fake_models_probe(**kwargs: Any) -> dict[str, Any]:
+        seen_calls.append(kwargs)
+        if kwargs.get("api_key") == "sk-secret-boom-1234":
+            return {"ok": False, "error": "Unauthorized for sk-secret-boom-1234"}
+        return {
+            "ok": True,
+            "models": ["openai/gpt-4o-mini", "anthropic/claude-3.5-sonnet"],
+            "latency_ms": 42.5,
+        }
+
+    app.state.ai_models_probe = fake_models_probe
+    or_resp = client.post(
+        "/api/v1/admin/ai-agents/models",
+        headers=owner["headers"],
+        json={"provider_kind": "openrouter", "api_key": "sk-or-test-key"},
+    )
+    assert or_resp.status_code == 200, or_resp.text
+    assert or_resp.json()["ok"] is True
+    assert or_resp.json()["models"] == [
+        "anthropic/claude-3.5-sonnet",
+        "openai/gpt-4o-mini",
+    ]
+    assert seen_calls[-1]["endpoint_url"] == "https://openrouter.ai/api/v1/models"
+
+    scrub_resp = client.post(
+        "/api/v1/admin/ai-agents/models",
+        headers=owner["headers"],
+        json={"provider_kind": "openrouter", "api_key": "sk-secret-boom-1234"},
+    )
+    assert scrub_resp.status_code == 200
+    assert scrub_resp.json()["ok"] is False
+    assert "sk-secret-boom-1234" not in (scrub_resp.json()["error"] or "")
+    assert "[REDACTED]" in (scrub_resp.json()["error"] or "")
+
+    # Create an AI assistant -> status shows configured=1, connected=0
+    created = client.post(
+        "/api/v1/admin/ai-agents",
+        headers=owner["headers"],
+        json={
+            "username": "sidecarbot",
+            "display_name": "Sidecar Bot",
+            "provider_kind": "openrouter",
+            "model_name": "openai/gpt-4o-mini",
+            "enabled": True,
+        },
+    )
+    assert created.status_code == 201, created.text
+    bot_id = created.json()["agent"]["bot_user_id"]
+    bot_token = created.json()["token"]
+    bot_headers = {"Authorization": f"Bearer {bot_token}"}
+
+    st_idle = client.get("/api/v1/admin/ai-agents/status", headers=owner["headers"]).json()
+    assert st_idle["ai_agents_enabled"] is True
+    assert st_idle["configured_agent_count"] == 1
+    assert st_idle["connected_companion_count"] == 0
+    assert st_idle["companion_detected"] is False
+
+    # Companion polling GET /api/v1/bots/me/ai-config marks it detected
+    cfg_resp = client.get("/api/v1/bots/me/ai-config", headers=bot_headers)
+    assert cfg_resp.status_code == 200
+    st_seen = client.get("/api/v1/admin/ai-agents/status", headers=owner["headers"]).json()
+    assert st_seen["companion_detected"] is True
+    assert st_seen["connected_companion_count"] == 1
+    assert st_seen["connected_bot_ids"] == [bot_id]
+
+    agents_list = client.get("/api/v1/admin/ai-agents", headers=owner["headers"]).json()
+    assert len(agents_list) == 1
+    assert agents_list[0]["companion_connected"] is True
+
+    # Deleting agent clears companion_seen state
+    assert (
+        client.delete(f"/api/v1/admin/ai-agents/{bot_id}", headers=owner["headers"]).status_code
+        == 204
+    )
+    st_after = client.get("/api/v1/admin/ai-agents/status", headers=owner["headers"]).json()
+    assert st_after["configured_agent_count"] == 0
+    assert st_after["connected_companion_count"] == 0
+    assert st_after["companion_detected"] is False
+
 
