@@ -1160,7 +1160,7 @@ def test_http_admin_constellations_and_s2s_e2e(tmp_path: Path) -> None:
             )
             assert r_bad_act.status_code == 403
             assert r_bad_act.json()["detail"] == "valid_contact_card_required"
-            # Under contact_card_intro, missing user also returns 403 valid_contact_card_required.
+            # Under contact_card_intro, missing user returns uniform 403 peer_not_trusted (RM-4).
             r_miss_cc = tc.get(
                 p_missing,
                 headers=_signed_headers(
@@ -1168,7 +1168,7 @@ def test_http_admin_constellations_and_s2s_e2e(tmp_path: Path) -> None:
                 ),
             )
             assert r_miss_cc.status_code == 403
-            assert r_miss_cc.json()["detail"] == "valid_contact_card_required"
+            assert r_miss_cc.json()["detail"] == "peer_not_trusted"
     finally:
         db_b.dispose()
 
@@ -1238,12 +1238,12 @@ async def test_dm_trust_info_lease_precedence_and_expiry(async_session_factory: 
             "lease",
             False,
         )
-        # When allow_contact_card_dms is disabled, lease is NOT reported.
+        # Phase 28 (CF-1): Active lease stays reported even when allow_contact_card_dms is disabled.
         s_cfg = await db.get(ServerSettings, 1)
         s_cfg.allow_contact_card_dms = False
         await db.commit()
         assert await _resolve_dm_trust_info(db, alice.id, bob, is_group=False) == (
-            "constellation",
+            "lease",
             False,
         )
         s_cfg.allow_contact_card_dms = True

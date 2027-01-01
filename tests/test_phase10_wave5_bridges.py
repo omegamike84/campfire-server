@@ -354,7 +354,7 @@ def test_alembic_0024_single_head_and_roundtrip(tmp_path: Path) -> None:
     alembic_cfg = AlembicConfig(str(_SERVER_ROOT / "alembic.ini"))
     alembic_cfg.set_main_option("script_location", str(_SERVER_ROOT / "alembic"))
     script = ScriptDirectory.from_config(alembic_cfg)
-    assert script.get_heads() == ["0031_phase19_constellation_and_leases"]
+    assert script.get_heads() == ["0034_phase29_anti_spam_shields"]
 
     db_path = tmp_path / "mig_0024.db"
     db_url = f"sqlite:///{db_path}"

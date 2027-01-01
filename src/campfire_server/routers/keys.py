@@ -53,7 +53,7 @@ from campfire_server.security.deps import (
     get_db,
     invalidate_auth_cache,
 )
-from campfire_server.security.rate_limit import check_rate_limit
+from campfire_server.security.rate_limit import acheck_rate_limit
 from campfire_server.security.server_secrets import encrypt_mod_log_note
 from campfire_server.security.tokens import (
     DEVICE_SELF_SIG_DOMAIN,
@@ -121,7 +121,7 @@ async def register_device(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> DeviceKeyPublic:
     ensure_not_guest(auth, "Guests cannot register devices")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "keys_register_device",
         limit=10,
@@ -208,6 +208,7 @@ async def register_device(
             detail="device_id is already registered",
         ) from exc
     await db.refresh(row)
+    invalidate_auth_cache(request, user_id=auth.user.id, device_id=payload.device_id)
     return _key_to_public(row)
 
 
@@ -545,7 +546,7 @@ async def get_channel_keys(
             detail="Channel not found",
         )
     room_state = getattr(request.app.state, "room_state", None)
-    if room_state is not None and room_state.is_kicked_excluded(channel.id, auth.user.id):
+    if room_state is not None and await room_state.ais_kicked_excluded(channel.id, auth.user.id):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You were recently kicked from this channel and cannot fetch its keys yet",
@@ -636,7 +637,7 @@ async def get_channel_keys(
         )
 
     excluded_ids = (
-        room_state.excluded_user_ids(channel.id)
+        await room_state.aexcluded_user_ids(channel.id)
         if room_state is not None and not channel.is_private and channel.type != "dm"
         else set()
     )

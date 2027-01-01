@@ -307,7 +307,7 @@ async def build_and_sign_server_card(
                 "scene_id": ch.scene_id,
                 "theme_tag": ch.theme_tag,
                 "federation_access": ch.federation_access,
-                "occupant_count": int(room_state.occupancy_count(ch.id))
+                "occupant_count": int(await room_state.aoccupancy_count(ch.id))
                 if room_state is not None
                 else 0,
                 "max_occupants": int(ch.max_occupants),
@@ -596,7 +596,7 @@ async def build_anonymous_telemetry_payload(
     total_occupants = 0
     if room_state is not None:
         for cid in campfire_ids:
-            occ = int(room_state.occupancy_count(cid))
+            occ = int(await room_state.aoccupancy_count(cid))
             if occ > 0:
                 active_campfire_rooms += 1
                 total_occupants += occ

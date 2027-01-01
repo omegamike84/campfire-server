@@ -117,13 +117,35 @@ The script prints snippets for `livekit.yaml` and `.env`. It does not modify any
    - `CAMPFIRE_LIVEKIT_PUBLIC_URL=wss://<CAMPFIRE_DOMAIN>/livekit`
    - `CAMPFIRE_DEV_MODE=false` (`docker-compose.yml` enforces this value.)
 6. Set `webhook.api_key` in [`livekit.yaml`](./livekit.yaml) to match `CAMPFIRE_LIVEKIT_API_KEY`.
-7. Build and start the stack:
+7. Build and start the stack — choose either the **standard production build** (with optional AI companion sidecar) or the **no-AI production build** (omitting the AI sidecar and disabling AI capabilities):
+
+#### Option A: Standard Production Build (Full Stack / With AI Companion Sidecar)
+
+Starts PostgreSQL, LiveKit, FastAPI (`api`), Caddy, and (when `--profile companion` is passed) the opt-in BYOK AI companion sidecar:
 
 ```bash
+# With the BYOK AI companion sidecar:
+docker compose --profile companion up -d --build
+```
+
+If you want server-side or local Ollama LLM integration, configure `CAMPFIRE_OLLAMA_ALLOWLIST` in `.env` (for example `CAMPFIRE_OLLAMA_ALLOWLIST=http://host.docker.internal:11434`) and enable AI agents in Server Admin settings.
+
+Optional: Add `--profile scale` for Redis-backed multi-worker mode (can be combined with `--profile companion`).
+
+#### Option B: Production Build Without AI Sidecar / AI Capabilities
+
+Starts the core E2EE messaging, rooms, voice/video, and federation stack with **no** AI companion container, **no** companion data volume created, and **no** outbound AI/Ollama access:
+
+```bash
+# Do NOT pass --profile companion:
 docker compose up -d --build
 ```
 
-Optional: Add `--profile scale` for Redis-backed multi-worker mode, or `--profile companion` for the BYOK AI sidecar.
+Ensure these settings remain disabled/empty in `.env` and Server Admin:
+- Leave `CAMPFIRE_OLLAMA_ALLOWLIST=` empty in `.env` (blocks all server-side/Ollama LLM host egress).
+- Keep `ai_agents_enabled` set to `false` (the default) in Server Admin settings so `/api/v1/ai-agents` endpoints reject agent creation and invocation.
+
+Optional: Add `--profile scale` for Redis-backed multi-worker mode without AI.
 
 8. Run database migrations:
 

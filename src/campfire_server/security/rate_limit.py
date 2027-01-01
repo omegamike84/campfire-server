@@ -8,20 +8,36 @@ a reset hook for automated tests.
 from __future__ import annotations
 
 import ipaddress
+import logging
 import math
 import time
 from collections import OrderedDict, deque
 from threading import Lock
 
-from fastapi import HTTPException, Request, status
+from fastapi import HTTPException, status
+from starlette.requests import HTTPConnection
+
+logger = logging.getLogger("campfire_server.security.rate_limit")
 
 _EVICT_MIN_INTERVAL_SECONDS = 5.0
-_SECURITY_BUCKET_PREFIXES = ("auth_mfa_", "auth_smtp_reset_")
+_CRITICAL_SECURITY_BUCKET_PREFIXES = ("auth_mfa_", "auth_smtp_reset_")
+_SECURITY_BUCKET_PREFIXES = ("auth_", "ws_auth_")
+_S2S_BUCKET_PREFIXES = ("federation_s2s",)
+
+
+def is_critical_security_bucket(bucket: str) -> bool:
+    """Return ``True`` for MFA/reset lockout buckets isolated from even auth_login churn."""
+    return bucket.startswith(_CRITICAL_SECURITY_BUCKET_PREFIXES)
 
 
 def is_security_bucket(bucket: str) -> bool:
     """Return ``True`` for security-critical buckets isolated from general key churn."""
     return bucket.startswith(_SECURITY_BUCKET_PREFIXES)
+
+
+def is_s2s_bucket(bucket: str) -> bool:
+    """Return ``True`` for S2S federation buckets isolated from auth and general API churn."""
+    return bucket.startswith(_S2S_BUCKET_PREFIXES)
 
 
 class SlidingWindowRateLimiter:
@@ -32,6 +48,8 @@ class SlidingWindowRateLimiter:
         *,
         max_keys: int = 16_384,
         security_limiter: SlidingWindowRateLimiter | None = None,
+        auth_limiter: SlidingWindowRateLimiter | None = None,
+        s2s_limiter: SlidingWindowRateLimiter | None = None,
         _create_security_limiter: bool = True,
     ) -> None:
         self._lock = Lock()
@@ -51,15 +69,37 @@ class SlidingWindowRateLimiter:
             )
         else:
             self.security_limiter = None
+        if auth_limiter is not None:
+            self.auth_limiter: SlidingWindowRateLimiter | None = auth_limiter
+        elif _create_security_limiter:
+            self.auth_limiter = SlidingWindowRateLimiter(
+                max_keys=min(max_keys, 8_192),
+                _create_security_limiter=False,
+            )
+        else:
+            self.auth_limiter = None
+        if s2s_limiter is not None:
+            self.s2s_limiter: SlidingWindowRateLimiter | None = s2s_limiter
+        elif _create_security_limiter:
+            self.s2s_limiter = SlidingWindowRateLimiter(
+                max_keys=min(max_keys, 8_192),
+                _create_security_limiter=False,
+            )
+        else:
+            self.s2s_limiter = None
 
     def reset(self) -> None:
-        """Clear all tracked rate-limit buckets (and paired security limiter, if any)."""
+        """Clear all tracked rate-limit buckets (and paired isolated limiters, if any)."""
         with self._lock:
             self._buckets.clear()
             self._weighted_buckets.clear()
             self._last_evict_monotonic = 0.0
         if self.security_limiter is not None:
             self.security_limiter.reset()
+        if self.auth_limiter is not None:
+            self.auth_limiter.reset()
+        if self.s2s_limiter is not None:
+            self.s2s_limiter.reset()
 
     def _evict_stale(self, now: float) -> None:
         stale_keys = [
@@ -108,6 +148,57 @@ class SlidingWindowRateLimiter:
                     detail="Rate limit exceeded; please retry shortly",
                     headers={"Retry-After": str(retry_after)},
                 )
+            hits.append(now)
+
+    def check_not_limited(self, key: str, *, limit: int, window_seconds: float) -> None:
+        """Raise HTTP 429 if ``key`` has already reached ``limit`` without recording a hit."""
+        if limit <= 0 or window_seconds <= 0:
+            return
+        now = time.monotonic()
+        cutoff = now - window_seconds
+        with self._lock:
+            entry = self._buckets.get(key)
+            if entry is None:
+                return
+            hits, _existing_window = entry
+            self._buckets.move_to_end(key)
+            while hits and hits[0] <= cutoff:
+                hits.popleft()
+            if len(hits) >= limit:
+                retry_after = max(1, math.ceil(window_seconds - (now - hits[0])))
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="Rate limit exceeded; please retry shortly",
+                    headers={"Retry-After": str(retry_after)},
+                )
+
+    def record_hit(self, key: str, *, window_seconds: float) -> None:
+        """Record one hit for ``key`` without raising HTTP 429."""
+        if window_seconds <= 0:
+            return
+        now = time.monotonic()
+        cutoff = now - window_seconds
+        with self._lock:
+            entry = self._buckets.get(key)
+            if entry is None:
+                if len(self._buckets) >= self._max_keys:
+                    if (
+                        self._last_evict_monotonic == 0.0
+                        or (now - self._last_evict_monotonic) >= _EVICT_MIN_INTERVAL_SECONDS
+                    ):
+                        self._last_evict_monotonic = now
+                        self._evict_stale(now)
+                    else:
+                        self._buckets.popitem(last=False)
+                hits: deque[float] = deque()
+                self._buckets[key] = (hits, window_seconds)
+            else:
+                hits, existing_window = entry
+                if existing_window != window_seconds:
+                    self._buckets[key] = (hits, window_seconds)
+                self._buckets.move_to_end(key)
+            while hits and hits[0] <= cutoff:
+                hits.popleft()
             hits.append(now)
 
     def check_weighted(
@@ -177,14 +268,14 @@ def normalize_client_ip(raw_ip: str) -> str:
     return str(addr)
 
 
-def get_client_ip(request: Request) -> str:
+def get_client_ip(request: HTTPConnection) -> str:
     """Resolve caller IP from the ASGI connection (never trusting arbitrary client headers)."""
     if request.client is not None and request.client.host:
         return normalize_client_ip(request.client.host)
     return "unknown"
 
 
-def get_security_rate_limiter(request: Request) -> SlidingWindowRateLimiter:
+def get_security_rate_limiter(request: HTTPConnection) -> SlidingWindowRateLimiter:
     """Return the isolated security-bucket limiter for ``request.app``."""
     base: SlidingWindowRateLimiter = getattr(
         request.app.state, "rate_limiter", _DEFAULT_LIMITER
@@ -199,26 +290,93 @@ def get_security_rate_limiter(request: Request) -> SlidingWindowRateLimiter:
     return _DEFAULT_SECURITY_LIMITER
 
 
+def _build_rate_limit_key(
+    request: HTTPConnection,
+    bucket: str,
+    *,
+    extra_key: str | None = None,
+    include_ip: bool = True,
+) -> str:
+    if not include_ip:
+        return f"{bucket}:{extra_key}" if extra_key is not None else bucket
+    ip = get_client_ip(request)
+    return f"{bucket}:{ip}" if extra_key is None else f"{bucket}:{ip}:{extra_key}"
+
+
+_DEFAULT_AUTH_LIMITER: SlidingWindowRateLimiter = (
+    _DEFAULT_LIMITER.auth_limiter
+    if _DEFAULT_LIMITER.auth_limiter is not None
+    else SlidingWindowRateLimiter(max_keys=8_192, _create_security_limiter=False)
+)
+_DEFAULT_S2S_LIMITER: SlidingWindowRateLimiter = (
+    _DEFAULT_LIMITER.s2s_limiter
+    if _DEFAULT_LIMITER.s2s_limiter is not None
+    else SlidingWindowRateLimiter(max_keys=8_192, _create_security_limiter=False)
+)
+
+
+def get_auth_rate_limiter(request: HTTPConnection) -> SlidingWindowRateLimiter:
+    """Return the isolated auth/ws_auth limiter (separate from general/S2S & MFA lockouts)."""
+    base: SlidingWindowRateLimiter = getattr(
+        request.app.state, "rate_limiter", _DEFAULT_LIMITER
+    )
+    explicit: SlidingWindowRateLimiter | None = getattr(
+        request.app.state, "auth_rate_limiter", None
+    )
+    if explicit is not None:
+        return explicit
+    if base.auth_limiter is not None:
+        return base.auth_limiter
+    return _DEFAULT_AUTH_LIMITER
+
+
+def get_s2s_rate_limiter(request: HTTPConnection) -> SlidingWindowRateLimiter:
+    """Return the isolated S2S federation limiter (separate from auth & general API buckets)."""
+    base: SlidingWindowRateLimiter = getattr(
+        request.app.state, "rate_limiter", _DEFAULT_LIMITER
+    )
+    explicit: SlidingWindowRateLimiter | None = getattr(
+        request.app.state, "s2s_rate_limiter", None
+    )
+    if explicit is not None:
+        return explicit
+    if base.s2s_limiter is not None:
+        return base.s2s_limiter
+    return _DEFAULT_S2S_LIMITER
+
+
+def _get_local_limiter(request: HTTPConnection, bucket: str) -> SlidingWindowRateLimiter:
+    if is_critical_security_bucket(bucket):
+        return get_security_rate_limiter(request)
+    if is_security_bucket(bucket):
+        return get_auth_rate_limiter(request)
+    if is_s2s_bucket(bucket):
+        return get_s2s_rate_limiter(request)
+    return getattr(request.app.state, "rate_limiter", _DEFAULT_LIMITER)
+
+
 def check_rate_limit(
-    request: Request,
+    request: HTTPConnection,
     bucket: str,
     *,
     limit: int,
     window_seconds: float,
     extra_key: str | None = None,
+    include_ip: bool = True,
 ) -> None:
     """Apply sliding-window rate limit for ``bucket`` + client IP (+ optional key)."""
-    if is_security_bucket(bucket):
-        limiter = get_security_rate_limiter(request)
-    else:
-        limiter = getattr(request.app.state, "rate_limiter", _DEFAULT_LIMITER)
-    ip = get_client_ip(request)
-    key = f"{bucket}:{ip}" if extra_key is None else f"{bucket}:{ip}:{extra_key}"
+    limiter = _get_local_limiter(request, bucket)
+    key = _build_rate_limit_key(
+        request,
+        bucket,
+        extra_key=extra_key,
+        include_ip=include_ip,
+    )
     limiter.check(key, limit=limit, window_seconds=window_seconds)
 
 
 def check_weighted_rate_limit(
-    request: Request,
+    request: HTTPConnection,
     bucket: str,
     *,
     weight: int,
@@ -245,27 +403,150 @@ def check_weighted_rate_limit(
 
 
 async def acheck_rate_limit(
-    request: Request,
+    request: HTTPConnection,
     bucket: str,
     *,
     limit: int,
     window_seconds: float,
     extra_key: str | None = None,
+    include_ip: bool = True,
 ) -> None:
     """Async rate-limit check using configured distributed backend when available."""
     dist_limiter = getattr(request.app.state, "distributed_rate_limiter", None)
-    if dist_limiter is not None and not is_security_bucket(bucket):
-        ip = get_client_ip(request)
-        key = f"{bucket}:{ip}" if extra_key is None else f"{bucket}:{ip}:{extra_key}"
-        await dist_limiter.acheck(key, limit=limit, window_seconds=window_seconds)
-        return
+    if dist_limiter is not None:
+        key = _build_rate_limit_key(
+            request,
+            bucket,
+            extra_key=extra_key,
+            include_ip=include_ip,
+        )
+        try:
+            await dist_limiter.acheck(key, limit=limit, window_seconds=window_seconds)
+            return
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "distributed rate limiter failed; falling back to local limiter",
+                extra={"bucket": bucket, "error": type(exc).__name__},
+            )
     check_rate_limit(
         request,
         bucket,
         limit=limit,
         window_seconds=window_seconds,
         extra_key=extra_key,
+        include_ip=include_ip,
     )
+
+
+async def acheck_weighted_rate_limit(
+    request: HTTPConnection,
+    bucket: str,
+    *,
+    weight: int,
+    limit: int,
+    window_seconds: float,
+    extra_key: str | None = None,
+    include_ip: bool = False,
+) -> None:
+    """Async weighted rate-limit check using configured distributed backend when available."""
+    dist_limiter = getattr(request.app.state, "distributed_rate_limiter", None)
+    if dist_limiter is not None and hasattr(dist_limiter, "acheck_weighted"):
+        if extra_key is not None and not include_ip:
+            key = f"{bucket}:{extra_key}"
+        else:
+            ip = get_client_ip(request)
+            key = f"{bucket}:{ip}" if extra_key is None else f"{bucket}:{ip}:{extra_key}"
+        try:
+            await dist_limiter.acheck_weighted(
+                key,
+                weight=weight,
+                limit=limit,
+                window_seconds=window_seconds,
+            )
+            return
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "distributed weighted rate limiter failed; falling back to local limiter",
+                extra={"bucket": bucket, "error": type(exc).__name__},
+            )
+    check_weighted_rate_limit(
+        request,
+        bucket,
+        weight=weight,
+        limit=limit,
+        window_seconds=window_seconds,
+        extra_key=extra_key,
+        include_ip=include_ip,
+    )
+
+
+async def acheck_not_limited(
+    request: HTTPConnection,
+    bucket: str,
+    *,
+    limit: int,
+    window_seconds: float,
+    extra_key: str | None = None,
+    include_ip: bool = True,
+) -> None:
+    """Async check raising HTTP 429 if ``bucket`` reached ``limit`` without recording a hit."""
+    dist_limiter = getattr(request.app.state, "distributed_rate_limiter", None)
+    key = _build_rate_limit_key(
+        request,
+        bucket,
+        extra_key=extra_key,
+        include_ip=include_ip,
+    )
+    if dist_limiter is not None and hasattr(dist_limiter, "acheck_not_limited"):
+        try:
+            await dist_limiter.acheck_not_limited(
+                key,
+                limit=limit,
+                window_seconds=window_seconds,
+            )
+            return
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "distributed rate limiter check_not_limited failed; falling back to local limiter",
+                extra={"bucket": bucket, "error": type(exc).__name__},
+            )
+    limiter = _get_local_limiter(request, bucket)
+    limiter.check_not_limited(key, limit=limit, window_seconds=window_seconds)
+
+
+async def arecord_rate_limit_hit(
+    request: HTTPConnection,
+    bucket: str,
+    *,
+    window_seconds: float,
+    extra_key: str | None = None,
+    include_ip: bool = True,
+) -> None:
+    """Async helper recording one hit for ``bucket`` without raising HTTP 429."""
+    dist_limiter = getattr(request.app.state, "distributed_rate_limiter", None)
+    key = _build_rate_limit_key(
+        request,
+        bucket,
+        extra_key=extra_key,
+        include_ip=include_ip,
+    )
+    if dist_limiter is not None and hasattr(dist_limiter, "arecord_hit"):
+        try:
+            await dist_limiter.arecord_hit(key, window_seconds=window_seconds)
+            return
+        except Exception as exc:
+            logger.warning(
+                "distributed rate limiter record_hit failed; falling back to local limiter",
+                extra={"bucket": bucket, "error": type(exc).__name__},
+            )
+    limiter = _get_local_limiter(request, bucket)
+    limiter.record_hit(key, window_seconds=window_seconds)
 
 
 def reset_rate_limits(limiter: SlidingWindowRateLimiter | None = None) -> None:
@@ -274,3 +555,5 @@ def reset_rate_limits(limiter: SlidingWindowRateLimiter | None = None) -> None:
     target.reset()
     if limiter is None:
         _DEFAULT_SECURITY_LIMITER.reset()
+        _DEFAULT_AUTH_LIMITER.reset()
+        _DEFAULT_S2S_LIMITER.reset()

@@ -48,7 +48,7 @@ from campfire_server.security.deps import (
     get_current_auth,
     get_db,
 )
-from campfire_server.security.rate_limit import check_rate_limit
+from campfire_server.security.rate_limit import acheck_rate_limit
 from campfire_server.security.ssrf import SsrfValidationError
 from campfire_server.security.webpush import (
     MAX_PUSH_ENDPOINT_LEN,
@@ -594,7 +594,7 @@ async def get_hearth_status(
         for ch_id, ch in accessible_ch_map.items():
             if ch.type not in _LIT_CHANNEL_TYPES:
                 continue
-            occ = room_state.occupancy_count(ch_id)
+            occ = await room_state.aoccupancy_count(ch_id)
             if occ >= CAMPFIRE_LIT_MIN_OCCUPANTS:
                 warmth, tier = compute_decayed_ember_warmth(
                     float(ch.ember_score or 0.0),
@@ -628,7 +628,7 @@ async def create_spark(
     """Light/replace the caller's ephemeral Spark with an optional E2EE note bundle."""
     ensure_not_bot(auth, "Bots cannot light Hearth Sparks")
     ensure_not_guest(auth, "Guests cannot light Hearth Sparks")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "hearth_spark_create",
         limit=10,
@@ -1030,7 +1030,7 @@ async def create_push_subscription(
     """Register or update an SSRF-validated WebPush/UnifiedPush endpoint (max 8/user)."""
     ensure_not_bot(auth, "Bots cannot register push notifications")
     ensure_not_guest(auth, "Guests cannot register push notifications")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "push_subscription_create",
         limit=20,

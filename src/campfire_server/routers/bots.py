@@ -11,7 +11,7 @@ from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -48,9 +48,10 @@ from campfire_server.security.deps import (
     ensure_not_guest,
     get_current_auth,
     get_db,
+    invalidate_auth_cache,
     require_role,
 )
-from campfire_server.security.rate_limit import check_rate_limit
+from campfire_server.security.rate_limit import acheck_rate_limit
 from campfire_server.security.server_secrets import encrypt_mod_log_note
 from campfire_server.security.tokens import generate_bot_token
 from campfire_server.ws_hub import AppWsHub
@@ -367,7 +368,7 @@ async def create_bot(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> CreateBotResponse:
     """Create a scoped bot user (``role='member'``) and return its one-time ``cfb_`` token."""
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "admin_bot_create",
         limit=20,
@@ -696,7 +697,9 @@ async def upsert_bot_bridge(
         for ch, target_members, bot_names, ai_badges, bridges in channel_broadcasts:
             ch_public = _channel_to_public(
                 ch,
-                occupant_count=room_state.occupancy_count(ch.id) if room_state is not None else 0,
+                occupant_count=(
+                    await room_state.aoccupancy_count(ch.id) if room_state is not None else 0
+                ),
                 bot_names=bot_names,
                 ai_agents=ai_badges,
                 active_bridges=bridges,
@@ -788,6 +791,7 @@ async def delete_bot_bridge(
         )
     )
     await db.commit()
+    invalidate_auth_cache(request, user_id=bot.id)
 
     channel_broadcasts: list[
         tuple[
@@ -820,11 +824,16 @@ async def delete_bot_bridge(
     room_state = getattr(request.app.state, "room_state", None)
     if ws_hub is not None:
         for ch_id in granted_channel_ids:
-            ws_hub.revoke_bot_channel(bot.id, ch_id)
+            if hasattr(ws_hub, "arevoke_bot_channel"):
+                await ws_hub.arevoke_bot_channel(bot.id, ch_id)
+            else:
+                ws_hub.revoke_bot_channel(bot.id, ch_id)
         for ch, target_members, bot_names, ai_badges, bridges in channel_broadcasts:
             ch_public = _channel_to_public(
                 ch,
-                occupant_count=room_state.occupancy_count(ch.id) if room_state is not None else 0,
+                occupant_count=(
+                    await room_state.aoccupancy_count(ch.id) if room_state is not None else 0
+                ),
                 bot_names=bot_names,
                 ai_agents=ai_badges,
                 active_bridges=bridges,
@@ -864,6 +873,13 @@ async def mint_bot_token(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> MintBotTokenResponse:
     """Mint a new ``cfb_`` token bound to the bot's device (returned once)."""
+    await acheck_rate_limit(
+        request,
+        "admin_mint_bot_token",
+        limit=20,
+        window_seconds=60,
+        extra_key=str(auth.user.id),
+    )
     bot = await db.get(User, bot_id)
     if bot is None or not bot.is_bot or bot.status == "deleted":
         raise HTTPException(
@@ -874,6 +890,24 @@ async def mint_bot_token(
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Bot account is not active",
+        )
+    active_tok_count = int(
+        (
+            await db.execute(
+                select(func.count())
+                .select_from(BotToken)
+                .where(
+                    BotToken.bot_user_id == bot.id,
+                    BotToken.revoked_at.is_(None),
+                )
+            )
+        ).scalar_one()
+        or 0
+    )
+    if active_tok_count >= 10:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Maximum active bot tokens (10) reached; revoke unused tokens first",
         )
 
     active_key = (
@@ -1000,6 +1034,7 @@ async def revoke_bot_token(
         )
         await db.commit()
     await db.close()
+    invalidate_auth_cache(request, user_id=bot_id, session_id=token_id)
 
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
     if ws_hub is not None:
@@ -1085,7 +1120,9 @@ async def grant_bot_channel(
     room_state = getattr(request.app.state, "room_state", None)
     ch_public = _channel_to_public(
         channel,
-        occupant_count=room_state.occupancy_count(channel.id) if room_state is not None else 0,
+        occupant_count=(
+            await room_state.aoccupancy_count(channel.id) if room_state is not None else 0
+        ),
         bot_names=bots_by_channel.get(channel.id),
         ai_agents=ai_by_channel.get(channel.id),
         active_bridges=bridges_by_channel.get(channel.id),
@@ -1094,7 +1131,10 @@ async def grant_bot_channel(
 
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
     if ws_hub is not None:
-        ws_hub.grant_bot_channel(bot_id, channel_id)
+        if hasattr(ws_hub, "agrant_bot_channel"):
+            await ws_hub.agrant_bot_channel(bot_id, channel_id)
+        else:
+            ws_hub.grant_bot_channel(bot_id, channel_id)
         if created:
             await ws_hub.broadcast_channel(
                 channel_id,
@@ -1176,7 +1216,9 @@ async def revoke_bot_channel(
     room_state = getattr(request.app.state, "room_state", None)
     ch_public = _channel_to_public(
         channel,
-        occupant_count=room_state.occupancy_count(channel.id) if room_state is not None else 0,
+        occupant_count=(
+            await room_state.aoccupancy_count(channel.id) if room_state is not None else 0
+        ),
         bot_names=bots_by_channel.get(channel.id),
         ai_agents=ai_by_channel.get(channel.id),
         active_bridges=bridges_by_channel.get(channel.id),
@@ -1185,7 +1227,10 @@ async def revoke_bot_channel(
 
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
     if ws_hub is not None:
-        ws_hub.revoke_bot_channel(bot_id, channel_id)
+        if hasattr(ws_hub, "arevoke_bot_channel"):
+            await ws_hub.arevoke_bot_channel(bot_id, channel_id)
+        else:
+            ws_hub.revoke_bot_channel(bot_id, channel_id)
         await ws_hub.broadcast_channel(
             channel_id,
             target_members,
@@ -1298,6 +1343,7 @@ async def delete_bot(
         )
     )
     await db.commit()
+    invalidate_auth_cache(request, user_id=bot.id)
 
     channel_broadcasts: list[
         tuple[
@@ -1329,12 +1375,17 @@ async def delete_bot(
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
     room_state = getattr(request.app.state, "room_state", None)
     if ws_hub is not None:
-        ws_hub.clear_bot_channels(bot_id)
+        if hasattr(ws_hub, "aclear_bot_channels"):
+            await ws_hub.aclear_bot_channels(bot_id)
+        else:
+            ws_hub.clear_bot_channels(bot_id)
         await ws_hub.disconnect_user(bot_id, code=4401, reason="bot_deleted")
         for ch, target_members, bot_names, ai_badges, bridges in channel_broadcasts:
             ch_public = _channel_to_public(
                 ch,
-                occupant_count=room_state.occupancy_count(ch.id) if room_state is not None else 0,
+                occupant_count=(
+                    await room_state.aoccupancy_count(ch.id) if room_state is not None else 0
+                ),
                 bot_names=bot_names,
                 ai_agents=ai_badges,
                 active_bridges=bridges,
@@ -1379,7 +1430,7 @@ async def put_my_bot_commands(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Only bot accounts may register command manifests",
         )
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "bot_commands_put",
         limit=20,

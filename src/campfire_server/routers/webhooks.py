@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
+from collections import OrderedDict
 from typing import Any
 from uuid import UUID
 
@@ -24,6 +26,32 @@ router = APIRouter(prefix="/api/v1/webhooks", tags=["webhooks"])
 logger = logging.getLogger("campfire_server.routers.webhooks")
 
 MAX_WEBHOOK_BODY_BYTES = 256 * 1024  # 256 KiB cap on incoming LiveKit webhook bodies
+_WEBHOOK_REPLAY_MAX_ENTRIES = 4096
+_WEBHOOK_REPLAY_TTL_SECONDS = 600.0
+
+
+def _check_and_record_webhook_event_id(app_state: object, event_id: object) -> bool:
+    """Return True if ``event_id`` is a duplicate replay seen within the TTL window."""
+    if not isinstance(event_id, str) or not event_id.strip():
+        return False
+    eid = event_id.strip()
+    cache: OrderedDict[str, float] | None = getattr(app_state, "_webhook_event_replay", None)
+    if cache is None:
+        cache = OrderedDict()
+        app_state._webhook_event_replay = cache  # type: ignore[attr-defined]
+    now = time.monotonic()
+    while cache:
+        oldest_key, oldest_ts = next(iter(cache.items()))
+        if (now - oldest_ts) >= _WEBHOOK_REPLAY_TTL_SECONDS or (
+            len(cache) >= _WEBHOOK_REPLAY_MAX_ENTRIES
+        ):
+            cache.pop(oldest_key, None)
+        else:
+            break
+    if eid in cache:
+        return True
+    cache[eid] = now
+    return False
 
 
 def _parse_channel_id(room_name: str) -> UUID | None:
@@ -112,6 +140,9 @@ async def receive_livekit_webhook(request: Request) -> dict[str, str]:
         ) from exc
 
     event_name = getattr(event, "event", "")
+    event_id = getattr(event, "id", None)
+    if _check_and_record_webhook_event_id(request.app.state, event_id):
+        return {"status": "duplicate", "event": str(event_name)}
     room = getattr(event, "room", None)
     room_name = getattr(room, "name", "") if room is not None else ""
     channel_id = _parse_channel_id(room_name)
@@ -144,6 +175,7 @@ async def receive_livekit_webhook(request: Request) -> dict[str, str]:
                 "channel_id": str(channel_id),
                 "occupant_count": occupant_count,
                 "max_occupants": max_occupants,
+                "occupants": await room_state.aoccupant_summaries(channel_id),
             },
         )
         session_factory = getattr(request.app.state, "db_session_factory", None)
@@ -286,6 +318,7 @@ async def receive_livekit_webhook(request: Request) -> dict[str, str]:
                 "channel_id": str(channel_id),
                 "occupant_count": result.occupant_count,
                 "max_occupants": max_occupants,
+                "occupants": await room_state.aoccupant_summaries(channel_id),
             },
         )
         if result.occupant_count == 0:
@@ -294,7 +327,7 @@ async def receive_livekit_webhook(request: Request) -> dict[str, str]:
             await get_campfire_lit_tracker(request.app.state).reset_channel(channel_id)
             dm_calls_mgr = getattr(request.app.state, "dm_calls", None)
             if dm_calls_mgr is not None:
-                active_call = dm_calls_mgr.get_call(channel_id)
+                active_call = await dm_calls_mgr.aget_call(channel_id)
                 if active_call is not None and active_call.status != "ringing":
                     ended_call = await dm_calls_mgr.force_end_call(channel_id)
                     if ended_call is not None:
@@ -409,6 +442,7 @@ async def receive_livekit_webhook(request: Request) -> dict[str, str]:
                 "channel_id": str(channel_id),
                 "occupant_count": 0,
                 "max_occupants": max_occupants,
+                "occupants": [],
             },
         )
         from campfire_server.routers.hearth import get_campfire_lit_tracker

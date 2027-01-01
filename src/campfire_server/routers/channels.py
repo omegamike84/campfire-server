@@ -91,7 +91,7 @@ from campfire_server.security.deps import (
     get_db,
     require_role,
 )
-from campfire_server.security.rate_limit import check_rate_limit
+from campfire_server.security.rate_limit import acheck_rate_limit
 from campfire_server.security.tokens import b64_encode, decode_b64_bytes
 from campfire_server.ws_hub import AppWsHub
 
@@ -106,6 +106,11 @@ _MAX_WRAPPED_CEK_BYTES = 256
 _MAX_ENVELOPE_BATCH = 256
 _MAX_NAME_CIPHERTEXT_BYTES = 4096
 _ENVELOPE_SIG_VERIFY_CONCURRENCY = 4
+
+
+class ChannelOccupantPublic(BaseModel):
+    user_id: str
+    display_name: str = ""
 
 
 class ChannelPublic(BaseModel):
@@ -128,6 +133,7 @@ class ChannelPublic(BaseModel):
     workshop_id: str | None = None
     max_occupants: int
     occupant_count: int = 0
+    occupants: list[ChannelOccupantPublic] = Field(default_factory=list)
     has_bots: bool = False
     bot_count: int = 0
     bot_names: list[str] = Field(default_factory=list)
@@ -472,6 +478,7 @@ def _channel_to_public(
     row: Channel,
     *,
     occupant_count: int = 0,
+    occupants: list[ChannelOccupantPublic] | list[dict[str, str]] | None = None,
     bot_names: list[str] | None = None,
     ai_agents: list[AiAgentBadgePublic] | None = None,
     active_bridges: list[BridgeBadgePublic] | None = None,
@@ -479,6 +486,10 @@ def _channel_to_public(
     names = list(bot_names) if bot_names else []
     badges = list(ai_agents) if ai_agents else []
     bridges = list(active_bridges) if active_bridges else []
+    occ_list = [
+        ChannelOccupantPublic(**item) if isinstance(item, dict) else item
+        for item in (occupants or [])
+    ]
     from campfire_server.routers.traces import compute_decayed_ember_warmth
 
     warmth, tier = compute_decayed_ember_warmth(
@@ -506,6 +517,7 @@ def _channel_to_public(
         workshop_id=row.workshop_id,
         max_occupants=row.max_occupants,
         occupant_count=occupant_count,
+        occupants=occ_list,
         has_bots=bool(names),
         bot_count=len(names),
         bot_names=names,
@@ -639,7 +651,14 @@ async def list_channels(
     return [
         _channel_to_public(
             row,
-            occupant_count=room_state.occupancy_count(row.id) if room_state is not None else 0,
+            occupant_count=(
+                await room_state.aoccupancy_count(row.id) if room_state is not None else 0
+            ),
+            occupants=(
+                await room_state.aoccupant_summaries(row.id)
+                if room_state is not None and row.type == "video"
+                else None
+            ),
             bot_names=bots_by_channel.get(row.id),
             ai_agents=ai_agents_by_channel.get(row.id),
             active_bridges=bridges_by_channel.get(row.id),
@@ -683,7 +702,14 @@ async def get_channel(
     room_state = getattr(request.app.state, "room_state", None)
     return _channel_to_public(
         channel,
-        occupant_count=room_state.occupancy_count(channel.id) if room_state is not None else 0,
+        occupant_count=(
+            await room_state.aoccupancy_count(channel.id) if room_state is not None else 0
+        ),
+        occupants=(
+            await room_state.aoccupant_summaries(channel.id)
+            if room_state is not None and channel.type == "video"
+            else None
+        ),
         bot_names=bots_by_channel.get(channel.id),
         ai_agents=ai_agents_by_channel.get(channel.id),
         active_bridges=bridges_by_channel.get(channel.id),
@@ -1017,7 +1043,7 @@ async def update_channel(
     bridges_by_channel = await _load_channel_bridges_map(db, [ch_id])
     ch_public = _channel_to_public(
         channel,
-        occupant_count=room_state.occupancy_count(ch_id) if room_state is not None else 0,
+        occupant_count=await room_state.aoccupancy_count(ch_id) if room_state is not None else 0,
         bot_names=bots_by_channel.get(ch_id),
         ai_agents=ai_agents_by_channel.get(ch_id),
         active_bridges=bridges_by_channel.get(ch_id),
@@ -1038,7 +1064,7 @@ async def update_channel(
         allowed_members = target_members or set()
         evicted_ids = [
             occ_uid
-            for occ_uid in sorted(room_state.occupant_ids(ch_id))
+            for occ_uid in sorted(await room_state.aoccupant_ids(ch_id))
             if occ_uid not in allowed_members
         ]
         room_name = build_room_name(ch_id)
@@ -1169,10 +1195,11 @@ async def update_channel(
                             "channel_id": str(ch_id),
                             "occupant_count": leave_result.occupant_count,
                             "max_occupants": ch_max_occupants,
+                            "occupants": await room_state.aoccupant_summaries(ch_id),
                         },
                         exclude_user_id=occ_uid,
                     )
-        ch_public.occupant_count = room_state.occupancy_count(ch_id)
+        ch_public.occupant_count = await room_state.aoccupancy_count(ch_id)
 
     if ws_hub is not None:
         await ws_hub.broadcast_channel(
@@ -1280,6 +1307,8 @@ async def delete_channel(
 
     if room_state is not None:
         finished = await room_state.mark_room_finished(channel_id)
+        if hasattr(room_state, "delete_channel_state"):
+            await room_state.delete_channel_state(channel_id)
         if lk_service is not None and finished.removed_occupant_ids:
             room_name = build_room_name(channel_id)
             for occ_uid in finished.removed_occupant_ids:
@@ -1763,6 +1792,7 @@ async def remove_channel_member(
                         "channel_id": str(ch_id),
                         "occupant_count": leave_result.occupant_count,
                         "max_occupants": ch_max_occupants,
+                        "occupants": await room_state.aoccupant_summaries(ch_id),
                     },
                     exclude_user_id=user_id,
                 )
@@ -1842,7 +1872,7 @@ async def create_channel_epoch(
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> EpochPublic:
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "channel_epoch",
         limit=10,
@@ -1958,7 +1988,7 @@ async def upload_cek_envelopes(
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> UploadEnvelopesResponse:
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "cek_envelopes_upload",
         limit=120,
@@ -1984,7 +2014,7 @@ async def upload_cek_envelopes(
             )
         await ensure_staff_mfa_enrolled(db, auth)
     room_state = getattr(request.app.state, "room_state", None)
-    if room_state is not None and room_state.is_kicked_excluded(channel.id, auth.user.id):
+    if room_state is not None and await room_state.ais_kicked_excluded(channel.id, auth.user.id):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You were recently kicked from this channel and cannot upload envelopes yet",
@@ -2454,7 +2484,10 @@ async def upload_cek_envelopes(
         ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
         if ws_hub is not None:
             for g_uid, g_dom in guests_to_grant_ws:
-                ws_hub.grant_guest_channel(g_uid, ch_id, home_domain=g_dom)
+                if hasattr(ws_hub, "agrant_guest_channel"):
+                    await ws_hub.agrant_guest_channel(g_uid, ch_id, home_domain=g_dom)
+                else:
+                    ws_hub.grant_guest_channel(g_uid, ch_id, home_domain=g_dom)
             await ws_hub.send_to_users(
                 [rec_uid for rec_uid, _ in recipient_user_info],
                 "cek_envelope_available",
@@ -2626,7 +2659,7 @@ async def post_channel_treekem_commit(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="treekem_v2 is disabled until all clients support live treekem_commit sync",
         )
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "treekem_commit",
         limit=30,
@@ -2652,7 +2685,7 @@ async def post_channel_treekem_commit(
             )
         await ensure_staff_mfa_enrolled(db, auth)
     room_state = getattr(request.app.state, "room_state", None)
-    if room_state is not None and room_state.is_kicked_excluded(channel.id, auth.user.id):
+    if room_state is not None and await room_state.ais_kicked_excluded(channel.id, auth.user.id):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=(

@@ -101,7 +101,7 @@ from campfire_server.security.deps import (
     get_db,
     require_role,
 )
-from campfire_server.security.rate_limit import check_rate_limit
+from campfire_server.security.rate_limit import acheck_rate_limit
 from campfire_server.security.ssrf import (
     SsrfValidationError,
     validate_and_resolve_federation_url,
@@ -222,7 +222,7 @@ async def load_channel_portals_with_warmth(
                     online = True
                     max_occ = int(target_ch.max_occupants)
                     occ_count = (
-                        int(room_state.occupancy_count(target_ch.id))
+                        int(await room_state.aoccupancy_count(target_ch.id))
                         if room_state is not None
                         else 0
                     )
@@ -380,8 +380,7 @@ async def _ensure_channel_access(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="passport_channel_scope_mismatch",
             )
-        grant = await db.get(FederatedGuestGrant, (auth.user.id, channel.id))
-        if grant is None or ensure_utc(grant.expires_at) <= datetime.now(UTC):
+        if not await can_guest_access_channel(db, auth.user, channel):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Guest access to this channel is not permitted",
@@ -530,6 +529,7 @@ class UpdateReachabilityRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     inbound_reachability: ReachabilityType
+    quarantine_unpeered_requests: bool | None = None
 
 
 class CreateContactCardRequest(BaseModel):
@@ -932,7 +932,8 @@ async def depart_party_endpoint(
     ch_id = channel.id
     await db.close()
 
-    passports: list[dict[str, Any]] = []
+    all_passports: list[tuple[UUID, dict[str, Any]]] = []
+    caller_passports: list[dict[str, Any]] = []
     for uid in party_member_uuids:
         u = users_by_id.get(uid)
         k = key_by_user.get(uid)
@@ -956,18 +957,19 @@ async def depart_party_endpoint(
             party_id=party.party_id,
             party_size=party_size,
         )
-        passports.append(
-            {
-                "user_id": str(u.id),
-                "passport": tok,
-                "party_id": party.party_id,
-                "party_size": party_size,
-                "aud": target_domain,
-                "jti": jti,
-                "expires_in_seconds": exp - iat,
-                "exp": exp,
-            }
-        )
+        p_entry = {
+            "user_id": str(u.id),
+            "passport": tok,
+            "party_id": party.party_id,
+            "party_size": party_size,
+            "aud": target_domain,
+            "jti": jti,
+            "expires_in_seconds": exp - iat,
+            "exp": exp,
+        }
+        all_passports.append((u.id, p_entry))
+        if u.id == auth.user.id:
+            caller_passports.append(p_entry)
 
     reservation_status: dict[str, Any] = {"reserved": False, "reason": "no_peer_base_url"}
     if peer_base_url is not None:
@@ -1030,6 +1032,18 @@ async def depart_party_endpoint(
     summary = updated_party.to_dict() if updated_party is not None else party.to_dict()
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
     if ws_hub is not None:
+        # Deliver each member's bearer Guest Passport exclusively to that member.
+        for recipient_uid, p_entry in all_passports:
+            await ws_hub.send_to_user(
+                recipient_uid,
+                "party_depart",
+                {
+                    "channel_id": str(ch_id),
+                    "target_domain": target_domain,
+                    "target_channel_id": str(payload.target_channel_id),
+                    "passport": p_entry,
+                },
+            )
         await ws_hub.broadcast_channel(
             ch_id,
             member_ids,
@@ -1038,7 +1052,7 @@ async def depart_party_endpoint(
         )
     return {
         "party": summary,
-        "passports": passports,
+        "passports": caller_passports,
         "reservation": reservation_status,
     }
 
@@ -1496,7 +1510,7 @@ async def webfinger(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> Response:
     """RFC 7033 WebFinger discovery returning ``application/jrd+json``."""
-    check_rate_limit(request, "webfinger", limit=60, window_seconds=60)
+    await acheck_rate_limit(request, "webfinger", limit=60, window_seconds=60)
     raw = resource.strip()
     if not raw.lower().startswith("acct:"):
         raise HTTPException(
@@ -1525,7 +1539,16 @@ async def webfinger(
             )
         )
     ).scalar_one_or_none()
-    if user is None:
+    hide_webfinger = user is None
+    if user is not None:
+        if bool(getattr(user, "federation_discoverability_override", False)):
+            hide_webfinger = (
+                getattr(user, "federation_discoverability", "leases_only") == "leases_only"
+            )
+        else:
+            mode = (getattr(user, "inbound_reachability", "peered_servers") or "peered_servers")
+            hide_webfinger = mode.strip().lower() in ("friends_only", "contact_card_only")
+    if hide_webfinger:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Resource not found",
@@ -1561,18 +1584,36 @@ async def webfinger(
 @router.put("/api/v1/users/me/reachability")
 async def update_my_reachability(
     payload: UpdateReachabilityRequest,
+    request: Request,
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> dict[str, Any]:
-    """Set the caller's ``inbound_reachability`` policy."""
+    """Set ``inbound_reachability`` and auto-sync ``federation_discoverability``."""
+    from campfire_server.db.models import derive_discoverability_from_reachability
+    from campfire_server.security.deps import invalidate_auth_cache
+
     ensure_not_bot(auth, "Bots cannot configure reachability")
     ensure_not_guest(auth, "Guests cannot configure reachability")
     user = await db.get(User, auth.user.id)
     if user is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
     user.inbound_reachability = payload.inbound_reachability
+    user.federation_discoverability_override = False
+    user.federation_discoverability = derive_discoverability_from_reachability(
+        payload.inbound_reachability
+    )
+    if payload.quarantine_unpeered_requests is not None:
+        user.quarantine_unpeered_requests = bool(payload.quarantine_unpeered_requests)
     await db.commit()
-    return {"inbound_reachability": user.inbound_reachability}
+    invalidate_auth_cache(request, user_id=user.id)
+    return {
+        "inbound_reachability": user.inbound_reachability,
+        "federation_discoverability": user.federation_discoverability,
+        "federation_discoverability_override": False,
+        "quarantine_unpeered_requests": bool(
+            getattr(user, "quarantine_unpeered_requests", True)
+        ),
+    }
 
 
 @router.get("/api/v1/users/me/contact-cards", response_model=list[ContactCardPublic])
@@ -1818,7 +1859,7 @@ async def upload_visit_key_envelopes(
             )
 
     eligible_user_ids = {str(uid).lower() for uid in await _get_channel_member_ids(db, channel)}
-    eligible_user_ids.update(room_state.occupant_ids(channel.id))
+    eligible_user_ids.update(await room_state.aoccupant_ids(channel.id))
     # Also include valid non-expired guest grant holders on private channels (if any).
     now_check = datetime.now(UTC)
     rec_owner_ids = {k.user_id for k in rec_key_rows}

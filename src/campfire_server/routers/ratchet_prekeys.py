@@ -68,7 +68,7 @@ from campfire_server.security.deps import (
     get_current_auth,
     get_db,
 )
-from campfire_server.security.rate_limit import check_rate_limit
+from campfire_server.security.rate_limit import acheck_rate_limit
 from campfire_server.security.tokens import b64_encode, decode_b64_bytes
 from campfire_server.ws_hub import AppWsHub
 
@@ -322,7 +322,7 @@ async def upload_prekeys(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> UploadPrekeysResponse:
     """Upload or rotate caller device's PQ-hybrid SPK and add OPKs."""
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "prekeys_upload",
         limit=30,
@@ -412,6 +412,11 @@ async def upload_prekeys(
             )
         )
     else:
+        if payload.signed_prekey_id < existing_bundle.signed_prekey_id:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="signed_prekey_id must be monotonically non-decreasing",
+            )
         existing_bundle.signed_prekey_id = payload.signed_prekey_id
         existing_bundle.spk_x25519_pub = spk_x25519_pub
         existing_bundle.spk_mlkem_pub = spk_mlkem_pub
@@ -533,13 +538,21 @@ async def claim_user_prekeys(
     """Claim prekey bundles for ``user_id``'s active devices, consuming 1 OPK per device."""
     ensure_not_guest(auth)
     ensure_not_bot(auth)
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "prekeys_claim",
         limit=60,
         window_seconds=60,
         extra_key=str(auth.user.id),
     )
+    if user_id != auth.user.id:
+        await acheck_rate_limit(
+            request,
+            "prekeys_claim_pair",
+            limit=10,
+            window_seconds=60,
+            extra_key=f"{auth.user.id}:{user_id}",
+        )
     target = await db.get(User, user_id)
     if target is None or target.status != "active" or target.is_banned:
         raise HTTPException(
@@ -569,12 +582,13 @@ async def s2s_claim_user_prekeys(
 ) -> PrekeyBundlesResponse:
     """Signed S2S endpoint returning prekey bundles for a local active non-bot user."""
     verified = await verify_s2s_request(request, db, require_peered=False)
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "s2s_prekeys_claim_origin",
         limit=60,
         window_seconds=60,
         extra_key=verified.origin_domain,
+        include_ip=False,
     )
     allowed, deny_reason = await check_dm_domain_allowed(
         db, verified.origin_domain, trust_tier=verified.trust_tier
@@ -626,14 +640,9 @@ async def s2s_claim_user_prekeys(
         )
     ).scalar_one_or_none()
     if target is None or target.status != "active" or target.is_banned:
-        if verified.trust_tier == "lease":
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="peer_not_trusted",
-            )
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="User not found",
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="peer_not_trusted",
         )
     if verified.trust_tier == "lease":
         from campfire_server.federation.constellation import has_active_dm_lease
@@ -644,12 +653,21 @@ async def s2s_claim_user_prekeys(
                 detail="peer_not_trusted",
             )
 
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "s2s_prekeys_claim_target",
         limit=30,
         window_seconds=60,
         extra_key=str(target.id),
+        include_ip=False,
+    )
+    await acheck_rate_limit(
+        request,
+        "s2s_prekeys_claim_pair",
+        limit=10,
+        window_seconds=60,
+        extra_key=f"{verified.origin_domain}:{target.id}",
+        include_ip=False,
     )
 
     direct_block = (
@@ -705,6 +723,13 @@ async def update_channel_retention(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Only staff may update channel retention settings",
         )
+    await acheck_rate_limit(
+        request,
+        "channel_retention_update",
+        limit=20,
+        window_seconds=60,
+        extra_key=str(auth.user.id),
+    )
     await ensure_staff_mfa_enrolled(db, auth)
     channel = await ensure_channel_access(
         db, channel_id, auth.user.id, scoped_channel_id=auth.scoped_channel_id
@@ -1039,7 +1064,7 @@ async def ack_dm_messages(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> DmAckResponse:
     """Acknowledge receipt of queued 1:1 DM messages on the caller's active device."""
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "dm_ack",
         limit=120,

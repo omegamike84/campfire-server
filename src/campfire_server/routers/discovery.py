@@ -49,7 +49,7 @@ from campfire_server.security.deps import (
     get_db,
     require_role,
 )
-from campfire_server.security.rate_limit import check_rate_limit
+from campfire_server.security.rate_limit import acheck_rate_limit
 from campfire_server.security.server_secrets import NEXUS_ADMIN_CONTACT_PURPOSE
 from campfire_server.security.ssrf import (
     SsrfValidationError,
@@ -196,7 +196,7 @@ async def get_server_card(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> ServerCardEnvelopeResponse:
     """Return this server's PQ-signed Server Card if explicitly opted in."""
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "federation_card",
         limit=_DISCOVERY_RATE_LIMIT,
@@ -230,7 +230,7 @@ async def get_federation_directory(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> FederationDirectoryResponse:
     """Return local card (if opted in) and cached verified 1-2 hop peer cards."""
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "federation_directory",
         limit=_DISCOVERY_RATE_LIMIT,
@@ -409,6 +409,9 @@ async def update_admin_discovery_settings(
     await db.commit()
     await db.refresh(server_cfg)
     invalidate_local_server_card_cache(request.app.state)
+    from campfire_server.info_cache import invalidate_info_cache
+
+    invalidate_info_cache(request)
     return await _build_settings_response(db, server_cfg)
 
 
@@ -443,16 +446,25 @@ async def trigger_nexus_checkin(
 # ---------------------------------------------------------------------------
 
 
+class EndorsedMeshPeerPublic(BaseModel):
+    nexus_id: str
+    url: str
+    accept_failover: bool = True
+    roster_expires_at: int | None = None
+
+
 class ConstellationHubPublic(BaseModel):
     id: UUID
     nexus_url: str
     nexus_id: str | None = None
     endorsed_mesh_peers_count: int = 0
+    endorsed_mesh_peers: list[EndorsedMeshPeerPublic] = Field(default_factory=list)
     active_failover_url: str | None = None
     active_failover_nexus_id: str | None = None
     send_telemetry: bool = False
     list_publicly: bool = False
     enable_constellation_dms: bool = False
+    trust_hop1_vouchers: bool = True
     has_cached_voucher: bool = False
     voucher_expires_at: datetime | None = None
     last_synced_at: datetime | None = None
@@ -468,7 +480,9 @@ class CreateConstellationHubRequest(BaseModel):
     send_telemetry: bool = False
     list_publicly: bool = False
     enable_constellation_dms: bool = False
+    trust_hop1_vouchers: bool = True
     bootstrap: bool = True
+    invite_token: str | None = Field(default=None, max_length=256)
 
 
 class UpdateConstellationHubRequest(BaseModel):
@@ -477,6 +491,8 @@ class UpdateConstellationHubRequest(BaseModel):
     send_telemetry: bool | None = None
     list_publicly: bool | None = None
     enable_constellation_dms: bool | None = None
+    trust_hop1_vouchers: bool | None = None
+    invite_token: str | None = Field(default=None, max_length=256)
 
 
 class ConstellationSyncResponse(BaseModel):
@@ -488,16 +504,37 @@ class ConstellationSyncResponse(BaseModel):
 
 
 def _hub_to_public(hub: FederationConstellation) -> ConstellationHubPublic:
+    endorsed: list[EndorsedMeshPeerPublic] = []
+    for raw_peer in hub.endorsed_mesh_peers_json or []:
+        if not isinstance(raw_peer, dict):
+            continue
+        pid = str(raw_peer.get("nexus_id") or "").strip().lower()
+        purl = str(raw_peer.get("url") or "").strip()
+        if not pid or not purl:
+            continue
+        r_exp = raw_peer.get("roster_expires_at")
+        endorsed.append(
+            EndorsedMeshPeerPublic(
+                nexus_id=pid,
+                url=purl,
+                accept_failover=bool(raw_peer.get("accept_failover", True)),
+                roster_expires_at=(
+                    r_exp if isinstance(r_exp, int) and not isinstance(r_exp, bool) else None
+                ),
+            )
+        )
     return ConstellationHubPublic(
         id=hub.id,
         nexus_url=hub.nexus_url,
         nexus_id=hub.nexus_id,
-        endorsed_mesh_peers_count=len(hub.endorsed_mesh_peers_json or []),
+        endorsed_mesh_peers_count=len(endorsed),
+        endorsed_mesh_peers=endorsed,
         active_failover_url=hub.active_failover_url,
         active_failover_nexus_id=hub.active_failover_nexus_id,
         send_telemetry=bool(hub.send_telemetry),
         list_publicly=bool(hub.list_publicly),
         enable_constellation_dms=bool(hub.enable_constellation_dms),
+        trust_hop1_vouchers=bool(getattr(hub, "trust_hop1_vouchers", True)),
         has_cached_voucher=bool(hub.cached_voucher_json),
         voucher_expires_at=hub.voucher_expires_at,
         last_synced_at=hub.last_synced_at,
@@ -574,6 +611,7 @@ async def add_constellation_hub(
         send_telemetry=bool(payload.send_telemetry),
         list_publicly=bool(payload.list_publicly),
         enable_constellation_dms=bool(payload.enable_constellation_dms),
+        trust_hop1_vouchers=bool(payload.trust_hop1_vouchers),
         created_at=now,
         updated_at=now,
     )
@@ -582,6 +620,9 @@ async def add_constellation_hub(
     db.add(hub)
     await db.commit()
     await db.refresh(hub)
+    from campfire_server.info_cache import invalidate_info_cache
+
+    invalidate_info_cache(request)
     hub_id = hub.id
     if (
         payload.bootstrap
@@ -590,7 +631,16 @@ async def add_constellation_hub(
     ):
         from campfire_server.federation.constellation import sync_constellation_hubs
 
-        await sync_constellation_hubs(request.app.state, request.app.state.db_session_factory)
+        invite_map = (
+            {hub_id: payload.invite_token.strip()}
+            if (payload.invite_token and payload.invite_token.strip())
+            else None
+        )
+        await sync_constellation_hubs(
+            request.app.state,
+            request.app.state.db_session_factory,
+            invite_tokens_by_hub_id=invite_map,
+        )
         hub = await db.get(FederationConstellation, hub_id) or hub
     return _hub_to_public(hub)
 
@@ -620,20 +670,43 @@ async def update_constellation_hub(
     if "list_publicly" in fields and payload.list_publicly is not None:
         hub.list_publicly = payload.list_publicly
         should_sync = should_sync or payload.list_publicly
+    should_invalidate_sessions = False
     if "enable_constellation_dms" in fields and payload.enable_constellation_dms is not None:
         hub.enable_constellation_dms = payload.enable_constellation_dms
+        should_invalidate_sessions = True
         if not payload.enable_constellation_dms:
             hub.cached_voucher_json = None
             hub.voucher_expires_at = None
         else:
             should_sync = True
+    if "trust_hop1_vouchers" in fields and payload.trust_hop1_vouchers is not None:
+        hub.trust_hop1_vouchers = payload.trust_hop1_vouchers
+        should_invalidate_sessions = True
+    if payload.invite_token and payload.invite_token.strip():
+        should_sync = True
     hub.updated_at = datetime.now(UTC)
     await db.commit()
     await db.refresh(hub)
+    from campfire_server.info_cache import invalidate_info_cache
+
+    invalidate_info_cache(request)
+    if should_invalidate_sessions:
+        from campfire_server.federation.constellation import invalidate_voucher_sessions
+
+        invalidate_voucher_sessions(request.app.state, clear_all=True)
     if should_sync and getattr(request.app.state, "db_session_factory", None) is not None:
         from campfire_server.federation.constellation import sync_constellation_hubs
 
-        await sync_constellation_hubs(request.app.state, request.app.state.db_session_factory)
+        invite_map = (
+            {hub_id: payload.invite_token.strip()}
+            if (payload.invite_token and payload.invite_token.strip())
+            else None
+        )
+        await sync_constellation_hubs(
+            request.app.state,
+            request.app.state.db_session_factory,
+            invite_tokens_by_hub_id=invite_map,
+        )
         hub = await db.get(FederationConstellation, hub_id) or hub
     return _hub_to_public(hub)
 
@@ -644,6 +717,7 @@ async def update_constellation_hub(
 )
 async def delete_constellation_hub(
     hub_id: UUID,
+    request: Request,
     _auth: AuthContext = Depends(require_role("owner", "admin")),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> None:
@@ -655,6 +729,11 @@ async def delete_constellation_hub(
         )
     await db.delete(hub)
     await db.commit()
+    from campfire_server.federation.constellation import invalidate_voucher_sessions
+    from campfire_server.info_cache import invalidate_info_cache
+
+    invalidate_info_cache(request)
+    invalidate_voucher_sessions(request.app.state, clear_all=True)
 
 
 @router.post("/api/v1/admin/constellations/sync", response_model=ConstellationSyncResponse)

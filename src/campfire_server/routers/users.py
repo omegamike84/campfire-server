@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from typing import Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
@@ -13,6 +14,8 @@ from campfire_server.db.models import (
     AiAgentConfig,
     Friendship,
     User,
+    derive_discoverability_from_reachability,
+    effective_user_discoverability,
     effective_username,
     format_user_handle,
 )
@@ -27,7 +30,7 @@ from campfire_server.security.deps import (
     invalidate_auth_cache,
 )
 from campfire_server.security.images import validate_image_bytes
-from campfire_server.security.rate_limit import check_rate_limit
+from campfire_server.security.rate_limit import acheck_rate_limit
 from campfire_server.security.tokens import decode_b64_bytes
 from campfire_server.ws_hub import AppWsHub
 
@@ -52,6 +55,16 @@ class UserDirectoryEntry(BaseModel):
     has_avatar: bool = False
     avatar_sha256: str | None = None
     ai_agent: AiAgentBadgePublic | None = None
+    inbound_reachability: Literal[
+        "friends_only",
+        "peered_servers",
+        "constellation_servers",
+        "message_requests",
+        "contact_card_only",
+    ] = "peered_servers"
+    federation_discoverability: Literal["leases_only", "constellation", "anyone"] = "leases_only"
+    federation_discoverability_override: bool = False
+    quarantine_unpeered_requests: bool = True
 
 
 class UserDirectoryWithPresence(UserDirectoryEntry):
@@ -66,6 +79,13 @@ class UserDirectoryPageResponse(BaseModel):
     items: list[UserDirectoryWithPresence]
     has_more: bool
     next_cursor: str | None = None
+
+
+class UpdateDiscoverabilityRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    federation_discoverability: Literal["leases_only", "constellation", "anyone"] | None = None
+    reset_to_auto: bool = False
 
 
 class UpdateAvatarRequest(BaseModel):
@@ -94,6 +114,16 @@ def _user_to_profile(
         has_avatar=has_avatar,
         avatar_sha256=user.avatar_sha256 if has_avatar else None,
         ai_agent=ai_agent,
+        inbound_reachability=(
+            getattr(user, "inbound_reachability", None) or "peered_servers"
+        ),  # type: ignore[arg-type]
+        federation_discoverability=effective_user_discoverability(user),  # type: ignore[arg-type]
+        federation_discoverability_override=bool(
+            getattr(user, "federation_discoverability_override", False)
+        ),
+        quarantine_unpeered_requests=bool(
+            getattr(user, "quarantine_unpeered_requests", True)
+        ),
     )
 
 
@@ -136,6 +166,47 @@ async def get_my_profile(
                 provider_label=ai_cfg.provider_label,
             )
     return _user_to_profile(auth.user, ai_agent=ai_badge)
+
+
+@router.put("/me/federation-discoverability")
+async def update_my_federation_discoverability(
+    payload: UpdateDiscoverabilityRequest,
+    request: Request,
+    auth: AuthContext = Depends(get_current_auth),  # noqa: B008
+    db: AsyncSession = Depends(get_db),  # noqa: B008
+) -> dict[str, str | bool]:
+    """Update the caller's per-user S2S key/avatar discoverability preference."""
+    ensure_not_bot(auth)
+    ensure_not_guest(auth)
+    await acheck_rate_limit(
+        request,
+        "user_pref_update",
+        limit=20,
+        window_seconds=60,
+        extra_key=str(auth.user.id),
+    )
+    user = await db.get(User, auth.user.id)
+    if user is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+    if payload.reset_to_auto:
+        user.federation_discoverability_override = False
+        user.federation_discoverability = derive_discoverability_from_reachability(
+            user.inbound_reachability
+        )
+    elif payload.federation_discoverability is None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="Either federation_discoverability or reset_to_auto=true is required",
+        )
+    else:
+        user.federation_discoverability = payload.federation_discoverability
+        user.federation_discoverability_override = True
+    await db.commit()
+    invalidate_auth_cache(request, user_id=user.id)
+    return {
+        "federation_discoverability": user.federation_discoverability,
+        "federation_discoverability_override": bool(user.federation_discoverability_override),
+    }
 
 
 @router.get("", response_model=list[UserDirectoryWithPresence] | UserDirectoryPageResponse)
@@ -253,7 +324,7 @@ async def upload_my_avatar(
 ) -> UserDirectoryEntry:
     """Upload or replace the caller's profile avatar (PNG/WebP, 16..256 px, <= 256 KiB)."""
     ensure_not_guest(auth, "Guests cannot modify avatars on this server")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "user_avatar_update",
         limit=10,
@@ -308,7 +379,7 @@ async def delete_my_avatar(
 ) -> UserDirectoryEntry:
     """Clear the caller's profile avatar."""
     ensure_not_guest(auth, "Guests cannot modify avatars on this server")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "user_avatar_delete",
         limit=10,
@@ -349,7 +420,7 @@ async def get_user_avatar(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> Response:
     """Serve a user's avatar with strict CSP/nosniff headers and ETag 304 caching."""
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "user_avatar_get",
         limit=120,

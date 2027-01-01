@@ -68,6 +68,7 @@ from campfire_server.federation.service import (
     flush_federation_outbox,
 )
 from campfire_server.federation.transport import FederationClientProtocol, HttpFederationClient
+from campfire_server.info_cache import InfoIconCache
 from campfire_server.logging_config import configure_logging
 from campfire_server.pqc import (
     HYBRID_SIG_PRIV_LEN,
@@ -144,6 +145,31 @@ _HEX_SHA384_RE = re.compile(r"^[0-9a-fA-F]{96}$")
 _ROLE_TYPE = Literal["owner", "admin", "moderator", "member"]
 
 
+class _VoucherCacheHeaderMiddleware:
+    """Pure ASGI middleware emitting ``X-Campfire-Voucher-Cached`` on 2xx S2S responses."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def _send_wrapper(message: dict[str, Any]) -> None:
+            if message.get("type") == "http.response.start":
+                status_code = int(message.get("status", 0))
+                state = scope.get("state") or {}
+                exp = state.get("voucher_cached_until")
+                if 200 <= status_code < 300 and isinstance(exp, int) and exp > 0:
+                    headers = list(message.get("headers") or [])
+                    headers.append((b"x-campfire-voucher-cached", str(exp).encode("ascii")))
+                    message = {**message, "headers": headers}
+            await send(message)
+
+        await self.app(scope, receive, _send_wrapper)
+
+
 class SceneInfo(BaseModel):
     scene_id: str
     display_name: str
@@ -172,6 +198,7 @@ class ServerInfoResponse(BaseModel):
     ] = "peered_only"
     allow_contact_card_dms: bool = False
     constellation_nexus_ids: list[str] = Field(default_factory=list)
+    s2s_intro_pow_difficulty_bits: int = 0
     require_invite: bool
     max_stream_bitrate_kbps: int = 6000
     max_concurrent_streams: int = 4
@@ -487,6 +514,9 @@ async def reap_expired_guest_grants(
     session_factory: Any,
 ) -> dict[str, int]:
     """Expire stale ``FederatedGuestGrant`` rows, purge envelopes, evict LiveKit & rotate CEK."""
+    from campfire_server.routers.federation import prune_expired_guest_channel_scopes
+
+    prune_expired_guest_channel_scopes(app_state)
     if session_factory is None:
         return {"grants_expired": 0, "channels_affected": 0}
     now = datetime.now(UTC)
@@ -571,7 +601,10 @@ async def reap_expired_guest_grants(
     if ws_hub is not None:
         for uid in plan.revoked_user_ids:
             if uid not in users_with_remaining_grants:
-                ws_hub.clear_guest_channels(uid)
+                if hasattr(ws_hub, "aclear_guest_channels"):
+                    await ws_hub.aclear_guest_channels(uid)
+                else:
+                    ws_hub.clear_guest_channels(uid)
     return {
         "grants_expired": expired_count,
         "channels_affected": len(plan.affected_channels),
@@ -583,18 +616,38 @@ async def cleanup_postgres_scale_tables(
     *,
     overflow_max_age_seconds: float = _WS_OVERFLOW_MAX_AGE_SECONDS,
 ) -> dict[str, int]:
-    """Reap expired ``distributed_rate_limits`` and stale ``ws_pubsub_overflow`` rows."""
+    """Reap expired ``distributed_rate_limits``, ``ws_pubsub_overflow``, and ``gscope:*`` rows."""
     if session_factory is None:
-        return {"rate_limits_deleted": 0, "ws_overflow_deleted": 0}
-    from campfire_server.scale import PostgresRateLimiter, PostgresWsFanout
+        return {"rate_limits_deleted": 0, "ws_overflow_deleted": 0, "gscopes_deleted": 0}
+    from campfire_server.scale import PostgresRateLimiter, PostgresRoomBackend, PostgresWsFanout
 
     rl_deleted = await PostgresRateLimiter(session_factory).cleanup_expired()
     overflow_deleted = await PostgresWsFanout(session_factory).cleanup_overflow(
         max_age_seconds=overflow_max_age_seconds
     )
+    gscopes_deleted = 0
+    rb = PostgresRoomBackend(session_factory)
+    now = datetime.now(UTC)
+    for gkey in await rb.list_keys("gscope:"):
+        raw = await rb.get_room(gkey)
+        if not raw or "expires_at" not in raw:
+            await rb.delete_room(gkey)
+            gscopes_deleted += 1
+            continue
+        try:
+            exp = datetime.fromisoformat(str(raw["expires_at"]))
+            if exp.tzinfo is None:
+                exp = exp.replace(tzinfo=UTC)
+            if exp <= now:
+                await rb.delete_room(gkey)
+                gscopes_deleted += 1
+        except ValueError:
+            await rb.delete_room(gkey)
+            gscopes_deleted += 1
     return {
         "rate_limits_deleted": rl_deleted,
         "ws_overflow_deleted": overflow_deleted,
+        "gscopes_deleted": gscopes_deleted,
     }
 
 
@@ -687,6 +740,10 @@ def create_app(
             while True:
                 await asyncio.sleep(_MAINTENANCE_INTERVAL_SECONDS)
                 try:
+                    if not await app.state.leader_election.try_acquire_or_renew(
+                        "maintenance", ttl_seconds=max(60.0, _MAINTENANCE_INTERVAL_SECONDS * 2)
+                    ):
+                        continue
                     summary = await run_maintenance_sweep(
                         app.state.db_session_factory,
                         cfg.uploads_dir,
@@ -710,6 +767,10 @@ def create_app(
             while True:
                 await asyncio.sleep(_GUEST_REAPER_INTERVAL_SECONDS)
                 try:
+                    if not await app.state.leader_election.try_acquire_or_renew(
+                        "guest_reaper", ttl_seconds=max(60.0, _GUEST_REAPER_INTERVAL_SECONDS * 2)
+                    ):
+                        continue
                     reap_summary = await reap_expired_guest_grants(
                         app.state,
                         app.state.db_session_factory,
@@ -728,6 +789,11 @@ def create_app(
             while True:
                 await asyncio.sleep(_MESSAGE_REAPER_INTERVAL_SECONDS)
                 try:
+                    if not await app.state.leader_election.try_acquire_or_renew(
+                        "message_reaper",
+                        ttl_seconds=max(60.0, _MESSAGE_REAPER_INTERVAL_SECONDS * 2),
+                    ):
+                        continue
                     reap_summary = await reap_expired_messages(
                         app.state,
                         app.state.db_session_factory,
@@ -749,6 +815,10 @@ def create_app(
             while True:
                 await asyncio.sleep(_OUTBOX_TICK_INTERVAL_SECONDS)
                 try:
+                    if not await app.state.leader_election.try_acquire_or_renew(
+                        "outbox_tick", ttl_seconds=max(30.0, _OUTBOX_TICK_INTERVAL_SECONDS * 2)
+                    ):
+                        continue
                     db_factory = app.state.db_session_factory
                     if db_factory is None:
                         continue
@@ -778,6 +848,11 @@ def create_app(
             while True:
                 await asyncio.sleep(_DISCOVERY_SYNC_INTERVAL_SECONDS)
                 try:
+                    if not await app.state.leader_election.try_acquire_or_renew(
+                        "discovery_sync",
+                        ttl_seconds=max(120.0, _DISCOVERY_SYNC_INTERVAL_SECONDS * 2),
+                    ):
+                        continue
                     db_factory = app.state.db_session_factory
                     if db_factory is None:
                         continue
@@ -822,6 +897,10 @@ def create_app(
                     await asyncio.sleep(300)
                 first_tick = False
                 try:
+                    if not await app.state.leader_election.try_acquire_or_renew(
+                        "constellation_sync", ttl_seconds=600.0
+                    ):
+                        continue
                     db_factory = app.state.db_session_factory
                     if db_factory is None:
                         continue
@@ -841,6 +920,11 @@ def create_app(
             while True:
                 await asyncio.sleep(_DM_CALL_REAPER_INTERVAL_SECONDS)
                 try:
+                    if not await app.state.leader_election.try_acquire_or_renew(
+                        "dm_call_reaper",
+                        ttl_seconds=max(30.0, _DM_CALL_REAPER_INTERVAL_SECONDS * 2),
+                    ):
+                        continue
                     expired_calls = await app.state.dm_calls.expire_stale_rings()
                     if not expired_calls:
                         continue
@@ -889,6 +973,11 @@ def create_app(
             while True:
                 await asyncio.sleep(_SCALE_CLEANUP_INTERVAL_SECONDS)
                 try:
+                    if not await app.state.leader_election.try_acquire_or_renew(
+                        "scale_cleanup",
+                        ttl_seconds=max(120.0, _SCALE_CLEANUP_INTERVAL_SECONDS * 2),
+                    ):
+                        continue
                     cleanup_summary = await cleanup_postgres_scale_tables(
                         app.state.db_session_factory
                     )
@@ -977,7 +1066,7 @@ def create_app(
                 if callable(stop_fanout):
                     await stop_fanout()
 
-        for resource_attr in ("distributed_rate_limiter", "room_backend"):
+        for resource_attr in ("leader_election", "distributed_rate_limiter", "room_backend"):
             resource = getattr(app.state, resource_attr, None)
             aclose = getattr(resource, "aclose", None)
             if callable(aclose):
@@ -1009,11 +1098,20 @@ def create_app(
     app.state.server_sig_fingerprint_sha384 = server_fp_hex
     app.state.db_engine = db_engine
     app.state.db_session_factory = active_session_factory
+    from campfire_server.scale import InMemoryLeaderElection
+
     dist_rate_limiter: Any | None = None
     room_backend: Any | None = None
     ws_fanout_backend: Any | None = None
+    leader_election: Any = InMemoryLeaderElection()
+    if cfg.scale_backend == "redis":
+        redis_url_val = cfg.redis_url.get_secret_value().strip() if cfg.redis_url else ""
+        if not redis_url_val:
+            raise ValueError("CAMPFIRE_REDIS_URL is required when CAMPFIRE_SCALE_BACKEND=redis")
+
     if cfg.scale_backend == "postgres" and active_session_factory is not None:
         from campfire_server.scale import (
+            PostgresLeaderElection,
             PostgresRateLimiter,
             PostgresRoomBackend,
             PostgresWsFanout,
@@ -1021,22 +1119,27 @@ def create_app(
 
         dist_rate_limiter = PostgresRateLimiter(active_session_factory)
         room_backend = PostgresRoomBackend(active_session_factory)
+        leader_election = PostgresLeaderElection(
+            active_session_factory,
+            worker_id=cfg.worker_id,
+            room_backend=room_backend,
+        )
         ws_fanout_backend = PostgresWsFanout(
             active_session_factory,
             worker_id=cfg.worker_id,
         )
     elif cfg.scale_backend == "redis":
         from campfire_server.scale import (
+            RedisLeaderElection,
             RedisRateLimiter,
             RedisRoomBackend,
             RedisWsFanout,
         )
 
         redis_url_val = cfg.redis_url.get_secret_value().strip() if cfg.redis_url else ""
-        if not redis_url_val:
-            raise ValueError("CAMPFIRE_REDIS_URL is required when CAMPFIRE_SCALE_BACKEND=redis")
         dist_rate_limiter = RedisRateLimiter(redis_url_val)
         room_backend = RedisRoomBackend(redis_url_val)
+        leader_election = RedisLeaderElection(redis_url_val, worker_id=cfg.worker_id)
         ws_fanout_backend = RedisWsFanout(
             redis_url_val,
             worker_id=cfg.worker_id,
@@ -1045,14 +1148,44 @@ def create_app(
     app.state.rate_limiter = SlidingWindowRateLimiter()
     app.state.distributed_rate_limiter = dist_rate_limiter
     app.state.room_backend = room_backend
+    app.state.leader_election = leader_election
     app.state.auth_cache = AuthSessionCache()
+    from campfire_server.federation.constellation import (
+        ConstellationVoucherSessionCache,
+        OutboundVoucherSessionCache,
+    )
+
+    app.state.inbound_voucher_sessions = ConstellationVoucherSessionCache()
+    app.state.outbound_voucher_sessions = OutboundVoucherSessionCache()
+    app.add_middleware(_VoucherCacheHeaderMiddleware)
+    app.state.info_icon_cache = InfoIconCache()
     app.state.healthz_cache = None
     app.state.healthz_lock_by_loop = {}
     app.state.room_manifests = room_manifests or RoomManifestRegistry(cfg.room_manifests_dir)
-    app.state.room_state = room_state or RoomStateManager()
-    app.state.dm_calls = dm_calls_manager or DmCallManager()
+    app.state.room_state = room_state or RoomStateManager(backend=room_backend)
+    app.state.dm_calls = dm_calls_manager or DmCallManager(backend=room_backend)
     app.state.campfire_lit_state = hearth.CampfireLitTracker()
     app.state.ws_hub = ws_hub or AppWsHub(fanout_backend=ws_fanout_backend)
+    if hasattr(app.state.ws_hub, "set_auth_cache"):
+        app.state.ws_hub.set_auth_cache(app.state.auth_cache)
+    if active_session_factory is not None and hasattr(app.state.ws_hub, "set_member_resolver"):
+
+        async def _resolve_channel_members(channel_id_str: str) -> set[str] | None:
+            from campfire_server.db.models import ChannelMember
+
+            try:
+                cid = UUID(channel_id_str)
+            except ValueError:
+                return None
+            async with active_session_factory() as db_session:
+                rows = (
+                    await db_session.execute(
+                        select(ChannelMember.user_id).where(ChannelMember.channel_id == cid)
+                    )
+                ).scalars().all()
+                return {str(uid).lower() for uid in rows}
+
+        app.state.ws_hub.set_member_resolver(_resolve_channel_members)
     if hasattr(app.state.ws_hub, "set_activity_cleared_callback"):
 
         async def _on_disconnect_activity_cleared(
@@ -1086,7 +1219,15 @@ def create_app(
         )
 
     @app.get("/api/v1/info", response_model=ServerInfoResponse, tags=["discovery"])
-    async def get_server_info() -> ServerInfoResponse:
+    async def get_server_info(request: Request) -> ServerInfoResponse:
+        from campfire_server.security.rate_limit import acheck_rate_limit
+
+        await acheck_rate_limit(request, "public_info", limit=180, window_seconds=60)
+        info_cache: InfoIconCache | None = getattr(app.state, "info_icon_cache", None)
+        if info_cache is not None:
+            cached_info = info_cache.get_info()
+            if cached_info is not None:
+                return cached_info
         server_cfg: ServerSettings | None = None
         adv_nexus_ids: list[str] = []
         db_factory = getattr(app.state, "db_session_factory", None)
@@ -1096,12 +1237,15 @@ def create_app(
                     server_cfg = await db_session.get(ServerSettings, 1)
                     from campfire_server.federation.constellation import (
                         get_advertised_constellation_nexus_ids,
+                        is_contact_card_intro_allowed,
                     )
 
                     adv_nexus_ids = await get_advertised_constellation_nexus_ids(db_session)
             except (SQLAlchemyError, OSError):
                 server_cfg = None
                 adv_nexus_ids = []
+        else:
+            from campfire_server.federation.constellation import is_contact_card_intro_allowed
 
         caps = list(cfg.capabilities)
         for cap in (
@@ -1185,8 +1329,10 @@ def create_app(
             else cfg.default_campfire_scene_id
         )
 
+        from campfire_server.federation.pow import effective_intro_pow_bits
+
         has_icon = bool(server_cfg and server_cfg.icon_sha256)
-        return ServerInfoResponse(
+        info_payload = ServerInfoResponse(
             server_version=cfg.server_version,
             api_version=cfg.api_version,
             min_client_version=cfg.min_client_version,
@@ -1202,9 +1348,10 @@ def create_app(
                 server_cfg.dm_federation_policy if server_cfg is not None else "peered_only"
             ),  # type: ignore[arg-type]
             allow_contact_card_dms=(
-                bool(server_cfg.allow_contact_card_dms) if server_cfg is not None else False
+                is_contact_card_intro_allowed(server_cfg) if server_cfg is not None else False
             ),
             constellation_nexus_ids=adv_nexus_ids,
+            s2s_intro_pow_difficulty_bits=effective_intro_pow_bits(app.state, server_cfg),
             require_invite=server_cfg.require_invite if server_cfg else cfg.require_invite,
             max_stream_bitrate_kbps=server_cfg.max_stream_bitrate_kbps if server_cfg else 6000,
             max_concurrent_streams=server_cfg.max_concurrent_streams if server_cfg else 4,
@@ -1224,27 +1371,47 @@ def create_app(
                 server_cfg.latest_migration_cert_json if server_cfg is not None else None
             ),
         )
+        if info_cache is not None and db_factory is not None:
+            info_cache.set_info(info_payload)
+        return info_payload
 
     @app.get("/api/v1/server-icon", tags=["discovery"])
     async def get_server_icon(request: Request) -> Response:
+        from campfire_server.security.rate_limit import acheck_rate_limit
+
+        await acheck_rate_limit(request, "public_server_icon", limit=180, window_seconds=60)
+        info_cache: InfoIconCache | None = getattr(app.state, "info_icon_cache", None)
         icon_sha256: str | None = None
         icon_mime: str | None = None
-        db_factory = getattr(app.state, "db_session_factory", None)
-        if db_factory is not None:
-            try:
-                async with db_factory() as db_session:
-                    meta_row = (
-                        await db_session.execute(
-                            select(ServerSettings.icon_sha256, ServerSettings.icon_mime).where(
-                                ServerSettings.id == 1
+        icon_bytes: bytes | None = None
+        cache_hit = False
+        if info_cache is not None:
+            cache_hit, icon_sha256, icon_mime, icon_bytes = info_cache.get_icon()
+
+        if not cache_hit:
+            db_factory = getattr(app.state, "db_session_factory", None)
+            if db_factory is not None:
+                try:
+                    async with db_factory() as db_session:
+                        icon_row = (
+                            await db_session.execute(
+                                select(
+                                    ServerSettings.icon_sha256,
+                                    ServerSettings.icon_mime,
+                                    ServerSettings.icon_bytes,
+                                ).where(ServerSettings.id == 1)
                             )
-                        )
-                    ).first()
-                    if meta_row is not None:
-                        icon_sha256, icon_mime = meta_row
-            except (SQLAlchemyError, OSError):
-                icon_sha256 = None
-        if not icon_sha256:
+                        ).first()
+                        if icon_row is not None:
+                            icon_sha256, icon_mime, icon_bytes = icon_row
+                except (SQLAlchemyError, OSError):
+                    icon_sha256 = None
+                    icon_mime = None
+                    icon_bytes = None
+            if info_cache is not None:
+                info_cache.set_icon(icon_sha256, icon_mime, icon_bytes)
+
+        if not icon_sha256 or not icon_bytes:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="No server icon configured",
@@ -1258,23 +1425,6 @@ def create_app(
         }
         if request.headers.get("if-none-match", "").strip() == etag:
             return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers=headers)
-
-        icon_bytes: bytes | None = None
-        if db_factory is not None:
-            try:
-                async with db_factory() as db_session:
-                    icon_bytes = (
-                        await db_session.execute(
-                            select(ServerSettings.icon_bytes).where(ServerSettings.id == 1)
-                        )
-                    ).scalar_one_or_none()
-            except (SQLAlchemyError, OSError):
-                icon_bytes = None
-        if not icon_bytes:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail="No server icon configured",
-            )
         return Response(
             content=icon_bytes,
             media_type=icon_mime or "image/png",

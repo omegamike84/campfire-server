@@ -68,7 +68,7 @@ from campfire_server.security.deps import (
     require_role,
 )
 from campfire_server.security.images import validate_image_bytes
-from campfire_server.security.rate_limit import check_rate_limit
+from campfire_server.security.rate_limit import acheck_rate_limit
 from campfire_server.security.server_secrets import (
     decrypt_mod_log_note,
     encrypt_mod_log_note,
@@ -902,7 +902,10 @@ async def ban_user(
     invalidate_auth_cache(request, user_id=target_id)
     if ws_hub is not None:
         if target_is_guest:
-            ws_hub.clear_guest_channels(target_id)
+            if hasattr(ws_hub, "aclear_guest_channels"):
+                await ws_hub.aclear_guest_channels(target_id)
+            else:
+                ws_hub.clear_guest_channels(target_id)
         await ws_hub.disconnect_user(target_id, code=4403, reason="banned")
         await ws_hub.broadcast_all(
             "member_updated",
@@ -1493,6 +1496,9 @@ async def update_admin_settings(
 
     await db.commit()
     await db.refresh(row)
+    from campfire_server.info_cache import invalidate_info_cache
+
+    invalidate_info_cache(request)
 
     for ai_bot_id in ai_agent_ids_to_disconnect:
         invalidate_auth_cache(request, user_id=ai_bot_id)
@@ -1528,7 +1534,7 @@ async def upload_server_icon(
     auth: AuthContext = Depends(require_role("owner", "admin")),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> AdminSettingsResponse:
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "admin_server_icon",
         limit=10,
@@ -1561,6 +1567,9 @@ async def upload_server_icon(
     )
     await db.commit()
     await db.refresh(row)
+    from campfire_server.info_cache import invalidate_info_cache
+
+    invalidate_info_cache(request, include_icon=True)
 
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
     await _broadcast_server_settings(ws_hub, row)
@@ -1578,7 +1587,7 @@ async def delete_server_icon(
     auth: AuthContext = Depends(require_role("owner", "admin")),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> AdminSettingsResponse:
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "admin_server_icon",
         limit=10,
@@ -1603,6 +1612,9 @@ async def delete_server_icon(
     )
     await db.commit()
     await db.refresh(row)
+    from campfire_server.info_cache import invalidate_info_cache
+
+    invalidate_info_cache(request, include_icon=True)
 
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
     await _broadcast_server_settings(ws_hub, row)
@@ -1678,7 +1690,7 @@ async def get_admin_health(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> AdminHealthResponse:
     """Return operational server health diagnostics without secrets or PII."""
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "admin_health",
         limit=30,

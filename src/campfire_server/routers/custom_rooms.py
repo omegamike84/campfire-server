@@ -50,7 +50,7 @@ from campfire_server.security.deps import (
     get_db,
     require_role,
 )
-from campfire_server.security.rate_limit import check_rate_limit
+from campfire_server.security.rate_limit import acheck_rate_limit
 from campfire_server.security.tokens import b64_encode, decode_b64_bytes
 from campfire_server.ws_hub import AppWsHub
 
@@ -217,7 +217,7 @@ async def create_custom_room(
     auth: AuthContext = Depends(require_role("owner", "admin")),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> CustomRoomPublic:
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "custom_room_create",
         limit=20,
@@ -363,6 +363,9 @@ async def create_custom_room(
 
     await db.refresh(row)
     manifests.register_custom_manifest(manifest_from_custom_room(row))
+    from campfire_server.info_cache import invalidate_info_cache
+
+    invalidate_info_cache(request)
     public = _room_to_public(row)
     await db.close()
 
@@ -390,7 +393,7 @@ async def upload_custom_room_blob(
     auth: AuthContext = Depends(require_role("owner", "admin")),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> CustomRoomPublic:
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "custom_room_blob_upload",
         limit=10,
@@ -532,6 +535,9 @@ async def delete_custom_room(
     cfg: Settings = request.app.state.settings
     await db.delete(row)
     await db.commit()
+    from campfire_server.info_cache import invalidate_info_cache
+
+    invalidate_info_cache(request)
     await db.close()
 
     manifests.unregister_custom_manifest(scene_id)

@@ -10,12 +10,19 @@ Enforces:
 from __future__ import annotations
 
 import asyncio
+import base64
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any, TypeVar
 from uuid import UUID, uuid4
+
+if TYPE_CHECKING:
+    from campfire_server.scale.room_backend import RoomStateBackend
+
+_T = TypeVar("_T")
+_NON_CHANNEL_KEY_PREFIXES = ("dmcall:", "gscope:", "leader:")
 
 DEFAULT_RESERVATION_TTL_S = 30.0
 DEFAULT_KICK_EXCLUSION_TTL_S = 900.0
@@ -715,6 +722,7 @@ class _ChannelRoom:
     occupants: dict[str, OccupantState] = field(default_factory=dict)
     reservations: dict[str, float] = field(default_factory=dict)
     reservation_domains: dict[str, str] = field(default_factory=dict)
+    reservation_names: dict[str, str] = field(default_factory=dict)
     seats: dict[str, str] = field(default_factory=dict)
     streams: dict[str, StreamSlotState] = field(default_factory=dict)
     surface_bindings: dict[str, str] = field(default_factory=dict)
@@ -739,17 +747,646 @@ def _norm_id(value: str | UUID) -> str:
     return str(value).lower()
 
 
-class RoomStateManager:
-    """In-memory authoritative state for a single async Uvicorn worker."""
+def _b64e(raw: bytes) -> str:
+    return base64.b64encode(raw).decode("ascii")
 
-    def __init__(self, *, clock: Callable[[], float] | None = None) -> None:
+
+def _b64d(value: str) -> bytes:
+    return base64.b64decode(value)
+
+
+def _serialize_booth_env(rec: BoothKeyEnvelopeRecord) -> dict[str, Any]:
+    return {
+        "channel_id": rec.channel_id,
+        "booth_id": rec.booth_id,
+        "booth_epoch": rec.booth_epoch,
+        "sender_user_id": rec.sender_user_id,
+        "sender_device_id": rec.sender_device_id,
+        "sender_ik_sig_pub": _b64e(rec.sender_ik_sig_pub),
+        "recipient_device_id": rec.recipient_device_id,
+        "kem_ciphertext": _b64e(rec.kem_ciphertext),
+        "wrapped_booth_key": _b64e(rec.wrapped_booth_key),
+        "sender_sig": _b64e(rec.sender_sig),
+        "created_at": rec.created_at.isoformat(),
+    }
+
+
+def _deserialize_booth_env(d: dict[str, Any]) -> BoothKeyEnvelopeRecord:
+    return BoothKeyEnvelopeRecord(
+        channel_id=str(d["channel_id"]),
+        booth_id=str(d["booth_id"]),
+        booth_epoch=int(d["booth_epoch"]),
+        sender_user_id=str(d["sender_user_id"]),
+        sender_device_id=str(d["sender_device_id"]),
+        sender_ik_sig_pub=_b64d(d["sender_ik_sig_pub"]),
+        recipient_device_id=str(d["recipient_device_id"]),
+        kem_ciphertext=_b64d(d["kem_ciphertext"]),
+        wrapped_booth_key=_b64d(d["wrapped_booth_key"]),
+        sender_sig=_b64d(d["sender_sig"]),
+        created_at=datetime.fromisoformat(str(d["created_at"])),
+    )
+
+
+def _serialize_table_env(rec: TableEnvelopeRecord) -> dict[str, Any]:
+    return {
+        "channel_id": rec.channel_id,
+        "table_id": rec.table_id,
+        "table_epoch": rec.table_epoch,
+        "seq": rec.seq,
+        "envelope_kind": rec.envelope_kind,
+        "sender_user_id": rec.sender_user_id,
+        "sender_device_id": rec.sender_device_id,
+        "sender_ik_sig_pub": _b64e(rec.sender_ik_sig_pub),
+        "nonce": _b64e(rec.nonce),
+        "ciphertext": _b64e(rec.ciphertext),
+        "sender_sig": _b64e(rec.sender_sig),
+        "created_at": rec.created_at.isoformat(),
+    }
+
+
+def _deserialize_table_env(d: dict[str, Any]) -> TableEnvelopeRecord:
+    return TableEnvelopeRecord(
+        channel_id=str(d["channel_id"]),
+        table_id=str(d["table_id"]),
+        table_epoch=int(d["table_epoch"]),
+        seq=int(d["seq"]),
+        envelope_kind=str(d["envelope_kind"]),
+        sender_user_id=str(d["sender_user_id"]),
+        sender_device_id=str(d["sender_device_id"]),
+        sender_ik_sig_pub=_b64d(d["sender_ik_sig_pub"]),
+        nonce=_b64d(d["nonce"]),
+        ciphertext=_b64d(d["ciphertext"]),
+        sender_sig=_b64d(d["sender_sig"]),
+        created_at=datetime.fromisoformat(str(d["created_at"])),
+    )
+
+
+def _serialize_table_slice(rec: TableSliceRecord) -> dict[str, Any]:
+    return {
+        "channel_id": rec.channel_id,
+        "table_id": rec.table_id,
+        "table_epoch": rec.table_epoch,
+        "seat_index": rec.seat_index,
+        "sender_user_id": rec.sender_user_id,
+        "sender_device_id": rec.sender_device_id,
+        "sender_ik_sig_pub": _b64e(rec.sender_ik_sig_pub),
+        "recipient_user_id": rec.recipient_user_id,
+        "recipient_device_id": rec.recipient_device_id,
+        "kem_ciphertext": _b64e(rec.kem_ciphertext),
+        "wrapped_slice": _b64e(rec.wrapped_slice),
+        "sender_sig": _b64e(rec.sender_sig),
+        "created_at": rec.created_at.isoformat(),
+    }
+
+
+def _deserialize_table_slice(d: dict[str, Any]) -> TableSliceRecord:
+    return TableSliceRecord(
+        channel_id=str(d["channel_id"]),
+        table_id=str(d["table_id"]),
+        table_epoch=int(d["table_epoch"]),
+        seat_index=int(d["seat_index"]),
+        sender_user_id=str(d["sender_user_id"]),
+        sender_device_id=str(d["sender_device_id"]),
+        sender_ik_sig_pub=_b64d(d["sender_ik_sig_pub"]),
+        recipient_user_id=str(d["recipient_user_id"]),
+        recipient_device_id=str(d["recipient_device_id"]),
+        kem_ciphertext=_b64d(d["kem_ciphertext"]),
+        wrapped_slice=_b64d(d["wrapped_slice"]),
+        sender_sig=_b64d(d["sender_sig"]),
+        created_at=datetime.fromisoformat(str(d["created_at"])),
+    )
+
+
+def _serialize_party_env(rec: PartyWhisperEnvelopeRecord) -> dict[str, Any]:
+    return {
+        "channel_id": rec.channel_id,
+        "party_id": rec.party_id,
+        "party_epoch": rec.party_epoch,
+        "sender_user_id": rec.sender_user_id,
+        "sender_device_id": rec.sender_device_id,
+        "sender_ik_sig_pub": _b64e(rec.sender_ik_sig_pub),
+        "recipient_user_id": rec.recipient_user_id,
+        "recipient_device_id": rec.recipient_device_id,
+        "kem_ciphertext": _b64e(rec.kem_ciphertext),
+        "wrapped_key": _b64e(rec.wrapped_key),
+        "sender_sig": _b64e(rec.sender_sig),
+        "created_at": rec.created_at.isoformat(),
+    }
+
+
+def _deserialize_party_env(d: dict[str, Any]) -> PartyWhisperEnvelopeRecord:
+    return PartyWhisperEnvelopeRecord(
+        channel_id=str(d["channel_id"]),
+        party_id=str(d["party_id"]),
+        party_epoch=int(d["party_epoch"]),
+        sender_user_id=str(d["sender_user_id"]),
+        sender_device_id=str(d["sender_device_id"]),
+        sender_ik_sig_pub=_b64d(d["sender_ik_sig_pub"]),
+        recipient_user_id=str(d["recipient_user_id"]),
+        recipient_device_id=str(d["recipient_device_id"]),
+        kem_ciphertext=_b64d(d["kem_ciphertext"]),
+        wrapped_key=_b64d(d["wrapped_key"]),
+        sender_sig=_b64d(d["sender_sig"]),
+        created_at=datetime.fromisoformat(str(d["created_at"])),
+    )
+
+
+def _serialize_visit_env(rec: VisitKeyEnvelopeRecord) -> dict[str, Any]:
+    return {
+        "channel_id": rec.channel_id,
+        "visit_epoch": rec.visit_epoch,
+        "sender_user_id": rec.sender_user_id,
+        "sender_device_id": rec.sender_device_id,
+        "sender_ik_sig_pub": _b64e(rec.sender_ik_sig_pub),
+        "recipient_device_id": rec.recipient_device_id,
+        "kem_ciphertext": _b64e(rec.kem_ciphertext),
+        "wrapped_key": _b64e(rec.wrapped_key),
+        "sender_sig": _b64e(rec.sender_sig),
+        "created_at": rec.created_at.isoformat(),
+    }
+
+
+def _deserialize_visit_env(d: dict[str, Any]) -> VisitKeyEnvelopeRecord:
+    return VisitKeyEnvelopeRecord(
+        channel_id=str(d["channel_id"]),
+        visit_epoch=int(d["visit_epoch"]),
+        sender_user_id=str(d["sender_user_id"]),
+        sender_device_id=str(d["sender_device_id"]),
+        sender_ik_sig_pub=_b64d(d["sender_ik_sig_pub"]),
+        recipient_device_id=str(d["recipient_device_id"]),
+        kem_ciphertext=_b64d(d["kem_ciphertext"]),
+        wrapped_key=_b64d(d["wrapped_key"]),
+        sender_sig=_b64d(d["sender_sig"]),
+        created_at=datetime.fromisoformat(str(d["created_at"])),
+    )
+
+
+def _serialize_channel_room(
+    room: _ChannelRoom | None,
+    *,
+    now_mono: float,
+    now_wall: float,
+    booth_floors: dict[str, int],
+    table_floors: dict[str, int],
+    party_floors: dict[str, int],
+    visit_floor: int,
+) -> dict[str, Any]:
+    floors_obj = {
+        "booth": booth_floors,
+        "table": table_floors,
+        "party": party_floors,
+        "visit": visit_floor,
+    }
+    if room is None:
+        return {"has_room": False, "floors": floors_obj}
+    return {
+        "has_room": True,
+        "floors": floors_obj,
+        "channel_id": room.channel_id,
+        "max_occupants": room.max_occupants,
+        "occupants": {uid: occ.to_dict() for uid, occ in room.occupants.items()},
+        "reservations_wall": {
+            uid: now_wall + (exp - now_mono) for uid, exp in room.reservations.items()
+        },
+        "reservation_domains": dict(room.reservation_domains),
+        "reservation_names": dict(room.reservation_names),
+        "seats": dict(room.seats),
+        "streams": {uid: s.to_dict() for uid, s in room.streams.items()},
+        "surface_bindings": dict(room.surface_bindings),
+        "toast_user_id": room.toast_user_id,
+        "toast_expires_at": (
+            room.toast_expires_at.isoformat() if room.toast_expires_at is not None else None
+        ),
+        "kick_exclusions_wall": {
+            uid: now_wall + (exp - now_mono) for uid, exp in room.kick_exclusions.items()
+        },
+        "pending_pruned_streams": [[u, s] for u, s in room.pending_pruned_streams],
+        "booths": {
+            bid: {
+                "booth_id": b.booth_id,
+                "epoch": b.epoch,
+                "occupants": sorted(b.occupants),
+                "envelopes": [_serialize_booth_env(rec) for rec in b.envelopes.values()],
+            }
+            for bid, b in room.booths.items()
+        },
+        "pending_booth_exits": list(room.pending_booth_exits),
+        "tables": {
+            tid: {
+                "table_id": t.table_id,
+                "table_epoch": t.table_epoch,
+                "cartridge_id": t.cartridge_id,
+                "cartridge_sha384": t.cartridge_sha384,
+                "max_seats": t.max_seats,
+                "host_user_id": t.host_user_id,
+                "seats": {str(idx): uid for idx, uid in t.seats.items()},
+                "seq": t.seq,
+                "open": t.open,
+                "latest_envelope": (
+                    _serialize_table_env(t.latest_envelope)
+                    if t.latest_envelope is not None
+                    else None
+                ),
+                "slices": [_serialize_table_slice(rec) for rec in t.slices.values()],
+            }
+            for tid, t in room.tables.items()
+        },
+        "pending_table_updates": list(room.pending_table_updates),
+        "pending_postures": dict(room.pending_postures),
+        "bard": room.bard.to_dict(),
+        "cowatch": room.cowatch.to_dict(),
+        "parties": {
+            pid: {
+                "party_id": p.party_id,
+                "channel_id": p.channel_id,
+                "leader_user_id": p.leader_user_id,
+                "member_ids": sorted(p.member_ids),
+                "target_domain": p.target_domain,
+                "target_channel_id": p.target_channel_id,
+                "party_epoch": p.party_epoch,
+                "whisper_envelopes": [
+                    _serialize_party_env(rec) for rec in p.whisper_envelopes.values()
+                ],
+                "created_at": p.created_at.isoformat(),
+            }
+            for pid, p in room.parties.items()
+        },
+        "visit_epoch": room.visit_epoch,
+        "visit_envelopes": [_serialize_visit_env(rec) for rec in room.visit_envelopes.values()],
+    }
+
+
+def _deserialize_channel_room(
+    ckey: str,
+    data: dict[str, Any],
+    *,
+    now_mono: float,
+    now_wall: float,
+) -> tuple[_ChannelRoom | None, dict[str, int], dict[str, int], dict[str, int], int]:
+    floors = data.get("floors") or {}
+    booth_floors = {str(k): int(v) for k, v in (floors.get("booth") or {}).items()}
+    table_floors = {str(k): int(v) for k, v in (floors.get("table") or {}).items()}
+    party_floors = {str(k): int(v) for k, v in (floors.get("party") or {}).items()}
+    visit_floor = int(floors.get("visit") or 0)
+    if not data or not data.get("has_room"):
+        return None, booth_floors, table_floors, party_floors, visit_floor
+
+    room = _ChannelRoom(
+        max_occupants=int(data.get("max_occupants", 16)),
+        channel_id=str(data.get("channel_id") or ckey),
+    )
+    for uid, o in (data.get("occupants") or {}).items():
+        room.occupants[str(uid)] = OccupantState(
+            user_id=str(o["user_id"]),
+            device_id=str(o.get("device_id", "")),
+            display_name=str(o.get("display_name", "")),
+            role=str(o.get("role", "member")),
+            seat_id=str(o.get("seat_id", "")),
+            booth_id=str(o.get("booth_id", "")),
+            posture=str(o.get("posture", "open")),
+            toast_active=bool(o.get("toast_active", False)),
+            muted=bool(o.get("muted", False)),
+            avatar_recipe=str(o.get("avatar_recipe", "")),
+        )
+    room.reservations = {
+        str(uid): now_mono + (float(exp_w) - now_wall)
+        for uid, exp_w in (data.get("reservations_wall") or {}).items()
+    }
+    room.reservation_domains = {
+        str(k): str(v) for k, v in (data.get("reservation_domains") or {}).items()
+    }
+    room.reservation_names = {
+        str(k): str(v) for k, v in (data.get("reservation_names") or {}).items()
+    }
+    room.seats = {str(k): str(v) for k, v in (data.get("seats") or {}).items()}
+    for uid, s in (data.get("streams") or {}).items():
+        room.streams[str(uid)] = StreamSlotState(
+            user_id=str(s["user_id"]),
+            stream_type=str(s["stream_type"]),
+            preset=str(s["preset"]),
+            max_bitrate_kbps=int(s["max_bitrate_kbps"]),
+            has_audio=bool(s["has_audio"]),
+            surface_id=s.get("surface_id"),
+            started_at=datetime.fromisoformat(str(s["started_at"])),
+        )
+    room.surface_bindings = {
+        str(k): str(v) for k, v in (data.get("surface_bindings") or {}).items()
+    }
+    room.toast_user_id = data.get("toast_user_id")
+    toast_exp = data.get("toast_expires_at")
+    room.toast_expires_at = datetime.fromisoformat(str(toast_exp)) if toast_exp else None
+    room.kick_exclusions = {
+        str(uid): now_mono + (float(exp_w) - now_wall)
+        for uid, exp_w in (data.get("kick_exclusions_wall") or {}).items()
+    }
+    room.pending_pruned_streams = [
+        (str(pair[0]), pair[1]) for pair in (data.get("pending_pruned_streams") or ())
+    ]
+    for bid, b in (data.get("booths") or {}).items():
+        envs = {}
+        for ed in b.get("envelopes") or ():
+            rec = _deserialize_booth_env(ed)
+            envs[(rec.booth_epoch, rec.recipient_device_id)] = rec
+        room.booths[str(bid)] = BoothState(
+            booth_id=str(b["booth_id"]),
+            epoch=int(b.get("epoch", 0)),
+            occupants={str(u) for u in (b.get("occupants") or ())},
+            envelopes=envs,
+        )
+    room.pending_booth_exits = list(data.get("pending_booth_exits") or ())
+    for tid, t in (data.get("tables") or {}).items():
+        latest_raw = t.get("latest_envelope")
+        slices = {}
+        for sd in t.get("slices") or ():
+            rec = _deserialize_table_slice(sd)
+            slices[(rec.table_epoch, rec.seat_index, rec.recipient_device_id)] = rec
+        room.tables[str(tid)] = TableSessionState(
+            table_id=str(t["table_id"]),
+            table_epoch=int(t.get("table_epoch", 0)),
+            cartridge_id=str(t.get("cartridge_id", "")),
+            cartridge_sha384=str(t.get("cartridge_sha384", "")),
+            max_seats=int(t.get("max_seats", MAX_TABLE_SEATS)),
+            host_user_id=t.get("host_user_id"),
+            seats={int(k): str(v) for k, v in (t.get("seats") or {}).items()},
+            seq=int(t.get("seq", -1)),
+            open=bool(t.get("open", False)),
+            latest_envelope=_deserialize_table_env(latest_raw) if latest_raw else None,
+            slices=slices,
+        )
+    room.pending_table_updates = list(data.get("pending_table_updates") or ())
+    room.pending_postures = {
+        str(k): str(v) for k, v in (data.get("pending_postures") or {}).items()
+    }
+    bard_raw = data.get("bard") or {}
+    room.bard = BardModeState(
+        enabled=bool(bard_raw.get("enabled", False)),
+        controller_user_id=bard_raw.get("controller_user_id"),
+        queue=[
+            BardQueueItem(
+                item_id=str(it["item_id"]),
+                source_kind=str(it["source_kind"]),
+                jukebox_track_id=it.get("jukebox_track_id"),
+                title_ciphertext=it.get("title_ciphertext"),
+                duration_ms=int(it["duration_ms"]),
+                queued_by_user_id=str(it["queued_by_user_id"]),
+                queued_at_ms=int(it["queued_at_ms"]),
+            )
+            for it in (bard_raw.get("queue") or ())
+        ],
+        current_index=int(bard_raw.get("current_index", 0)),
+        playing=bool(bard_raw.get("playing", False)),
+        position_ms=int(bard_raw.get("position_ms", 0)),
+        updated_at_ms=int(bard_raw.get("updated_at_ms", 0)),
+    )
+    cw_raw = data.get("cowatch") or {}
+    room.cowatch = CoWatchState(
+        active=bool(cw_raw.get("active", False)),
+        presenter_user_id=cw_raw.get("presenter_user_id"),
+        surface_id=cw_raw.get("surface_id"),
+        playing=bool(cw_raw.get("playing", False)),
+        position_ms=int(cw_raw.get("position_ms", 0)),
+        playback_rate=float(cw_raw.get("playback_rate", 1.0)),
+        max_bitrate_kbps=int(cw_raw.get("max_bitrate_kbps", DEFAULT_COWATCH_MAX_BITRATE_KBPS)),
+        updated_at_ms=int(cw_raw.get("updated_at_ms", 0)),
+        pending_handoff_to_user_id=cw_raw.get("pending_handoff_to_user_id"),
+    )
+    for pid, p in (data.get("parties") or {}).items():
+        wenvs = {}
+        for wd in p.get("whisper_envelopes") or ():
+            rec = _deserialize_party_env(wd)
+            wenvs[(rec.party_epoch, rec.recipient_device_id)] = rec
+        room.parties[str(pid)] = PartyState(
+            party_id=str(p["party_id"]),
+            channel_id=str(p["channel_id"]),
+            leader_user_id=str(p["leader_user_id"]),
+            member_ids={str(m) for m in (p.get("member_ids") or ())},
+            target_domain=str(p.get("target_domain", "")),
+            target_channel_id=p.get("target_channel_id"),
+            party_epoch=int(p.get("party_epoch", 1)),
+            whisper_envelopes=wenvs,
+            created_at=datetime.fromisoformat(str(p["created_at"])),
+        )
+    room.visit_epoch = int(data.get("visit_epoch", 0))
+    for vd in data.get("visit_envelopes") or ():
+        rec = _deserialize_visit_env(vd)
+        room.visit_envelopes[(rec.visit_epoch, rec.recipient_device_id)] = rec
+    return room, booth_floors, table_floors, party_floors, visit_floor
+
+
+class RoomStateManager:
+    """Authoritative room state manager (in-memory or backed by ``RoomStateBackend``)."""
+
+    def __init__(
+        self,
+        *,
+        clock: Callable[[], float] | None = None,
+        backend: RoomStateBackend | None = None,
+    ) -> None:
         self._clock: Callable[[], float] = clock or time.monotonic
+        self._backend = backend
         self._locks: dict[str, asyncio.Lock] = {}
         self._rooms: dict[str, _ChannelRoom] = {}
         self._booth_epoch_floors: dict[tuple[str, str], int] = {}
         self._table_epoch_floors: dict[tuple[str, str], int] = {}
         self._party_epoch_floors: dict[tuple[str, str], int] = {}
         self._visit_epoch_floors: dict[str, int] = {}
+
+    async def delete_channel_state(self, channel_id: str | UUID) -> None:
+        """Remove all in-memory & backend room state, epoch floors, and locks for a channel."""
+        ckey = _norm_id(channel_id)
+        if self._backend is not None:
+            del_fn = getattr(self._backend, "delete_channel", None)
+            if callable(del_fn):
+                res = del_fn(ckey)
+                if asyncio.iscoroutine(res):
+                    await res
+        self._rooms.pop(ckey, None)
+        for map_obj in (
+            self._booth_epoch_floors,
+            self._table_epoch_floors,
+            self._party_epoch_floors,
+        ):
+            for k in [k for k in map_obj if k[0] == ckey]:
+                map_obj.pop(k, None)
+        self._visit_epoch_floors.pop(ckey, None)
+        self._locks.pop(ckey, None)
+
+    def _cap_party_epoch_floors(self, ckey: str, *, max_per_channel: int = 256) -> None:
+        channel_keys = [k for k in self._party_epoch_floors if k[0] == ckey]
+        if len(channel_keys) > max_per_channel:
+            for k in channel_keys[: len(channel_keys) - max_per_channel]:
+                self._party_epoch_floors.pop(k, None)
+
+    def _hydrate_channel(
+        self,
+        ckey: str,
+        raw: dict[str, Any] | None,
+        *,
+        now_mono: float,
+        now_wall: float,
+    ) -> None:
+        for map_obj in (
+            self._booth_epoch_floors,
+            self._table_epoch_floors,
+            self._party_epoch_floors,
+        ):
+            for k in [k for k in map_obj if k[0] == ckey]:
+                map_obj.pop(k, None)
+        self._visit_epoch_floors.pop(ckey, None)
+        if not raw:
+            self._rooms.pop(ckey, None)
+            return
+        room, bf, tf, pf, vf = _deserialize_channel_room(
+            ckey, raw, now_mono=now_mono, now_wall=now_wall
+        )
+        if room is None:
+            self._rooms.pop(ckey, None)
+        else:
+            self._rooms[ckey] = room
+        for bid, val in bf.items():
+            self._booth_epoch_floors[(ckey, bid)] = val
+        for tid, val in tf.items():
+            self._table_epoch_floors[(ckey, tid)] = val
+        for pid, val in pf.items():
+            self._party_epoch_floors[(ckey, pid)] = val
+        if vf:
+            self._visit_epoch_floors[ckey] = vf
+
+    def _export_channel(
+        self,
+        ckey: str,
+        *,
+        now_mono: float,
+        now_wall: float,
+    ) -> tuple[dict[str, Any], bool]:
+        bf = {k[1]: v for k, v in self._booth_epoch_floors.items() if k[0] == ckey}
+        tf = {k[1]: v for k, v in self._table_epoch_floors.items() if k[0] == ckey}
+        pf = {k[1]: v for k, v in self._party_epoch_floors.items() if k[0] == ckey}
+        vf = self._visit_epoch_floors.get(ckey, 0)
+        room = self._rooms.get(ckey)
+        is_empty = room is None and not bf and not tf and not pf and vf == 0
+        payload = _serialize_channel_room(
+            room,
+            now_mono=now_mono,
+            now_wall=now_wall,
+            booth_floors=bf,
+            table_floors=tf,
+            party_floors=pf,
+            visit_floor=vf,
+        )
+        return payload, is_empty
+
+    async def _run_channel_op(
+        self,
+        ckey: str,
+        fn: Callable[[], _T],
+        *,
+        delete_if_empty: bool = False,
+    ) -> _T:
+        if self._backend is None:
+            async with self._lock_for(ckey):
+                return fn()
+        should_delete = False
+
+        def _mutator(raw_state: dict[str, Any]) -> tuple[dict[str, Any], _T]:
+            nonlocal should_delete
+            now_mono = self._clock()
+            now_wall = time.time()
+            self._hydrate_channel(ckey, raw_state, now_mono=now_mono, now_wall=now_wall)
+            result = fn()
+            updated, is_empty = self._export_channel(ckey, now_mono=now_mono, now_wall=now_wall)
+            should_delete = delete_if_empty and is_empty
+            return updated, result
+
+        async with self._lock_for(ckey):
+            result = await self._backend.update_room_atomic(ckey, _mutator)
+            if should_delete:
+                await self._backend.delete_room(ckey)
+            return result
+
+    async def _run_channel_read(self, ckey: str, fn: Callable[[], _T]) -> _T:
+        if self._backend is None:
+            async with self._lock_for(ckey):
+                return fn()
+        async with self._lock_for(ckey):
+            raw = await self._backend.get_room(ckey)
+            now_mono = self._clock()
+            now_wall = time.time()
+            self._hydrate_channel(ckey, raw, now_mono=now_mono, now_wall=now_wall)
+            return fn()
+
+    async def _list_backend_channel_keys(self) -> list[str]:
+        assert self._backend is not None
+        all_keys = await self._backend.list_keys("")
+        return [
+            k for k in all_keys if not any(k.startswith(pfx) for pfx in _NON_CHANNEL_KEY_PREFIXES)
+        ]
+
+    async def ais_kicked_excluded(
+        self,
+        channel_id: str | UUID,
+        user_id: str | UUID,
+    ) -> bool:
+        ckey = _norm_id(channel_id)
+        ukey = _norm_id(user_id)
+
+        def _op() -> bool:
+            return self.is_kicked_excluded(ckey, ukey)
+
+        return await self._run_channel_read(ckey, _op)
+
+    async def aexcluded_user_ids(self, channel_id: str | UUID) -> set[str]:
+        ckey = _norm_id(channel_id)
+        return await self._run_channel_read(ckey, lambda: self.excluded_user_ids(ckey))
+
+    async def aoccupancy_count(self, channel_id: str | UUID) -> int:
+        ckey = _norm_id(channel_id)
+        return await self._run_channel_read(ckey, lambda: self.occupancy_count(ckey))
+
+    async def aoccupant_summaries(self, channel_id: str | UUID) -> list[dict[str, str]]:
+        ckey = _norm_id(channel_id)
+        return await self._run_channel_read(ckey, lambda: self.occupant_summaries(ckey))
+
+    async def aoccupant_ids(self, channel_id: str | UUID) -> set[str]:
+        ckey = _norm_id(channel_id)
+        return await self._run_channel_read(ckey, lambda: self.occupant_ids(ckey))
+
+    async def aall_active_occupant_ids(self) -> set[str]:
+        if self._backend is None:
+            return self.all_active_occupant_ids()
+        now = self._clock()
+        found: set[str] = set()
+        for ckey in await self._list_backend_channel_keys():
+            found.update(
+                await self._run_channel_read(ckey, lambda ck=ckey: self._room_occ_ids(ck, now))
+            )
+        return found
+
+    def _room_occ_ids(self, ckey: str, now: float) -> set[str]:
+        room = self._rooms.get(ckey)
+        if room is None:
+            return set()
+        self._prune_expired_reservations(room, now)
+        return set(room.occupants.keys()) | set(room.reservations.keys())
+
+    async def aactive_channel_ids_for_user(self, user_id: str | UUID) -> list[str]:
+        if self._backend is None:
+            return self.active_channel_ids_for_user(user_id)
+        ukey = _norm_id(user_id)
+        now = self._clock()
+        found: list[str] = []
+        for ckey in await self._list_backend_channel_keys():
+
+            def _check(ck: str = ckey) -> bool:
+                room = self._rooms.get(ck)
+                if room is None:
+                    return False
+                self._prune_expired_reservations(room, now)
+                return ukey in room.occupants or ukey in room.reservations
+
+            if await self._run_channel_read(ckey, _check):
+                found.append(ckey)
+        return found
 
     def _record_booth_epoch_floors(self, ckey: str, room: _ChannelRoom) -> None:
         for bid, booth in room.booths.items():
@@ -845,6 +1482,7 @@ class RoomStateManager:
         for uid in expired:
             del room.reservations[uid]
             room.reservation_domains.pop(uid, None)
+            room.reservation_names.pop(uid, None)
             if uid not in room.occupants:
                 room.pending_postures.pop(uid, None)
                 self._remove_user_from_parties_unlocked(room.channel_id, room, uid)
@@ -935,7 +1573,7 @@ class RoomStateManager:
     ) -> list[tuple[str, str | None]]:
         """Pop and return ``(user_id, released_surface_id)`` tuples pruned since last drain."""
         ckey = _norm_id(channel_id)
-        async with self._lock_for(ckey):
+        def _op() -> Any:
             room = self._rooms.get(ckey)
             if room is None or not room.pending_pruned_streams:
                 return []
@@ -943,13 +1581,15 @@ class RoomStateManager:
             room.pending_pruned_streams.clear()
             return drained
 
+        return await self._run_channel_op(ckey, _op)
+
     async def drain_pruned_booth_exits(
         self,
         channel_id: str | UUID,
     ) -> list[dict[str, Any]]:
         """Pop and return ``booth_state_changed`` exit payloads pruned since last drain."""
         ckey = _norm_id(channel_id)
-        async with self._lock_for(ckey):
+        def _op() -> Any:
             room = self._rooms.get(ckey)
             if room is None or not room.pending_booth_exits:
                 return []
@@ -957,19 +1597,23 @@ class RoomStateManager:
             room.pending_booth_exits.clear()
             return drained
 
+        return await self._run_channel_op(ckey, _op)
+
     async def drain_pruned_table_updates(
         self,
         channel_id: str | UUID,
     ) -> list[dict[str, Any]]:
         """Pop and return ``table_session_updated`` payloads pruned since last drain."""
         ckey = _norm_id(channel_id)
-        async with self._lock_for(ckey):
+        def _op() -> Any:
             room = self._rooms.get(ckey)
             if room is None or not room.pending_table_updates:
                 return []
             drained = list(room.pending_table_updates)
             room.pending_table_updates.clear()
             return drained
+
+        return await self._run_channel_op(ckey, _op)
 
     def _prune_expired_exclusions(self, room: _ChannelRoom, now: float) -> None:
         expired = [uid for uid, exp in room.kick_exclusions.items() if exp <= now]
@@ -985,11 +1629,13 @@ class RoomStateManager:
         """Record a timed non-ban kick exclusion for ``user_id`` in ``channel_id``."""
         ckey = _norm_id(channel_id)
         ukey = _norm_id(user_id)
-        async with self._lock_for(ckey):
+        def _op() -> Any:
             room = self._room_for(ckey)
             now = self._clock()
             self._prune_expired_exclusions(room, now)
             room.kick_exclusions[ukey] = now + ttl_s
+
+        return await self._run_channel_op(ckey, _op)
 
     async def clear_kick_exclusion(
         self,
@@ -999,11 +1645,13 @@ class RoomStateManager:
         """Clear an active kick exclusion for ``user_id`` in ``channel_id``."""
         ckey = _norm_id(channel_id)
         ukey = _norm_id(user_id)
-        async with self._lock_for(ckey):
+        def _op() -> Any:
             room = self._rooms.get(ckey)
             if room is None:
                 return False
             return room.kick_exclusions.pop(ukey, None) is not None
+
+        return await self._run_channel_op(ckey, _op)
 
     def is_kicked_excluded(
         self,
@@ -1033,6 +1681,16 @@ class RoomStateManager:
         if room is None:
             return 0
         return len(room.occupants)
+
+    def occupant_summaries(self, channel_id: str | UUID) -> list[dict[str, str]]:
+        """Return active occupant user IDs and display names for a channel."""
+        room = self._rooms.get(_norm_id(channel_id))
+        if room is None:
+            return []
+        return [
+            {"user_id": occ.user_id, "display_name": occ.display_name}
+            for occ in room.occupants.values()
+        ]
 
     def occupant_ids(self, channel_id: str | UUID) -> set[str]:
         """Return normalized user IDs currently active or holding a live reservation."""
@@ -1118,11 +1776,13 @@ class RoomStateManager:
         user_id: str | UUID,
         max_occupants: int,
         ttl_s: float = DEFAULT_RESERVATION_TTL_S,
+        *,
+        display_name: str = "",
     ) -> bool:
         """Reserve a join slot if ``occupants + pending_reservations < max_occupants``."""
         ckey = _norm_id(channel_id)
         ukey = _norm_id(user_id)
-        async with self._lock_for(ckey):
+        def _op() -> Any:
             room = self._room_for(ckey)
             room.max_occupants = max_occupants
             now = self._clock()
@@ -1134,6 +1794,8 @@ class RoomStateManager:
                 return True
             if ukey in room.reservations:
                 room.reservations[ukey] = now + ttl_s
+                if display_name:
+                    room.reservation_names[ukey] = display_name
                 return True
 
             active_reserved = sum(1 for uid in room.reservations if uid not in room.occupants)
@@ -1141,18 +1803,25 @@ class RoomStateManager:
                 return False
 
             room.reservations[ukey] = now + ttl_s
+            if display_name:
+                room.reservation_names[ukey] = display_name
             return True
+
+        return await self._run_channel_op(ckey, _op)
 
     async def release_reservation(self, channel_id: str | UUID, user_id: str | UUID) -> bool:
         """Release a pending join reservation for ``user_id``."""
         ckey = _norm_id(channel_id)
         ukey = _norm_id(user_id)
-        async with self._lock_for(ckey):
+        def _op() -> Any:
             room = self._rooms.get(ckey)
             if room is None:
                 return False
             room.reservation_domains.pop(ukey, None)
+            room.reservation_names.pop(ukey, None)
             return room.reservations.pop(ukey, None) is not None
+
+        return await self._run_channel_op(ckey, _op)
 
     async def mark_joined(
         self,
@@ -1166,12 +1835,13 @@ class RoomStateManager:
         ckey = _norm_id(channel_id)
         ukey = _norm_id(user_id)
         info = participant_info or {}
-        async with self._lock_for(ckey):
+        def _op() -> Any:
             room = self._room_for(ckey)
             if max_occupants is not None:
                 room.max_occupants = max_occupants
             room.reservations.pop(ukey, None)
             room.reservation_domains.pop(ukey, None)
+            reserved_name = room.reservation_names.pop(ukey, "")
 
             existing = room.occupants.get(ukey)
             seat_id = existing.seat_id if existing else ""
@@ -1203,7 +1873,9 @@ class RoomStateManager:
                 user_id=ukey,
                 device_id=str(info.get("device_id", existing.device_id if existing else "")),
                 display_name=str(
-                    info.get("display_name", existing.display_name if existing else "")
+                    info.get("display_name")
+                    or (existing.display_name if existing else "")
+                    or reserved_name
                 ),
                 role=str(info.get("role", existing.role if existing else "member")),
                 seat_id=seat_id,
@@ -1218,6 +1890,8 @@ class RoomStateManager:
             room.occupants[ukey] = state
             return state, len(room.occupants)
 
+        return await self._run_channel_op(ckey, _op)
+
     async def has_active_or_reserved(
         self,
         channel_id: str | UUID,
@@ -1226,12 +1900,14 @@ class RoomStateManager:
         """Return ``True`` if ``user_id`` is an active occupant or holds a live reservation."""
         ckey = _norm_id(channel_id)
         ukey = _norm_id(user_id)
-        async with self._lock_for(ckey):
+        def _op() -> Any:
             room = self._rooms.get(ckey)
             if room is None:
                 return False
             self._prune_expired_reservations(room, self._clock())
             return ukey in room.occupants or ukey in room.reservations
+
+        return await self._run_channel_read(ckey, _op)
 
     async def mark_left(
         self,
@@ -1241,7 +1917,7 @@ class RoomStateManager:
         """Remove participant and release held seat, toast, stream, and surface binding."""
         ckey = _norm_id(channel_id)
         ukey = _norm_id(user_id)
-        async with self._lock_for(ckey):
+        def _op() -> Any:
             room = self._rooms.get(ckey)
             if room is None:
                 return RoomLeaveResult(
@@ -1257,6 +1933,7 @@ class RoomStateManager:
             had_occupant = room.occupants.pop(ukey, None) is not None
             had_reservation = room.reservations.pop(ukey, None) is not None
             room.reservation_domains.pop(ukey, None)
+            room.reservation_names.pop(ukey, None)
             room.pending_postures.pop(ukey, None)
 
             released_seat_id: str | None = None
@@ -1314,10 +1991,12 @@ class RoomStateManager:
                 tables_updated=tables_updated,
             )
 
+        return await self._run_channel_op(ckey, _op)
+
     async def mark_room_finished(self, channel_id: str | UUID) -> RoomFinishedResult:
         """Clear all occupants, reservations, seats, streams, surfaces, and toast state."""
         ckey = _norm_id(channel_id)
-        async with self._lock_for(ckey):
+        def _op() -> Any:
             room = self._rooms.get(ckey)
             if room is None:
                 return RoomFinishedResult(
@@ -1376,6 +2055,7 @@ class RoomStateManager:
             room.occupants.clear()
             room.reservations.clear()
             room.reservation_domains.clear()
+            room.reservation_names.clear()
             room.seats.clear()
             room.streams.clear()
             room.surface_bindings.clear()
@@ -1418,9 +2098,56 @@ class RoomStateManager:
                 tables_updated=tables_updated,
             )
 
+        return await self._run_channel_op(ckey, _op, delete_if_empty=True)
+
     async def prune_idle_rooms(self) -> int:
         """Remove empty rooms (no occupants, reservations, streams, or active exclusions)."""
         pruned_count = 0
+        if self._backend is not None:
+            keys = await self._list_backend_channel_keys()
+            for ckey in keys:
+
+                def _prune_one(ck: str = ckey) -> bool:
+                    room = self._rooms.get(ck)
+                    if room is None:
+                        return False
+                    now = self._clock()
+                    self._prune_expired_reservations(room, now)
+                    self._prune_stale_streams(room)
+                    self._prune_expired_exclusions(room, now)
+                    if (
+                        not room.occupants
+                        and not room.reservations
+                        and not room.streams
+                        and not room.kick_exclusions
+                    ):
+                        room.seats.clear()
+                        room.surface_bindings.clear()
+                        room.pending_pruned_streams.clear()
+                        self._record_booth_epoch_floors(ck, room)
+                        room.booths.clear()
+                        room.pending_booth_exits.clear()
+                        for table in room.tables.values():
+                            table.close_and_purge()
+                        self._record_table_epoch_floors(ck, room)
+                        room.tables.clear()
+                        room.pending_table_updates.clear()
+                        room.pending_postures.clear()
+                        room.toast_user_id = None
+                        room.toast_expires_at = None
+                        room.bard = BardModeState()
+                        room.cowatch = CoWatchState()
+                        room.parties.clear()
+                        room.visit_envelopes.clear()
+                        self._cap_party_epoch_floors(ck)
+                        self._rooms.pop(ck, None)
+                        return True
+                    return False
+
+                if await self._run_channel_op(ckey, _prune_one, delete_if_empty=True):
+                    pruned_count += 1
+            return pruned_count
+
         for ckey in list(self._rooms.keys()):
             lock = self._locks.get(ckey)
             if lock is None:
@@ -1457,6 +2184,9 @@ class RoomStateManager:
                     room.toast_expires_at = None
                     room.bard = BardModeState()
                     room.cowatch = CoWatchState()
+                    room.parties.clear()
+                    room.visit_envelopes.clear()
+                    self._cap_party_epoch_floors(ckey)
                     self._rooms.pop(ckey, None)
                     if self._locks.get(ckey) is lock:
                         self._locks.pop(ckey, None)
@@ -1476,7 +2206,7 @@ class RoomStateManager:
 
         ckey = _norm_id(channel_id)
         ukey = _norm_id(user_id)
-        async with self._lock_for(ckey):
+        def _op() -> Any:
             room = self._rooms.get(ckey)
             if room is None:
                 raise NotInRoomError(ukey)
@@ -1504,6 +2234,8 @@ class RoomStateManager:
                 previous_seat_id=previous_seat_id,
             )
 
+        return await self._run_channel_op(ckey, _op)
+
     async def release_seat(
         self,
         channel_id: str | UUID,
@@ -1513,7 +2245,7 @@ class RoomStateManager:
         """Release ``user_id``'s held seat (optionally restricted to ``seat_id``)."""
         ckey = _norm_id(channel_id)
         ukey = _norm_id(user_id)
-        async with self._lock_for(ckey):
+        def _op() -> Any:
             room = self._rooms.get(ckey)
             if room is None:
                 return None
@@ -1536,6 +2268,8 @@ class RoomStateManager:
                     occupant.seat_id = ""
             return released
 
+        return await self._run_channel_op(ckey, _op)
+
     async def set_toast(
         self,
         channel_id: str | UUID,
@@ -1547,7 +2281,7 @@ class RoomStateManager:
         """Set or clear the authoritative Toast/Announce speaker for a channel."""
         ckey = _norm_id(channel_id)
         ukey = _norm_id(user_id)
-        async with self._lock_for(ckey):
+        def _op() -> Any:
             room = self._room_for(ckey)
             prev_user = room.toast_user_id
 
@@ -1582,6 +2316,8 @@ class RoomStateManager:
                 expires_at=None,
             )
 
+        return await self._run_channel_op(ckey, _op)
+
     async def set_muted(
         self,
         channel_id: str | UUID,
@@ -1591,13 +2327,15 @@ class RoomStateManager:
         """Update cached muted flag for an active participant."""
         ckey = _norm_id(channel_id)
         ukey = _norm_id(user_id)
-        async with self._lock_for(ckey):
+        def _op() -> Any:
             room = self._rooms.get(ckey)
             if room is None:
                 return
             occupant = room.occupants.get(ukey)
             if occupant is not None:
                 occupant.muted = muted
+
+        return await self._run_channel_op(ckey, _op)
 
     async def enter_booth(
         self,
@@ -1611,7 +2349,7 @@ class RoomStateManager:
         bid = booth_id.strip()
         if not bid:
             raise ValueError("booth_id must be non-empty")
-        async with self._lock_for(ckey):
+        def _op() -> Any:
             room = self._rooms.get(ckey)
             if room is None:
                 raise NotInRoomError(ukey)
@@ -1648,6 +2386,8 @@ class RoomStateManager:
                 actor_user_id=ukey,
             )
 
+        return await self._run_channel_op(ckey, _op)
+
     async def leave_booth(
         self,
         channel_id: str | UUID,
@@ -1656,7 +2396,7 @@ class RoomStateManager:
         """Remove ``user_id`` from their current booth, bumping epoch and purging envelopes."""
         ckey = _norm_id(channel_id)
         ukey = _norm_id(user_id)
-        async with self._lock_for(ckey):
+        def _op() -> Any:
             room = self._rooms.get(ckey)
             if room is None:
                 return BoothTransitionResult(
@@ -1672,6 +2412,8 @@ class RoomStateManager:
                 actor_user_id=ukey,
             )
 
+        return await self._run_channel_op(ckey, _op)
+
     async def get_booth_summary(
         self,
         channel_id: str | UUID,
@@ -1680,7 +2422,7 @@ class RoomStateManager:
         """Return the current booth summary dict, or ``None`` if booth has no state."""
         ckey = _norm_id(channel_id)
         bid = booth_id.strip()
-        async with self._lock_for(ckey):
+        def _op() -> Any:
             room = self._rooms.get(ckey)
             if room is None:
                 return None
@@ -1689,6 +2431,8 @@ class RoomStateManager:
             if booth is None:
                 return None
             return booth.to_summary_dict()
+
+        return await self._run_channel_read(ckey, _op)
 
     async def is_user_in_booth(
         self,
@@ -1700,13 +2444,15 @@ class RoomStateManager:
         ckey = _norm_id(channel_id)
         ukey = _norm_id(user_id)
         bid = booth_id.strip()
-        async with self._lock_for(ckey):
+        def _op() -> Any:
             room = self._rooms.get(ckey)
             if room is None:
                 return False
             self._prune_expired_reservations(room, self._clock())
             booth = room.booths.get(bid)
             return booth is not None and ukey in booth.occupants
+
+        return await self._run_channel_read(ckey, _op)
 
     async def get_booth_epoch(
         self,
@@ -1716,13 +2462,15 @@ class RoomStateManager:
         """Return current epoch for ``booth_id`` or ``None`` if not yet initialized."""
         ckey = _norm_id(channel_id)
         bid = booth_id.strip()
-        async with self._lock_for(ckey):
+        def _op() -> Any:
             room = self._rooms.get(ckey)
             if room is None:
                 return None
             self._prune_expired_reservations(room, self._clock())
             booth = room.booths.get(bid)
             return booth.epoch if booth is not None else None
+
+        return await self._run_channel_read(ckey, _op)
 
     async def store_booth_envelopes(
         self,
@@ -1743,7 +2491,7 @@ class RoomStateManager:
         ckey = _norm_id(channel_id)
         ukey = _norm_id(sender_user_id)
         bid = booth_id.strip()
-        async with self._lock_for(ckey):
+        def _op() -> Any:
             room = self._rooms.get(ckey)
             if room is None:
                 raise BoothNotInError(ukey, bid)
@@ -1788,6 +2536,8 @@ class RoomStateManager:
                     deliveries.append((recipient_user_ids_by_device[rec_dev_key].lower(), rec))
             return deliveries
 
+        return await self._run_channel_op(ckey, _op)
+
     async def get_booth_envelopes(
         self,
         channel_id: str | UUID,
@@ -1802,7 +2552,7 @@ class RoomStateManager:
         ukey = _norm_id(user_id)
         dkey = _norm_id(device_id)
         bid = booth_id.strip()
-        async with self._lock_for(ckey):
+        def _op() -> Any:
             room = self._rooms.get(ckey)
             if room is None:
                 raise BoothNotInError(ukey, bid)
@@ -1816,6 +2566,8 @@ class RoomStateManager:
             rec = booth.envelopes.get((target_epoch, dkey))
             return [rec] if rec is not None else []
 
+        return await self._run_channel_read(ckey, _op)
+
     async def set_posture(
         self,
         channel_id: str | UUID,
@@ -1827,7 +2579,7 @@ class RoomStateManager:
             raise ValueError(f"Invalid posture '{posture}'")
         ckey = _norm_id(channel_id)
         ukey = _norm_id(user_id)
-        async with self._lock_for(ckey):
+        def _op() -> Any:
             room = self._rooms.get(ckey)
             if room is None:
                 raise NotInRoomError(ukey)
@@ -1840,6 +2592,8 @@ class RoomStateManager:
             else:
                 room.pending_postures[ukey] = posture
             return posture
+
+        return await self._run_channel_op(ckey, _op)
 
     async def start_stream(
         self,
@@ -1858,7 +2612,7 @@ class RoomStateManager:
         """Atomically start or update a user's stream and optional surface binding."""
         ckey = _norm_id(channel_id)
         ukey = _norm_id(user_id)
-        async with self._lock_for(ckey):
+        def _op() -> Any:
             room = self._room_for(ckey)
             now = self._clock()
             self._prune_expired_reservations(room, now)
@@ -1928,6 +2682,8 @@ class RoomStateManager:
                 replaced_user_id=replaced_user_id,
             )
 
+        return await self._run_channel_op(ckey, _op)
+
     async def stop_stream(
         self,
         channel_id: str | UUID,
@@ -1936,7 +2692,7 @@ class RoomStateManager:
         """Stop ``user_id``'s active stream and clear any surface binding held by them."""
         ckey = _norm_id(channel_id)
         ukey = _norm_id(user_id)
-        async with self._lock_for(ckey):
+        def _op() -> Any:
             room = self._rooms.get(ckey)
             if room is None:
                 return StreamStopResult(stopped=False, released_surface_id=None)
@@ -1956,6 +2712,8 @@ class RoomStateManager:
                 released_surface_id=released_surface_id,
             )
 
+        return await self._run_channel_op(ckey, _op)
+
     async def bind_surface(
         self,
         channel_id: str | UUID,
@@ -1967,7 +2725,7 @@ class RoomStateManager:
         """Bind an active broadcaster's stream to ``surface_id``."""
         ckey = _norm_id(channel_id)
         ukey = _norm_id(broadcaster_user_id)
-        async with self._lock_for(ckey):
+        def _op() -> Any:
             room = self._rooms.get(ckey)
             if room is None:
                 raise StreamNotActiveError(ukey)
@@ -2005,6 +2763,8 @@ class RoomStateManager:
                 previous_surface_id=released_previous_surface,
             )
 
+        return await self._run_channel_op(ckey, _op)
+
     async def unbind_surface(
         self,
         channel_id: str | UUID,
@@ -2016,7 +2776,7 @@ class RoomStateManager:
         """Unbind ``surface_id`` (holder or staff only)."""
         ckey = _norm_id(channel_id)
         ukey = _norm_id(actor_user_id)
-        async with self._lock_for(ckey):
+        def _op() -> Any:
             room = self._rooms.get(ckey)
             if room is None:
                 return SurfaceUnbindResult(unbound=False, previous_user_id=None)
@@ -2037,10 +2797,12 @@ class RoomStateManager:
 
             return SurfaceUnbindResult(unbound=True, previous_user_id=holder)
 
+        return await self._run_channel_op(ckey, _op)
+
     async def get_media_sync_snapshot(self, channel_id: str | UUID) -> dict[str, Any]:
         """Return current ephemeral ``{bard, cowatch}`` state for ``channel_id``."""
         ckey = _norm_id(channel_id)
-        async with self._lock_for(ckey):
+        def _op() -> Any:
             room = self._rooms.get(ckey)
             if room is None:
                 return {
@@ -2060,6 +2822,8 @@ class RoomStateManager:
                 "visit_epoch": max(room.visit_epoch, self._visit_epoch_floors.get(ckey, 0)),
             }
 
+        return await self._run_channel_read(ckey, _op)
+
     async def bard_enqueue(
         self,
         channel_id: str | UUID,
@@ -2075,7 +2839,7 @@ class RoomStateManager:
             raise ValueError(f"Invalid source_kind '{source_kind}'")
         ckey = _norm_id(channel_id)
         ukey = _norm_id(user_id)
-        async with self._lock_for(ckey):
+        def _op() -> Any:
             room = self._rooms.get(ckey)
             if room is None:
                 raise NotInRoomError(ukey)
@@ -2100,6 +2864,8 @@ class RoomStateManager:
             room.bard.updated_at_ms = now_ms
             return room.bard.to_dict()
 
+        return await self._run_channel_op(ckey, _op)
+
     async def bard_remove(
         self,
         channel_id: str | UUID,
@@ -2112,7 +2878,7 @@ class RoomStateManager:
         ckey = _norm_id(channel_id)
         ukey = _norm_id(user_id)
         target_item_id = _norm_id(item_id)
-        async with self._lock_for(ckey):
+        def _op() -> Any:
             room = self._rooms.get(ckey)
             if room is None:
                 if allow_mod_override:
@@ -2159,6 +2925,8 @@ class RoomStateManager:
             room.bard.updated_at_ms = _now_ms()
             return room.bard.to_dict()
 
+        return await self._run_channel_op(ckey, _op)
+
     async def bard_transport(
         self,
         channel_id: str | UUID,
@@ -2174,7 +2942,7 @@ class RoomStateManager:
             raise ValueError(f"Invalid Bard transport action '{action}'")
         ckey = _norm_id(channel_id)
         ukey = _norm_id(user_id)
-        async with self._lock_for(ckey):
+        def _op() -> Any:
             room = self._rooms.get(ckey)
             if room is None:
                 raise NotInRoomError(ukey)
@@ -2286,6 +3054,8 @@ class RoomStateManager:
             bard.updated_at_ms = now_ms
             return bard.to_dict()
 
+        return await self._run_channel_op(ckey, _op)
+
     async def cowatch_transport(
         self,
         channel_id: str | UUID,
@@ -2305,7 +3075,7 @@ class RoomStateManager:
         ckey = _norm_id(channel_id)
         ukey = _norm_id(user_id)
         server_cap = max(250, int(server_max_bitrate_kbps))
-        async with self._lock_for(ckey):
+        def _op() -> Any:
             room = self._rooms.get(ckey)
             if room is None:
                 raise NotInRoomError(ukey)
@@ -2367,6 +3137,8 @@ class RoomStateManager:
             cw.updated_at_ms = now_ms
             return cw.to_dict()
 
+        return await self._run_channel_op(ckey, _op)
+
     async def cowatch_handoff(
         self,
         channel_id: str | UUID,
@@ -2383,7 +3155,7 @@ class RoomStateManager:
         ckey = _norm_id(channel_id)
         ukey = _norm_id(user_id)
         server_cap = max(250, int(server_max_bitrate_kbps))
-        async with self._lock_for(ckey):
+        def _op() -> Any:
             room = self._rooms.get(ckey)
             if room is None:
                 raise NotInRoomError(ukey)
@@ -2434,10 +3206,12 @@ class RoomStateManager:
             cw.updated_at_ms = now_ms
             return cw.to_dict()
 
+        return await self._run_channel_op(ckey, _op)
+
     async def list_tables(self, channel_id: str | UUID) -> list[dict[str, Any]]:
         """Return summaries of all open ephemeral tabletop sessions in ``channel_id``."""
         ckey = _norm_id(channel_id)
-        async with self._lock_for(ckey):
+        def _op() -> Any:
             room = self._rooms.get(ckey)
             if room is None:
                 return []
@@ -2448,6 +3222,8 @@ class RoomStateManager:
                 if table.open
             ]
 
+        return await self._run_channel_read(ckey, _op)
+
     async def get_table_summary(
         self,
         channel_id: str | UUID,
@@ -2456,7 +3232,7 @@ class RoomStateManager:
         """Return the summary dict for ``table_id``, or ``None`` if no state exists."""
         ckey = _norm_id(channel_id)
         tid = table_id
-        async with self._lock_for(ckey):
+        def _op() -> Any:
             room = self._rooms.get(ckey)
             if room is None:
                 return None
@@ -2465,6 +3241,8 @@ class RoomStateManager:
             if table is None:
                 return None
             return table.to_summary_dict()
+
+        return await self._run_channel_read(ckey, _op)
 
     async def open_table(
         self,
@@ -2483,7 +3261,7 @@ class RoomStateManager:
             raise ValueError(f"max_seats must be in [1, {MAX_TABLE_SEATS}]")
         ckey = _norm_id(channel_id)
         ukey = _norm_id(user_id)
-        async with self._lock_for(ckey):
+        def _op() -> Any:
             room = self._rooms.get(ckey)
             if room is None:
                 raise NotInRoomError(ukey)
@@ -2514,6 +3292,8 @@ class RoomStateManager:
             room.tables[table_id] = table
             return table.to_summary_dict()
 
+        return await self._run_channel_op(ckey, _op)
+
     async def seat_table(
         self,
         channel_id: str | UUID,
@@ -2534,7 +3314,7 @@ class RoomStateManager:
             raise ValueError(f"seat_index must be in [0, {MAX_TABLE_SEATS - 1}]")
         ckey = _norm_id(channel_id)
         ukey = _norm_id(user_id)
-        async with self._lock_for(ckey):
+        def _op() -> Any:
             room = self._rooms.get(ckey)
             if room is None:
                 raise NotInRoomError(ukey)
@@ -2596,6 +3376,8 @@ class RoomStateManager:
                         table.host_user_id = table.seats[min(table.seats.keys())]
             return table.to_summary_dict()
 
+        return await self._run_channel_op(ckey, _op)
+
     async def close_table(
         self,
         channel_id: str | UUID,
@@ -2607,7 +3389,7 @@ class RoomStateManager:
         """Close an open tabletop session and purge its RAM envelopes and slices."""
         ckey = _norm_id(channel_id)
         ukey = _norm_id(actor_user_id)
-        async with self._lock_for(ckey):
+        def _op() -> Any:
             room = self._rooms.get(ckey)
             if room is None:
                 raise TableNotOpenError(table_id)
@@ -2629,6 +3411,8 @@ class RoomStateManager:
                 self._table_epoch_floors[floor_key] = table.table_epoch
             return table.to_summary_dict()
 
+        return await self._run_channel_op(ckey, _op)
+
     async def store_table_envelope(
         self,
         channel_id: str | UUID,
@@ -2646,7 +3430,7 @@ class RoomStateManager:
             raise ValueError(f"ciphertext exceeds {MAX_TABLE_ENVELOPE_BYTES} bytes")
         ckey = _norm_id(channel_id)
         ukey = _norm_id(sender_user_id)
-        async with self._lock_for(ckey):
+        def _op() -> Any:
             room = self._rooms.get(ckey)
             if room is None:
                 raise TableNotOpenError(table_id)
@@ -2664,6 +3448,8 @@ class RoomStateManager:
             table.latest_envelope = record
             return table.to_summary_dict()
 
+        return await self._run_channel_op(ckey, _op)
+
     async def store_table_slices(
         self,
         channel_id: str | UUID,
@@ -2678,7 +3464,7 @@ class RoomStateManager:
             raise ValueError("records must be non-empty")
         ckey = _norm_id(channel_id)
         ukey = _norm_id(sender_user_id)
-        async with self._lock_for(ckey):
+        def _op() -> Any:
             room = self._rooms.get(ckey)
             if room is None:
                 raise TableNotOpenError(table_id)
@@ -2732,6 +3518,8 @@ class RoomStateManager:
                     stored.append(rec)
             return stored
 
+        return await self._run_channel_op(ckey, _op)
+
     async def get_table_slices(
         self,
         channel_id: str | UUID,
@@ -2745,7 +3533,7 @@ class RoomStateManager:
         ckey = _norm_id(channel_id)
         ukey = _norm_id(user_id)
         dkey = _norm_id(device_id)
-        async with self._lock_for(ckey):
+        def _op() -> Any:
             room = self._rooms.get(ckey)
             if room is None:
                 raise TableNotSeatedError(ukey, table_id)
@@ -2761,6 +3549,8 @@ class RoomStateManager:
                 return []
             rec = table.slices.get((target_epoch, caller_seat, dkey))
             return [rec] if rec is not None else []
+
+        return await self._run_channel_read(ckey, _op)
 
     # ------------------------------------------------------------------
     # Phase 14 Wave 14.1: Ephemeral Party Travel, Squad Whisper & CEK_visit
@@ -2806,7 +3596,7 @@ class RoomStateManager:
         ukey = _norm_id(leader_user_id)
         pid = _norm_id(party_id) if party_id is not None else str(uuid4())
         t_ch = _norm_id(target_channel_id) if target_channel_id is not None else None
-        async with self._lock_for(ckey):
+        def _op() -> Any:
             room = self._room_for(ckey)
             self._prune_expired_reservations(room, self._clock())
             self._remove_user_from_parties_unlocked(ckey, room, ukey)
@@ -2824,6 +3614,8 @@ class RoomStateManager:
             room.parties[pid] = party
             return party
 
+        return await self._run_channel_op(ckey, _op)
+
     async def join_party(
         self,
         channel_id: str | UUID,
@@ -2836,7 +3628,7 @@ class RoomStateManager:
         ckey = _norm_id(channel_id)
         pid = _norm_id(party_id)
         ukey = _norm_id(user_id)
-        async with self._lock_for(ckey):
+        def _op() -> Any:
             room = self._rooms.get(ckey)
             if room is None:
                 raise KeyError("party_not_found")
@@ -2855,6 +3647,8 @@ class RoomStateManager:
             self._party_epoch_floors[(ckey, pid)] = party.party_epoch
             return party
 
+        return await self._run_channel_op(ckey, _op)
+
     async def leave_party(
         self,
         channel_id: str | UUID,
@@ -2867,7 +3661,7 @@ class RoomStateManager:
         ckey = _norm_id(channel_id)
         pid = _norm_id(party_id)
         ukey = _norm_id(user_id)
-        async with self._lock_for(ckey):
+        def _op() -> Any:
             room = self._rooms.get(ckey)
             if room is None:
                 if require_exists:
@@ -2891,6 +3685,8 @@ class RoomStateManager:
                 party.leader_user_id = min(party.member_ids)
             return party
 
+        return await self._run_channel_op(ckey, _op)
+
     async def set_party_target(
         self,
         channel_id: str | UUID,
@@ -2902,7 +3698,7 @@ class RoomStateManager:
         ckey = _norm_id(channel_id)
         pid = _norm_id(party_id)
         t_ch = _norm_id(target_channel_id) if target_channel_id is not None else None
-        async with self._lock_for(ckey):
+        def _op() -> Any:
             room = self._rooms.get(ckey)
             if room is None:
                 return None
@@ -2913,6 +3709,8 @@ class RoomStateManager:
             party.target_channel_id = t_ch
             return party
 
+        return await self._run_channel_op(ckey, _op)
+
     async def get_party(
         self,
         channel_id: str | UUID,
@@ -2920,16 +3718,18 @@ class RoomStateManager:
     ) -> PartyState | None:
         ckey = _norm_id(channel_id)
         pid = _norm_id(party_id)
-        async with self._lock_for(ckey):
+        def _op() -> Any:
             room = self._rooms.get(ckey)
             if room is None:
                 return None
             self._prune_expired_reservations(room, self._clock())
             return room.parties.get(pid)
 
+        return await self._run_channel_read(ckey, _op)
+
     async def list_parties(self, channel_id: str | UUID) -> list[dict[str, Any]]:
         ckey = _norm_id(channel_id)
-        async with self._lock_for(ckey):
+        def _op() -> Any:
             room = self._rooms.get(ckey)
             if room is None:
                 return []
@@ -2938,6 +3738,8 @@ class RoomStateManager:
                 p.to_dict()
                 for p in sorted(room.parties.values(), key=lambda p: (p.created_at, p.party_id))
             ]
+
+        return await self._run_channel_read(ckey, _op)
 
     async def reserve_party_slots(
         self,
@@ -2963,7 +3765,7 @@ class RoomStateManager:
         unique_members = sorted({_norm_id(uid) for uid in member_user_ids})
         if not unique_members:
             raise ValueError("member_user_ids must be non-empty")
-        async with self._lock_for(ckey):
+        def _op() -> Any:
             room = self._room_for(ckey)
             room.max_occupants = max_occupants
             now = self._clock()
@@ -3022,6 +3824,8 @@ class RoomStateManager:
                         room.reservation_domains[uid] = norm_origin
             return unique_members
 
+        return await self._run_channel_op(ckey, _op)
+
     async def store_party_whisper_envelopes(
         self,
         channel_id: str | UUID,
@@ -3036,7 +3840,7 @@ class RoomStateManager:
         ckey = _norm_id(channel_id)
         pid = _norm_id(party_id)
         ukey = _norm_id(sender_user_id)
-        async with self._lock_for(ckey):
+        def _op() -> Any:
             room = self._rooms.get(ckey)
             if room is None:
                 raise KeyError("party_not_found")
@@ -3067,6 +3871,8 @@ class RoomStateManager:
                 stored.append(rec)
             return stored
 
+        return await self._run_channel_op(ckey, _op)
+
     async def get_party_whisper_envelopes(
         self,
         channel_id: str | UUID,
@@ -3081,7 +3887,7 @@ class RoomStateManager:
         pid = _norm_id(party_id)
         ukey = _norm_id(user_id)
         dkey = _norm_id(device_id)
-        async with self._lock_for(ckey):
+        def _op() -> Any:
             room = self._rooms.get(ckey)
             if room is None:
                 raise KeyError("party_not_found")
@@ -3095,10 +3901,12 @@ class RoomStateManager:
             rec = party.whisper_envelopes.get((target_epoch, dkey))
             return [rec] if rec is not None else []
 
+        return await self._run_channel_read(ckey, _op)
+
     async def advance_visit_epoch(self, channel_id: str | UUID) -> int:
         """Ratchet ephemeral ``CEK_visit`` epoch floor and purge prior visitor envelopes."""
         ckey = _norm_id(channel_id)
-        async with self._lock_for(ckey):
+        def _op() -> Any:
             room = self._room_for(ckey)
             next_epoch = max(room.visit_epoch, self._visit_epoch_floors.get(ckey, 0)) + 1
             room.visit_epoch = next_epoch
@@ -3106,12 +3914,16 @@ class RoomStateManager:
             room.visit_envelopes.clear()
             return next_epoch
 
+        return await self._run_channel_op(ckey, _op)
+
     async def get_visit_epoch(self, channel_id: str | UUID) -> int:
         ckey = _norm_id(channel_id)
-        async with self._lock_for(ckey):
+        def _op() -> Any:
             room = self._rooms.get(ckey)
             current = room.visit_epoch if room is not None else 0
             return max(current, self._visit_epoch_floors.get(ckey, 0))
+
+        return await self._run_channel_read(ckey, _op)
 
     async def store_visit_key_envelopes(
         self,
@@ -3123,7 +3935,7 @@ class RoomStateManager:
         if not records:
             raise ValueError("records must be non-empty")
         ckey = _norm_id(channel_id)
-        async with self._lock_for(ckey):
+        def _op() -> Any:
             room = self._room_for(ckey)
             floor = max(room.visit_epoch, self._visit_epoch_floors.get(ckey, 0))
             if visit_epoch < floor:
@@ -3137,6 +3949,9 @@ class RoomStateManager:
             if visit_epoch > floor:
                 room.visit_epoch = visit_epoch
                 self._visit_epoch_floors[ckey] = visit_epoch
+                # Clear superseded visit envelopes so repeated epoch bumps cannot exhaust RAM.
+                for stale_k in [k for k in room.visit_envelopes if k[0] < visit_epoch]:
+                    room.visit_envelopes.pop(stale_k, None)
             new_count = sum(
                 1
                 for rec in records
@@ -3151,6 +3966,8 @@ class RoomStateManager:
                 stored.append(rec)
             return stored
 
+        return await self._run_channel_op(ckey, _op)
+
     async def get_visit_key_envelopes(
         self,
         channel_id: str | UUID,
@@ -3161,13 +3978,15 @@ class RoomStateManager:
         """Return ephemeral ``CEK_visit`` envelope strictly scoped to ``device_id``."""
         ckey = _norm_id(channel_id)
         dkey = _norm_id(device_id)
-        async with self._lock_for(ckey):
+        def _op() -> Any:
             room = self._rooms.get(ckey)
             if room is None:
                 return []
             target_epoch = room.visit_epoch if epoch is None else epoch
             rec = room.visit_envelopes.get((target_epoch, dkey))
             return [rec] if rec is not None else []
+
+        return await self._run_channel_read(ckey, _op)
 
     async def snapshot(
         self,
@@ -3178,7 +3997,7 @@ class RoomStateManager:
     ) -> dict[str, Any]:
         """Return a consistent late-joiner room snapshot."""
         ckey = _norm_id(channel_id)
-        async with self._lock_for(ckey):
+        def _op() -> Any:
             room = self._rooms.get(ckey)
             if room is None:
                 return {
@@ -3260,3 +4079,5 @@ class RoomStateManager:
                 ],
                 "visit_epoch": max(room.visit_epoch, self._visit_epoch_floors.get(ckey, 0)),
             }
+
+        return await self._run_channel_read(ckey, _op)

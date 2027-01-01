@@ -35,6 +35,12 @@ from campfire_server.db.models import (
 )
 from campfire_server.rooms.livekit_service import build_room_name
 from campfire_server.rooms.state import VALID_POSTURES, NotInRoomError
+from campfire_server.security.rate_limit import (
+    acheck_not_limited,
+    acheck_rate_limit,
+    arecord_rate_limit_hit,
+    get_client_ip,
+)
 from campfire_server.security.tokens import (
     BOT_TOKEN_PREFIX,
     ensure_utc,
@@ -56,13 +62,18 @@ logger = logging.getLogger("campfire_server.routers.ws")
 WS_AUTH_TIMEOUT_SECONDS = 5.0
 WS_CLOSE_UNAUTHORIZED = 4401
 WS_CLOSE_TOO_MANY_CONNECTIONS = 4429
+WS_PREAUTH_CONNECT_LIMIT = 60
+WS_PREAUTH_CONNECT_WINDOW_SECONDS = 60
+WS_PREAUTH_FAILED_LIMIT = 15
+WS_PREAUTH_FAILED_WINDOW_SECONDS = 60
+WS_MAX_PREAUTH_PER_IP = 20
 _FORBIDDEN_QUERY_PARAMS = ("token", "access_token", "jwt", "auth")
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 _MAX_ACTIVITY_APP_ID = 2_147_483_647
 _MAX_ACTIVITY_TITLE_LEN = 128
 
 
-_BOT_NO_EXPIRY_TTL_SECONDS = 365 * 86400
+_BOT_MAX_WS_SESSION_SECONDS = 24 * 3600
 
 
 async def _authenticate_token(
@@ -135,10 +146,11 @@ async def _authenticate_token(
                     )
                 )
             ).scalars().all()
+            max_exp_ts = now.timestamp() + _BOT_MAX_WS_SESSION_SECONDS
             exp_ts = (
-                ensure_utc(tok_expires_at).timestamp()
+                min(ensure_utc(tok_expires_at).timestamp(), max_exp_ts)
                 if tok_expires_at is not None
-                else now.timestamp() + _BOT_NO_EXPIRY_TTL_SECONDS
+                else max_exp_ts
             )
             return (
                 user_id,
@@ -432,8 +444,8 @@ async def _broadcast_presence_update(
     room_peers: set[str] = set()
     room_state = getattr(app.state, "room_state", None)  # type: ignore[attr-defined]
     if room_state is not None:
-        for ch_key in room_state.active_channel_ids_for_user(user_id):
-            room_peers.update(room_state.occupant_ids(ch_key))
+        for ch_key in await room_state.aactive_channel_ids_for_user(user_id):
+            room_peers.update(await room_state.aoccupant_ids(ch_key))
 
     channel_peers = hub.channel_peer_user_ids(user_id)
 
@@ -586,8 +598,8 @@ async def _broadcast_activity_update(
         room_peers: set[str] = set()
         room_state = getattr(app.state, "room_state", None)  # type: ignore[attr-defined]
         if room_state is not None:
-            for ch_key in room_state.active_channel_ids_for_user(user_id):
-                room_peers.update(room_state.occupant_ids(ch_key))
+            for ch_key in await room_state.aactive_channel_ids_for_user(user_id):
+                room_peers.update(await room_state.aoccupant_ids(ch_key))
         channel_peers = hub.channel_peer_user_ids(user_id)
         candidates.update(related)
         candidates.update(room_peers)
@@ -689,10 +701,55 @@ async def app_websocket(websocket: WebSocket) -> None:
             )
             return
 
-    await websocket.accept()
+    # Per-IP pre-auth rate limits and concurrent pending-socket cap BEFORE accept().
+    try:
+        await acheck_rate_limit(
+            websocket,
+            "ws_auth_connect",
+            limit=WS_PREAUTH_CONNECT_LIMIT,
+            window_seconds=WS_PREAUTH_CONNECT_WINDOW_SECONDS,
+        )
+        await acheck_not_limited(
+            websocket,
+            "ws_auth_failed",
+            limit=WS_PREAUTH_FAILED_LIMIT,
+            window_seconds=WS_PREAUTH_FAILED_WINDOW_SECONDS,
+        )
+    except HTTPException:
+        await websocket.close(code=WS_CLOSE_TOO_MANY_CONNECTIONS, reason="Rate limit exceeded")
+        return
 
-    auth_result = await _authenticate_ws(websocket)
+    preauth_counts: dict[str, int] | None = getattr(
+        websocket.app.state, "ws_preauth_inflight", None
+    )
+    if preauth_counts is None:
+        preauth_counts = {}
+        websocket.app.state.ws_preauth_inflight = preauth_counts
+    client_ip = get_client_ip(websocket)
+    if preauth_counts.get(client_ip, 0) >= WS_MAX_PREAUTH_PER_IP:
+        await websocket.close(
+            code=WS_CLOSE_TOO_MANY_CONNECTIONS,
+            reason="Too many pending connections",
+        )
+        return
+
+    preauth_counts[client_ip] = preauth_counts.get(client_ip, 0) + 1
+    try:
+        await websocket.accept()
+        auth_result = await _authenticate_ws(websocket)
+    finally:
+        remaining_preauth = preauth_counts.get(client_ip, 1) - 1
+        if remaining_preauth <= 0:
+            preauth_counts.pop(client_ip, None)
+        else:
+            preauth_counts[client_ip] = remaining_preauth
+
     if auth_result is None:
+        await arecord_rate_limit_hit(
+            websocket,
+            "ws_auth_failed",
+            window_seconds=WS_PREAUTH_FAILED_WINDOW_SECONDS,
+        )
         try:
             await websocket.close(code=WS_CLOSE_UNAUTHORIZED, reason="Unauthorized")
         except Exception as exc:
@@ -715,9 +772,15 @@ async def app_websocket(websocket: WebSocket) -> None:
     ) = auth_result
     hub: AppWsHub = websocket.app.state.ws_hub
     if is_bot:
-        hub.set_bot_channels(user_id, granted_channels)
+        if hasattr(hub, "aset_bot_channels"):
+            await hub.aset_bot_channels(user_id, granted_channels)
+        else:
+            hub.set_bot_channels(user_id, granted_channels)
     if is_guest:
-        hub.set_guest_channels(user_id, home_domain or "", granted_channels)
+        if hasattr(hub, "aset_guest_channels"):
+            await hub.aset_guest_channels(user_id, home_domain or "", granted_channels)
+        else:
+            hub.set_guest_channels(user_id, home_domain or "", granted_channels)
     conn: WsConnection
     try:
         conn, became_online = hub.register(
@@ -853,9 +916,15 @@ async def app_websocket(websocket: WebSocket) -> None:
                     reauth_grants,
                 ) = reauth_result
                 if reauth_is_bot:
-                    hub.set_bot_channels(user_id, reauth_grants)
+                    if hasattr(hub, "aset_bot_channels"):
+                        await hub.aset_bot_channels(user_id, reauth_grants)
+                    else:
+                        hub.set_bot_channels(user_id, reauth_grants)
                 if reauth_is_guest:
-                    hub.set_guest_channels(user_id, reauth_domain or "", reauth_grants)
+                    if hasattr(hub, "aset_guest_channels"):
+                        await hub.aset_guest_channels(user_id, reauth_domain or "", reauth_grants)
+                    else:
+                        hub.set_guest_channels(user_id, reauth_domain or "", reauth_grants)
                 scoped_channel_id = _extract_scoped_channel_id(websocket.app, new_token)
                 jti = new_jti
                 conn.session_jti = new_jti

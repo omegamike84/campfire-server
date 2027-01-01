@@ -33,6 +33,8 @@ class RoomStateBackend(Protocol):
 
     async def delete_room(self, channel_id: str) -> None: ...
 
+    async def list_keys(self, prefix: str = "") -> list[str]: ...
+
     async def claim_seat_atomic(self, channel_id: str, seat_id: str, user_id: str) -> bool: ...
 
     async def aclose(self) -> None: ...
@@ -73,6 +75,10 @@ class InMemoryRoomBackend:
         key = str(channel_id).lower()
         async with self._lock_for(key):
             self._rooms.pop(key, None)
+
+    async def list_keys(self, prefix: str = "") -> list[str]:
+        norm = str(prefix).lower()
+        return [k for k in list(self._rooms.keys()) if k.startswith(norm)]
 
     async def claim_seat_atomic(self, channel_id: str, seat_id: str, user_id: str) -> bool:
         """Atomically claim ``seat_id`` for ``user_id``. Returns ``False`` if held by another."""
@@ -198,6 +204,15 @@ class PostgresRoomBackend:
             )
             await db.commit()
 
+    async def list_keys(self, prefix: str = "") -> list[str]:
+        norm = str(prefix).lower()
+        async with self._session_factory() as db:
+            stmt = select(DistributedRoomState.channel_id)
+            if norm:
+                stmt = stmt.where(DistributedRoomState.channel_id.like(f"{norm}%"))
+            rows = (await db.execute(stmt)).scalars().all()
+            return [str(k) for k in rows]
+
     async def claim_seat_atomic(self, channel_id: str, seat_id: str, user_id: str) -> bool:
         """Atomically claim ``seat_id`` for ``user_id`` across concurrent workers."""
         uid = str(user_id).lower()
@@ -284,6 +299,17 @@ return 1
 
     async def delete_room(self, channel_id: str) -> None:
         await self._ensure_client().delete(self._key(channel_id))
+
+    async def list_keys(self, prefix: str = "") -> list[str]:
+        norm = str(prefix).lower()
+        client = self._ensure_client()
+        pattern = f"{self._key_prefix}{norm}*"
+        keys: list[str] = []
+        async for raw_key in client.scan_iter(match=pattern):
+            key_str = str(raw_key)
+            if key_str.startswith(self._key_prefix):
+                keys.append(key_str[len(self._key_prefix) :])
+        return keys
 
     async def claim_seat_atomic(self, channel_id: str, seat_id: str, user_id: str) -> bool:
         """Atomically claim ``seat_id`` for ``user_id`` using a single-round-trip Lua script."""

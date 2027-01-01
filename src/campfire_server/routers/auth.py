@@ -89,9 +89,9 @@ from campfire_server.security.deps import (
     invalidate_auth_cache,
 )
 from campfire_server.security.rate_limit import (
-    SlidingWindowRateLimiter,
-    check_rate_limit,
-    get_security_rate_limiter,
+    acheck_not_limited,
+    acheck_rate_limit,
+    arecord_rate_limit_hit,
 )
 from campfire_server.security.server_secrets import encrypt_mod_log_note
 from campfire_server.security.smtp import SmtpConfig, resolve_smtp_config, send_reset_email
@@ -137,6 +137,9 @@ _MAX_VAULT_BLOB_BYTES = 192 * 1024
 _MAX_DEVICE_LABEL_BYTES = 4096
 _MFA_VERIFY_LIMIT = 5
 _MFA_VERIFY_WINDOW_SECONDS = 300
+_LOGIN_USER_FAILED_LIMIT = 20
+_LOGIN_USER_FAILED_WINDOW_SECONDS = 300
+_LOGIN_USER_MAX_CONCURRENT_ARGON2 = 2
 _SMTP_RESET_TTL_MINUTES = 30
 
 # Precomputed dummy Argon2id PHC hash to equalize timing when a username does not exist.
@@ -431,15 +434,38 @@ def _normalize_and_validate_email(raw: str) -> str:
     return cleaned
 
 
-def _check_mfa_user_rate_limit(request: Request, user_id: UUID) -> None:
-    limiter: SlidingWindowRateLimiter | None = getattr(request.app.state, "rate_limiter", None)
-    if limiter is None and getattr(request.app.state, "security_rate_limiter", None) is None:
+def _get_login_argon2_inflight(request: Request) -> dict[str, int]:
+    inflight: dict[str, int] | None = getattr(request.app.state, "login_argon2_inflight", None)
+    if inflight is None:
+        inflight = {}
+        request.app.state.login_argon2_inflight = inflight
+    return inflight
+
+
+def _normalize_kdf_params(raw: dict[str, object] | None) -> dict[str, object]:
+    src = raw if isinstance(raw, dict) else DEFAULT_KDF_PARAMS
+    return {
+        "alg": src.get("alg", DEFAULT_KDF_PARAMS["alg"]),
+        "memory_kib": src.get("memory_kib", DEFAULT_KDF_PARAMS["memory_kib"]),
+        "time_cost": src.get("time_cost", DEFAULT_KDF_PARAMS["time_cost"]),
+        "parallelism": src.get("parallelism", DEFAULT_KDF_PARAMS["parallelism"]),
+    }
+
+
+async def _acheck_mfa_user_rate_limit(request: Request, user_id: UUID) -> None:
+    if (
+        getattr(request.app.state, "rate_limiter", None) is None
+        and getattr(request.app.state, "security_rate_limiter", None) is None
+        and getattr(request.app.state, "distributed_rate_limiter", None) is None
+    ):
         return
-    sec_limiter = get_security_rate_limiter(request)
-    sec_limiter.check(
-        f"auth_mfa_verify_user:{str(user_id).lower()}",
+    await acheck_rate_limit(
+        request,
+        "auth_mfa_verify_user",
         limit=_MFA_VERIFY_LIMIT,
         window_seconds=_MFA_VERIFY_WINDOW_SECONDS,
+        extra_key=str(user_id).lower(),
+        include_ip=False,
     )
 
 
@@ -466,7 +492,7 @@ async def _verify_totp_for_user(
     totp_code: str,
 ) -> int:
     """Verify a TOTP code and atomically advance ``mfa_last_used_step``."""
-    _check_mfa_user_rate_limit(request, user.id)
+    await _acheck_mfa_user_rate_limit(request, user.id)
     if not user.totp_secret_enc:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -525,7 +551,7 @@ async def _verify_backup_code_for_user(
     backup_code: str,
 ) -> None:
     """Verify and atomically consume one single-use MFA backup code."""
-    _check_mfa_user_rate_limit(request, user.id)
+    await _acheck_mfa_user_rate_limit(request, user.id)
     now = datetime.now(UTC)
     unused_rows = (
         await db.execute(
@@ -737,7 +763,7 @@ async def register(
     request: Request,
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> AuthSessionResponse:
-    check_rate_limit(request, "auth_register", limit=10, window_seconds=60)
+    await acheck_rate_limit(request, "auth_register", limit=10, window_seconds=60)
     settings: Settings = request.app.state.settings
     now = datetime.now(UTC)
 
@@ -928,28 +954,34 @@ async def login_challenge(
     request: Request,
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> LoginChallengeResponse:
-    check_rate_limit(request, "auth_login_challenge", limit=30, window_seconds=60)
+    await acheck_rate_limit(request, "auth_login_challenge", limit=30, window_seconds=60)
     settings: Settings = request.app.state.settings
     username_lower = payload.username.strip().lower()
 
+    # Always compute dummy salt to equalize latency across existing and unknown accounts.
+    dummy_salt = compute_dummy_auth_salt(settings.secret_key_bytes, username_lower)
     user = (
         await db.execute(select(User).where(User.username == username_lower))
     ).scalar_one_or_none()
-    if user is not None and user.status == "active" and not user.is_remote:
+    if (
+        user is not None
+        and user.status == "active"
+        and not user.is_remote
+        and not user.is_banned
+        and not user.is_bot
+    ):
         backup = await db.get(UserKeyBackup, user.id)
-        kdf_params = (
-            dict(backup.kdf_params_json) if backup is not None else dict(DEFAULT_KDF_PARAMS)
-        )
         return LoginChallengeResponse(
             auth_salt=b64_encode(user.auth_salt),
-            kdf_params_json=kdf_params,
+            kdf_params_json=_normalize_kdf_params(
+                backup.kdf_params_json if backup is not None else None
+            ),
         )
 
     # Deterministic dummy salt prevents account enumeration.
-    dummy_salt = compute_dummy_auth_salt(settings.secret_key_bytes, username_lower)
     return LoginChallengeResponse(
         auth_salt=b64_encode(dummy_salt),
-        kdf_params_json=dict(DEFAULT_KDF_PARAMS),
+        kdf_params_json=_normalize_kdf_params(None),
     )
 
 
@@ -959,7 +991,7 @@ async def recovery_params(
     request: Request,
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> RecoveryParamsResponse:
-    check_rate_limit(request, "auth_recovery_params", limit=30, window_seconds=60)
+    await acheck_rate_limit(request, "auth_recovery_params", limit=30, window_seconds=60)
     settings: Settings = request.app.state.settings
     username_lower = payload.username.strip().lower()
 
@@ -1004,8 +1036,24 @@ async def login(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> AuthSessionResponse:
     username_lower = payload.username.strip().lower()
-    check_rate_limit(request, "auth_login_ip", limit=30, window_seconds=60)
-    check_rate_limit(request, "auth_login", limit=15, window_seconds=60, extra_key=username_lower)
+    await acheck_rate_limit(request, "auth_login_ip", limit=30, window_seconds=60)
+    await acheck_rate_limit(
+        request,
+        "auth_login",
+        limit=15,
+        window_seconds=60,
+        extra_key=username_lower,
+    )
+    # Global failed-only per-username throttle (prevents password spraying without
+    # enabling pre-verify single-username lockout DoS).
+    await acheck_not_limited(
+        request,
+        "auth_login_user_failed",
+        limit=_LOGIN_USER_FAILED_LIMIT,
+        window_seconds=_LOGIN_USER_FAILED_WINDOW_SECONDS,
+        extra_key=username_lower,
+        include_ip=False,
+    )
     settings: Settings = request.app.state.settings
     auth_secret = decode_b64_bytes(
         payload.auth_secret_b64, field_name="auth_secret_b64", exact_len=ARGON2_HASH_LEN
@@ -1015,21 +1063,40 @@ async def login(
         await db.execute(select(User).where(User.username == username_lower))
     ).scalar_one_or_none()
 
+    inflight = _get_login_argon2_inflight(request)
+    if inflight.get(username_lower, 0) >= _LOGIN_USER_MAX_CONCURRENT_ARGON2:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many concurrent login attempts; please retry shortly",
+            headers={"Retry-After": "1"},
+        )
+
     stored_hash = (
         user.password_hash
         if user is not None and user.password_hash is not None
         else _DUMMY_ARGON2_HASH
     )
-    pw_ok = await verify_auth_secret_async(stored_hash, auth_secret)
-    if user is None or user.is_remote or not pw_ok:
+    inflight[username_lower] = inflight.get(username_lower, 0) + 1
+    try:
+        pw_ok = await verify_auth_secret_async(stored_hash, auth_secret)
+    finally:
+        remaining = inflight.get(username_lower, 1) - 1
+        if remaining <= 0:
+            inflight.pop(username_lower, None)
+        else:
+            inflight[username_lower] = remaining
+
+    if user is None or user.is_remote or not pw_ok or user.is_banned or user.status != "active":
+        await arecord_rate_limit_hit(
+            request,
+            "auth_login_user_failed",
+            window_seconds=_LOGIN_USER_FAILED_WINDOW_SECONDS,
+            extra_key=username_lower,
+            include_ip=False,
+        )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid username or credentials",
-        )
-    if user.is_banned or user.status != "active":
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Account is banned or inactive",
         )
     mfa_err = await _enforce_mfa_if_enabled(
         db=db,
@@ -1164,7 +1231,7 @@ async def refresh_session(
     request: Request,
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> RefreshResponse:
-    check_rate_limit(request, "auth_refresh", limit=30, window_seconds=60)
+    await acheck_rate_limit(request, "auth_refresh", limit=30, window_seconds=60)
     settings: Settings = request.app.state.settings
     now = datetime.now(UTC)
 
@@ -1374,7 +1441,7 @@ async def delete_me(
 ) -> AccountDeleteResponse:
     """Permanently delete (anonymize & wipe credentials of) the caller's account."""
     ensure_not_guest(auth, "Guests cannot delete accounts on this server")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "auth_delete_me",
         limit=5,
@@ -1458,7 +1525,7 @@ async def delete_me(
     room_state: RoomStateManager | None = getattr(request.app.state, "room_state", None)
     occupied_channel_uuids: set[UUID] = set()
     if room_state is not None:
-        for raw_cid in room_state.active_channel_ids_for_user(user_id):
+        for raw_cid in await room_state.aactive_channel_ids_for_user(user_id):
             try:
                 occupied_channel_uuids.add(UUID(raw_cid))
             except ValueError:
@@ -1820,6 +1887,7 @@ async def delete_me(
                             "channel_id": str(ch_id),
                             "occupant_count": leave_result.occupant_count,
                             "max_occupants": ch_max_occ,
+                            "occupants": await room_state.aoccupant_summaries(ch_id),
                         },
                         exclude_user_id=user_id,
                     )
@@ -1869,8 +1937,8 @@ async def recovery_challenge(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> RecoveryChallengeResponse:
     username_lower = payload.username.strip().lower()
-    check_rate_limit(request, "auth_recovery_challenge_ip", limit=15, window_seconds=60)
-    check_rate_limit(
+    await acheck_rate_limit(request, "auth_recovery_challenge_ip", limit=15, window_seconds=60)
+    await acheck_rate_limit(
         request,
         "auth_recovery_challenge",
         limit=5,
@@ -1946,7 +2014,7 @@ async def recovery_complete(
     request: Request,
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> RecoveryCompleteResponse:
-    check_rate_limit(request, "auth_recovery_complete", limit=10, window_seconds=60)
+    await acheck_rate_limit(request, "auth_recovery_complete", limit=10, window_seconds=60)
     now = datetime.now(UTC)
 
     new_auth_salt = decode_b64_bytes(
@@ -2092,7 +2160,7 @@ async def _complete_token_reset(
     db: AsyncSession,
     allowed_sources: tuple[str, ...],
 ) -> AuthSessionResponse | JSONResponse:
-    check_rate_limit(request, "auth_admin_reset", limit=5, window_seconds=60)
+    await acheck_rate_limit(request, "auth_admin_reset", limit=5, window_seconds=60)
     settings: Settings = request.app.state.settings
     now = datetime.now(UTC)
 
@@ -2375,7 +2443,7 @@ async def mfa_enroll(
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> MfaEnrollResponse:
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "auth_mfa_enroll",
         limit=10,
@@ -2408,7 +2476,7 @@ async def mfa_confirm(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> MfaConfirmResponse:
     settings: Settings = request.app.state.settings
-    _check_mfa_user_rate_limit(request, auth.user.id)
+    await _acheck_mfa_user_rate_limit(request, auth.user.id)
     ensure_not_guest(auth, "Guests cannot enroll MFA on this server")
 
     user = await db.get(User, auth.user.id)
@@ -2608,7 +2676,7 @@ async def claim_account(
     request: Request,
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> AuthSessionResponse:
-    check_rate_limit(request, "auth_claim_account", limit=10, window_seconds=60)
+    await acheck_rate_limit(request, "auth_claim_account", limit=10, window_seconds=60)
     settings: Settings = request.app.state.settings
     now = datetime.now(UTC)
 
@@ -2891,11 +2959,11 @@ async def smtp_reset_request(
     background_tasks: BackgroundTasks,
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> SmtpResetResponse:
-    check_rate_limit(request, "auth_smtp_reset_ip", limit=10, window_seconds=60)
+    await acheck_rate_limit(request, "auth_smtp_reset_ip", limit=10, window_seconds=60)
     normalized = _normalize_and_validate_email(payload.email)
     settings: Settings = request.app.state.settings
     lookup_hmac = compute_email_lookup_hmac(settings.secret_key_bytes, normalized)
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "auth_smtp_reset_email",
         limit=3,

@@ -26,7 +26,7 @@ from campfire_server.routers.friends import ensure_dm_not_blocked
 from campfire_server.routers.rooms import get_channel_member_ids
 from campfire_server.routers.schemas import ReactionSummary
 from campfire_server.security.deps import AuthContext, get_current_auth, get_db
-from campfire_server.security.rate_limit import check_rate_limit
+from campfire_server.security.rate_limit import acheck_rate_limit
 from campfire_server.security.tokens import b64_encode, decode_b64_bytes
 from campfire_server.ws_hub import AppWsHub
 
@@ -164,7 +164,7 @@ async def add_reaction(
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> ReactionsResponse:
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "channel_reaction",
         limit=120,
@@ -186,7 +186,7 @@ async def add_reaction(
         guest_min_epoch = int(grant.min_epoch)
     await ensure_dm_not_blocked(db, channel, auth.user.id)
     room_state = getattr(request.app.state, "room_state", None)
-    if room_state is not None and room_state.is_kicked_excluded(channel.id, auth.user.id):
+    if room_state is not None and await room_state.ais_kicked_excluded(channel.id, auth.user.id):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You were recently kicked from this channel and cannot react yet",
@@ -308,7 +308,7 @@ async def remove_reaction(
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> Response:
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "channel_reaction",
         limit=120,
@@ -330,7 +330,7 @@ async def remove_reaction(
         guest_min_epoch = int(grant.min_epoch)
     await ensure_dm_not_blocked(db, channel, auth.user.id)
     room_state = getattr(request.app.state, "room_state", None)
-    if room_state is not None and room_state.is_kicked_excluded(channel.id, auth.user.id):
+    if room_state is not None and await room_state.ais_kicked_excluded(channel.id, auth.user.id):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You were recently kicked from this channel and cannot remove reactions yet",

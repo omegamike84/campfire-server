@@ -111,7 +111,7 @@ from campfire_server.security.deps import (
     invalidate_auth_cache,
     require_role,
 )
-from campfire_server.security.rate_limit import check_rate_limit
+from campfire_server.security.rate_limit import acheck_rate_limit
 from campfire_server.security.tokens import b64_encode, decode_b64_bytes
 from campfire_server.ws_hub import AppWsHub
 
@@ -598,7 +598,7 @@ async def join_channel(
 ) -> JoinChannelResponse:
     """Reserve a room slot (30s TTL) and mint a 10-minute LiveKit JWT."""
     ensure_not_bot(auth, "Bots cannot join live media rooms")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "room_join",
         limit=30,
@@ -624,7 +624,7 @@ async def join_channel(
                 detail="DM thread not found",
             )
         dm_calls_mgr: DmCallManager | None = getattr(request.app.state, "dm_calls", None)
-        active_call = dm_calls_mgr.get_call(channel.id) if dm_calls_mgr is not None else None
+        active_call = await dm_calls_mgr.aget_call(channel.id) if dm_calls_mgr is not None else None
         if active_call is None:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -645,7 +645,7 @@ async def join_channel(
             detail="Cannot join a text channel",
         )
     room_state: RoomStateManager = request.app.state.room_state
-    if room_state.is_kicked_excluded(channel.id, auth.user.id):
+    if await room_state.ais_kicked_excluded(channel.id, auth.user.id):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You were recently kicked from this channel and cannot rejoin yet",
@@ -840,7 +840,7 @@ async def join_channel(
             guest_cap_lock = _asyncio.Lock()
             request.app.state.peer_guest_join_lock = guest_cap_lock
         async with guest_cap_lock:
-            active_across_all = room_state.all_active_occupant_ids()
+            active_across_all = await room_state.aall_active_occupant_ids()
             user_key = str(user_id).lower()
             if user_key not in active_across_all:
                 active_peer_guests = active_across_all & peer_guest_uuid_set
@@ -854,6 +854,7 @@ async def join_channel(
                 user_id,
                 max_occupants,
                 ttl_s=DEFAULT_RESERVATION_TTL_S,
+                display_name=display_name,
             )
     else:
         reserved = await room_state.reserve_slot(
@@ -861,6 +862,7 @@ async def join_channel(
             user_id,
             max_occupants,
             ttl_s=DEFAULT_RESERVATION_TTL_S,
+            display_name=display_name,
         )
     await _broadcast_pruned_streams(room_state, ws_hub, ch_id, member_ids)
     if not reserved:
@@ -940,7 +942,7 @@ async def join_channel(
                     ember_res[1],
                 )
 
-            effective_count = len(room_state.occupant_ids(ch_id))
+            effective_count = len(await room_state.aoccupant_ids(ch_id))
             if effective_count >= 2:
                 await evaluate_campfire_lit_trigger(
                     request.app.state,
@@ -1116,12 +1118,13 @@ async def leave_channel(
                 "channel_id": str(ch_id),
                 "occupant_count": result.occupant_count,
                 "max_occupants": max_occupants,
+                "occupants": await room_state.aoccupant_summaries(ch_id),
             },
         )
     if ch_type == "dm" and result.occupant_count == 0:
         dm_calls_mgr: DmCallManager | None = getattr(request.app.state, "dm_calls", None)
         if dm_calls_mgr is not None:
-            active_call = dm_calls_mgr.get_call(ch_id)
+            active_call = await dm_calls_mgr.aget_call(ch_id)
             if active_call is not None and active_call.status != "ringing":
                 ended_call = await dm_calls_mgr.force_end_call(ch_id)
                 if ended_call is not None:
@@ -1192,7 +1195,7 @@ async def claim_seat(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=f"No seat manifest available for scene '{scene_id}'",
         )
-    if room_state.is_kicked_excluded(ch_id, user_id):
+    if await room_state.ais_kicked_excluded(ch_id, user_id):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You were recently kicked from this channel and cannot claim a seat yet",
@@ -1780,6 +1783,7 @@ async def kick_member(
                     "channel_id": str(ev_id),
                     "occupant_count": ev_leave.occupant_count,
                     "max_occupants": ev_max_occ,
+                    "occupants": await room_state.aoccupant_summaries(ev_id),
                 },
                 exclude_user_id=target_id,
             )
@@ -1788,9 +1792,15 @@ async def kick_member(
     invalidate_auth_cache(request, user_id=target_id)
     if target_is_guest:
         if payload.ban:
-            ws_hub.clear_guest_channels(target_id)
+            if hasattr(ws_hub, "aclear_guest_channels"):
+                await ws_hub.aclear_guest_channels(target_id)
+            else:
+                ws_hub.clear_guest_channels(target_id)
         else:
-            ws_hub.revoke_guest_channel(target_id, ch_id)
+            if hasattr(ws_hub, "arevoke_guest_channel"):
+                await ws_hub.arevoke_guest_channel(target_id, ch_id)
+            else:
+                ws_hub.revoke_guest_channel(target_id, ch_id)
     elif ch_is_private:
         ws_hub.clear_channel_subscription(target_id, ch_id)
     await ws_hub.disconnect_user(
@@ -1978,7 +1988,7 @@ async def start_stream(
 ) -> StartStreamResponse:
     """Start or update the caller's screen/webcam stream and optional campfire surface binding."""
     ensure_not_bot(auth, "Bots cannot start media streams")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "stream_start",
         limit=30,
@@ -2006,7 +2016,7 @@ async def start_stream(
         )
     if channel.type == "dm":
         dm_calls_mgr: DmCallManager | None = getattr(request.app.state, "dm_calls", None)
-        active_call = dm_calls_mgr.get_call(channel.id) if dm_calls_mgr is not None else None
+        active_call = await dm_calls_mgr.aget_call(channel.id) if dm_calls_mgr is not None else None
         if active_call is None:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -2195,7 +2205,7 @@ async def stop_stream(
 ) -> StopStreamResponse:
     """Stop the caller's active stream and release any surface binding."""
     ensure_not_bot(auth, "Bots cannot stop media streams")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "stream_stop",
         limit=30,
@@ -2222,7 +2232,7 @@ async def stop_stream(
         )
     if channel.type == "dm":
         dm_calls_mgr: DmCallManager | None = getattr(request.app.state, "dm_calls", None)
-        active_call = dm_calls_mgr.get_call(channel.id) if dm_calls_mgr is not None else None
+        active_call = await dm_calls_mgr.aget_call(channel.id) if dm_calls_mgr is not None else None
         if active_call is None:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -2299,7 +2309,7 @@ async def bind_surface(
 ) -> BindSurfaceResponse:
     """Bind an active broadcaster's stream to a manifest-validated campfire surface."""
     ensure_not_bot(auth, "Bots cannot bind stream surfaces")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "surface_bind",
         limit=30,
@@ -2461,7 +2471,7 @@ async def unbind_surface(
 ) -> UnbindSurfaceResponse:
     """Unbind a campfire screen surface (holder or staff only)."""
     ensure_not_bot(auth, "Bots cannot unbind stream surfaces")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "surface_unbind",
         limit=30,
@@ -2583,7 +2593,7 @@ async def leave_booth(
 ) -> LeaveBoothResponse:
     """Exit the caller's current crypto-isolated spatial booth and rotate its epoch."""
     ensure_not_bot(auth, "Bots cannot enter or leave spatial booths")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "booth_transition",
         limit=30,
@@ -2649,7 +2659,7 @@ async def enter_booth(
 ) -> BoothTransitionResponse:
     """Enter (or switch into) a crypto-isolated spatial booth defined in the scene manifest."""
     ensure_not_bot(auth, "Bots cannot enter spatial booths")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "booth_transition",
         limit=30,
@@ -2683,7 +2693,7 @@ async def enter_booth(
     lk_service: LiveKitServiceProtocol = request.app.state.livekit_service
     ws_hub: AppWsHub = request.app.state.ws_hub
 
-    if room_state.is_kicked_excluded(ch_id, user_id):
+    if await room_state.ais_kicked_excluded(ch_id, user_id):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You were recently kicked from this channel and cannot enter a booth yet",
@@ -2789,7 +2799,7 @@ async def upload_booth_envelopes(
 ) -> UploadBoothEnvelopesResponse:
     """Verify and relay ephemeral PQ booth key envelopes strictly to booth members."""
     ensure_not_bot(auth, "Bots cannot upload booth key envelopes")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "booth_envelopes_upload",
         limit=120,
@@ -2823,7 +2833,7 @@ async def upload_booth_envelopes(
     room_state: RoomStateManager = request.app.state.room_state
     ws_hub: AppWsHub = request.app.state.ws_hub
 
-    if room_state.is_kicked_excluded(ch_id, auth.user.id):
+    if await room_state.ais_kicked_excluded(ch_id, auth.user.id):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You were recently kicked from this channel and cannot upload booth envelopes",
@@ -3118,7 +3128,7 @@ async def set_posture(
 ) -> PostureResponse:
     """Update the caller's graduated presence posture inside a campfire channel."""
     ensure_not_bot(auth, "Bots cannot set room postures")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "room_posture",
         limit=30,
@@ -3210,7 +3220,7 @@ async def bard_enqueue(
 ) -> BardStateResponse:
     """Enqueue an opaque jukebox or local-stream reference into room Bard mode."""
     ensure_not_bot(auth, "Bots cannot control room Bard mode")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "bard_queue",
         limit=30,
@@ -3308,7 +3318,7 @@ async def bard_remove_item(
 ) -> BardStateResponse:
     """Remove an item from the Bard queue (queued-by, controller, or staff)."""
     ensure_not_bot(auth, "Bots cannot control room Bard mode")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "bard_queue_delete",
         limit=30,
@@ -3372,7 +3382,7 @@ async def bard_transport(
     ensure_not_bot(auth, "Bots cannot control room Bard mode")
     if payload.action in ("claim_aux", "disable", "clear"):
         ensure_not_guest(auth, "Guests cannot perform this Bard action")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "bard_transport",
         limit=60,
@@ -3436,7 +3446,7 @@ async def cowatch_transport(
 ) -> CoWatchStateResponse:
     """Start, stop, or control synchronized Co-Watch playback in a room."""
     ensure_not_bot(auth, "Bots cannot control room Co-Watch")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "cowatch_transport",
         limit=60,
@@ -3504,7 +3514,7 @@ async def cowatch_handoff(
 ) -> CoWatchStateResponse:
     """Coordinate Co-Watch 'Pass the Remote' presenter handoff."""
     ensure_not_bot(auth, "Bots cannot control room Co-Watch")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "cowatch_handoff",
         limit=30,
@@ -3792,7 +3802,7 @@ async def open_table(
 ) -> TableSessionResponse:
     """Open an ephemeral tabletop WASM session with a monotonic ``table_epoch``."""
     ensure_not_bot(auth, "Bots cannot open tabletop sessions")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "table_open",
         limit=30,
@@ -3825,7 +3835,7 @@ async def open_table(
     room_state: RoomStateManager = request.app.state.room_state
     ws_hub: AppWsHub = request.app.state.ws_hub
 
-    if room_state.is_kicked_excluded(ch_id, user_id):
+    if await room_state.ais_kicked_excluded(ch_id, user_id):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You were recently kicked from this channel and cannot open a table yet",
@@ -3883,7 +3893,7 @@ async def seat_table(
 ) -> TableSessionResponse:
     """Join or leave a seat at an open ephemeral tabletop session."""
     ensure_not_bot(auth, "Bots cannot sit at tabletop sessions")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "table_seat",
         limit=60,
@@ -3916,7 +3926,7 @@ async def seat_table(
     room_state: RoomStateManager = request.app.state.room_state
     ws_hub: AppWsHub = request.app.state.ws_hub
 
-    if room_state.is_kicked_excluded(ch_id, user_id):
+    if await room_state.ais_kicked_excluded(ch_id, user_id):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You were recently kicked from this channel and cannot join a table yet",
@@ -3977,7 +3987,7 @@ async def close_table(
 ) -> TableSessionResponse:
     """Close an ephemeral tabletop session and purge its RAM envelopes & slices."""
     ensure_not_bot(auth, "Bots cannot close tabletop sessions")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "table_close",
         limit=30,
@@ -4048,7 +4058,7 @@ async def upload_table_envelope(
 ) -> TableEnvelopeResponse:
     """Verify and relay an ephemeral signed tabletop state/RNG envelope strictly in RAM."""
     ensure_not_bot(auth, "Bots cannot upload tabletop envelopes")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "table_envelope",
         limit=180,
@@ -4083,7 +4093,7 @@ async def upload_table_envelope(
     room_state: RoomStateManager = request.app.state.room_state
     ws_hub: AppWsHub = request.app.state.ws_hub
 
-    if room_state.is_kicked_excluded(ch_id, auth.user.id):
+    if await room_state.ais_kicked_excluded(ch_id, auth.user.id):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You were recently kicked from this channel and cannot send table envelopes",
@@ -4234,7 +4244,7 @@ async def upload_table_slices(
 ) -> UploadTableSlicesResponse:
     """Verify and relay PQ-wrapped private seat slices strictly to target devices."""
     ensure_not_bot(auth, "Bots cannot upload tabletop private slices")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "table_slices_upload",
         limit=120,
@@ -4268,7 +4278,7 @@ async def upload_table_slices(
     room_state: RoomStateManager = request.app.state.room_state
     ws_hub: AppWsHub = request.app.state.ws_hub
 
-    if room_state.is_kicked_excluded(ch_id, auth.user.id):
+    if await room_state.ais_kicked_excluded(ch_id, auth.user.id):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You were recently kicked from this channel and cannot send table slices",

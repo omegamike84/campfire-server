@@ -309,7 +309,7 @@ def test_alembic_0025_single_head_upgrade_downgrade(tmp_path: Path) -> None:
 
     script = ScriptDirectory.from_config(alembic_cfg)
     heads = script.get_heads()
-    assert heads == ["0031_phase19_constellation_and_leases"]
+    assert heads == ["0034_phase29_anti_spam_shields"]
 
     command.upgrade(alembic_cfg, "head")
     eng = create_engine(f"sqlite:///{db_file}")
@@ -635,7 +635,10 @@ def test_party_travel_atomic_reserve_whisper_and_return_home(tmp_path: Path) -> 
             )
             assert depart.status_code == 200, depart.text
             passports = depart.json()["passports"]
-            assert len(passports) == 2
+            # Wave 23.3 security fix: HTTP response returns ONLY the caller's own passport;
+            # other party members receive theirs exclusively via private ws_hub.send_to_user.
+            assert len(passports) == 1
+            assert passports[0]["user_id"] == str(owner["user_id"])
             verified_claims = asyncio.run(
                 verify_guest_passport_token(
                     passports[0]["passport"],

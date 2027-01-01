@@ -6,6 +6,7 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import re
 import secrets
 import time
@@ -35,16 +36,21 @@ from campfire_server.pqc import (
     sig_verify_async,
 )
 from campfire_server.security.rate_limit import (
-    SlidingWindowRateLimiter,
-    check_rate_limit,
+    acheck_not_limited,
+    acheck_rate_limit,
+    arecord_rate_limit_hit,
 )
-from campfire_server.security.tokens import b64_encode, decode_b64_bytes
+from campfire_server.security.tokens import b64_encode, decode_b64_bytes, ensure_utc
+
+logger = logging.getLogger("campfire_server.federation.crypto")
 
 S2S_MAX_CLOCK_SKEW_SECONDS: Final[int] = 300
-S2S_NONCE_TTL_SECONDS: Final[int] = 600
+S2S_NONCE_TTL_SECONDS: Final[int] = 660
 S2S_MAX_BODY_BYTES: Final[int] = 256 * 1024  # 256 KiB
 S2S_RATE_LIMIT_PER_IP: Final[int] = 120
 S2S_RATE_LIMIT_PER_ORIGIN: Final[int] = 120
+S2S_DISCOVERY_RATE_LIMIT_PER_IP: Final[int] = 30
+S2S_FAILED_SIG_LIMIT_PER_PAIR: Final[int] = 30
 S2S_RATE_LIMIT_WINDOW_SECONDS: Final[int] = 60
 PASSPORT_PREFIX: Final[str] = "cfp1"
 PASSPORT_MAX_TTL_SECONDS: Final[int] = 300
@@ -195,6 +201,11 @@ class VerifiedS2SRequest:
         "peered"
     )
     voucher_api_base_url: str | None = None
+    timestamp: int = 0
+    nonce: str = ""
+    voucher_issuer_nexus_id: str | None = None
+    voucher_domain_first_seen_at: int | None = None
+    voucher_admission_tier: str | None = None
 
 
 async def _read_bounded_s2s_body(request: Request, max_bytes: int = S2S_MAX_BODY_BYTES) -> bytes:
@@ -241,7 +252,7 @@ async def verify_s2s_request(
 ) -> VerifiedS2SRequest:
     """Verify an inbound S2S request fail-closed (rate limit, size, skew, replay, PQ sig)."""
     # 1. Per-IP rate limit before reading body, DB lookup, or discovery.
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "federation_s2s",
         limit=S2S_RATE_LIMIT_PER_IP,
@@ -319,18 +330,20 @@ async def verify_s2s_request(
         exact_len=HYBRID_SIG_LEN,
     )
 
-    # 3. Per-origin-domain rate limit (across IPs) + per-IP-per-origin bucket.
-    limiter: SlidingWindowRateLimiter | None = getattr(request.app.state, "rate_limiter", None)
-    if limiter is not None:
-        limiter.check(
-            f"federation_s2s_origin:{origin_domain}",
-            limit=S2S_RATE_LIMIT_PER_ORIGIN,
-            window_seconds=S2S_RATE_LIMIT_WINDOW_SECONDS,
-        )
-    check_rate_limit(
+    # 3. Pre-auth per-(IP, origin) and failed-signature budgets.
+    # NOTE: Global per-origin quota (federation_s2s_origin) is charged strictly AFTER
+    # hybrid PQ signature verification so spoofed headers cannot DoS legitimate peers.
+    await acheck_rate_limit(
         request,
         "federation_s2s_pair",
         limit=S2S_RATE_LIMIT_PER_ORIGIN,
+        window_seconds=S2S_RATE_LIMIT_WINDOW_SECONDS,
+        extra_key=origin_domain,
+    )
+    await acheck_not_limited(
+        request,
+        "federation_s2s_bad_sig",
+        limit=S2S_FAILED_SIG_LIMIT_PER_PAIR,
         window_seconds=S2S_RATE_LIMIT_WINDOW_SECONDS,
         extra_key=origin_domain,
     )
@@ -349,13 +362,20 @@ async def verify_s2s_request(
     # Check domain blocklist first (fail-closed regardless of peer or policy).
     domain_rule = await db.get(FederatedDomainRule, origin_domain)
     if domain_rule is not None and domain_rule.rule == "block":
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Origin domain is blocked",
-        )
+        rule_exp = getattr(domain_rule, "expires_at", None)
+        if rule_exp is None or ensure_utc(rule_exp) > datetime.now(UTC):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Origin domain is blocked",
+            )
 
     trust_tier: Literal["peered", "constellation", "lease", "contact_card_intro", "open"] = "peered"
     voucher_api_base_url: str | None = None
+    voucher_issuer_nexus_id: str | None = None
+    voucher_domain_first_seen_at: int | None = None
+    voucher_admission_tier: str | None = None
+    pending_voucher_session: tuple[str, str | None, int, int | None, str | None] | None = None
+    cached_session_exp: int | None = None
     peer = await db.get(FederatedPeer, origin_domain)
     if peer is not None:
         if peer.status != "peered":
@@ -385,13 +405,36 @@ async def verify_s2s_request(
         from campfire_server.federation.constellation import (
             CONSTELLATION_VOUCHER_HEADER,
             INTRO_TOKEN_HEADER,
+            get_inbound_voucher_session_cache,
             has_any_active_lease_for_domain,
+            has_any_valid_contact_card_token,
+            is_constellation_issuer_trusted,
+            is_contact_card_intro_allowed,
             verify_inbound_constellation_voucher,
         )
-        from campfire_server.federation.service import discover_and_verify_peer
+        from campfire_server.federation.service import (
+            discover_and_verify_peer,
+            is_discovery_cached,
+        )
+
+        async def _discover_origin_guarded() -> Any:
+            if not is_discovery_cached(request, domain=origin_domain):
+                await acheck_rate_limit(
+                    request,
+                    "federation_s2s_discovery",
+                    limit=S2S_DISCOVERY_RATE_LIMIT_PER_IP,
+                    window_seconds=S2S_RATE_LIMIT_WINDOW_SECONDS,
+                )
+            return await discover_and_verify_peer(
+                request,
+                domain=origin_domain,
+                base_url=None,
+                use_cache=True,
+            )
 
         voucher_hdr = (request.headers.get(CONSTELLATION_VOUCHER_HEADER) or "").strip()
         resolved_base_url: str | None = None
+        origin_pub_key: bytes | None = None
         if voucher_hdr and policy in ("constellation", "open"):
             try:
                 voucher = await verify_inbound_constellation_voucher(
@@ -401,19 +444,18 @@ async def verify_s2s_request(
                     expected_key_id=key_id,
                 )
             except ValueError as exc:
+                logger.warning(
+                    "invalid constellation voucher",
+                    extra={"origin_domain": origin_domain, "error": str(exc)},
+                )
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
-                    detail=f"Invalid constellation voucher: {exc}",
+                    detail="invalid_constellation_voucher",
                 ) from exc
             resolved_base_url = str(voucher.get("api_base_url") or "").strip() or None
             # Dual-key MITM guard: ALWAYS anchor origin verification at origin_domain
             # (never trust the voucher-supplied api_base_url to locate the origin key).
-            discovered = await discover_and_verify_peer(
-                request,
-                domain=origin_domain,
-                base_url=None,
-                use_cache=True,
-            )
+            discovered = await _discover_origin_guarded()
             if not hmac.compare_digest(discovered.fingerprint_sha384.lower(), key_id):
                 raise HTTPException(
                     status_code=status.HTTP_401_UNAUTHORIZED,
@@ -422,13 +464,44 @@ async def verify_s2s_request(
             origin_pub_key = discovered.server_sig_public_key
             trust_tier = "constellation"
             voucher_api_base_url = resolved_base_url
-        elif policy == "open":
-            discovered = await discover_and_verify_peer(
-                request,
-                domain=origin_domain,
-                base_url=None,
-                use_cache=True,
+            voucher_issuer_nexus_id = str(voucher["issuer_nexus_id"]).strip().lower()
+            raw_fs = voucher.get("domain_first_seen_at")
+            voucher_domain_first_seen_at = (
+                int(raw_fs) if isinstance(raw_fs, int) and not isinstance(raw_fs, bool) else None
             )
+            raw_at = voucher.get("admission_tier")
+            voucher_admission_tier = (
+                str(raw_at).strip().lower() if isinstance(raw_at, str) else None
+            )
+            pending_voucher_session = (
+                voucher_issuer_nexus_id,
+                resolved_base_url,
+                int(voucher["expires_at"]),
+                voucher_domain_first_seen_at,
+                voucher_admission_tier,
+            )
+        elif not voucher_hdr and policy == "constellation":
+            inbound_cache = get_inbound_voucher_session_cache(request.app.state)
+            cached_sess = inbound_cache.get(origin_domain, key_id)
+            if cached_sess is not None:
+                if await is_constellation_issuer_trusted(db, cached_sess.issuer_nexus_id):
+                    discovered = await _discover_origin_guarded()
+                    if not hmac.compare_digest(discovered.fingerprint_sha384.lower(), key_id):
+                        raise HTTPException(
+                            status_code=status.HTTP_401_UNAUTHORIZED,
+                            detail="Dual-key check failed: voucher session disagrees with origin",
+                        )
+                    origin_pub_key = discovered.server_sig_public_key
+                    trust_tier = "constellation"
+                    voucher_api_base_url = cached_sess.api_base_url
+                    voucher_issuer_nexus_id = cached_sess.issuer_nexus_id
+                    voucher_domain_first_seen_at = cached_sess.domain_first_seen_at
+                    voucher_admission_tier = cached_sess.admission_tier
+                    cached_session_exp = cached_sess.expires_at
+                else:
+                    inbound_cache.invalidate_issuer(cached_sess.issuer_nexus_id)
+        elif policy == "open":
+            discovered = await _discover_origin_guarded()
             if not hmac.compare_digest(discovered.fingerprint_sha384.lower(), key_id):
                 raise HTTPException(
                     status_code=status.HTTP_401_UNAUTHORIZED,
@@ -436,31 +509,40 @@ async def verify_s2s_request(
                 )
             origin_pub_key = discovered.server_sig_public_key
             trust_tier = "open"
-        elif bool(server_cfg.allow_contact_card_dms):
+
+        if origin_pub_key is None:
+            # Phase 28 (CF-1): Active pair-scoped leases are honored across ALL non-local_only
+            # policies regardless of allow_contact_card_dms or Constellation hub uptime.
             has_lease = await has_any_active_lease_for_domain(db, origin_domain)
             has_intro = False
-            if not has_lease and allow_contact_card_intro:
-                if (request.headers.get(INTRO_TOKEN_HEADER) or "").strip():
-                    has_intro = True
-                elif raw_body:
+            if (
+                not has_lease
+                and allow_contact_card_intro
+                and is_contact_card_intro_allowed(server_cfg)
+            ):
+                candidate_intro = (request.headers.get(INTRO_TOKEN_HEADER) or "").strip()
+                if not candidate_intro and raw_body:
                     try:
                         parsed_body = json.loads(raw_body.decode("utf-8"))
                         if isinstance(parsed_body, dict):
                             tok = parsed_body.get("intro_token")
-                            has_intro = isinstance(tok, str) and bool(tok.strip())
+                            if isinstance(tok, str):
+                                candidate_intro = tok.strip()
                     except (UnicodeDecodeError, json.JSONDecodeError):
-                        has_intro = False
+                        candidate_intro = ""
+                if candidate_intro:
+                    has_intro = await has_any_valid_contact_card_token(db, candidate_intro)
             if not has_lease and not has_intro:
+                if policy == "constellation" and not voucher_hdr:
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="voucher_required",
+                    )
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail="Origin domain is not a trusted peer",
                 )
-            discovered = await discover_and_verify_peer(
-                request,
-                domain=origin_domain,
-                base_url=None,
-                use_cache=True,
-            )
+            discovered = await _discover_origin_guarded()
             if not hmac.compare_digest(discovered.fingerprint_sha384.lower(), key_id):
                 raise HTTPException(
                     status_code=status.HTTP_401_UNAUTHORIZED,
@@ -468,11 +550,6 @@ async def verify_s2s_request(
                 )
             origin_pub_key = discovered.server_sig_public_key
             trust_tier = "lease" if has_lease else "contact_card_intro"
-        else:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Origin domain is not a trusted peer",
-            )
 
     canonical = build_s2s_canonical_bytes(
         method=request.method,
@@ -489,10 +566,26 @@ async def verify_s2s_request(
         sig_bytes,
         domain_prefix=FED_S2S_SIG_DOMAIN,
     ):
+        await arecord_rate_limit_hit(
+            request,
+            "federation_s2s_bad_sig",
+            window_seconds=S2S_RATE_LIMIT_WINDOW_SECONDS,
+            extra_key=origin_domain,
+        )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid hybrid S2S request signature",
         )
+
+    # Charge global per-origin quota strictly after signature verification succeeds.
+    await acheck_rate_limit(
+        request,
+        "federation_s2s_origin",
+        limit=S2S_RATE_LIMIT_PER_ORIGIN,
+        window_seconds=S2S_RATE_LIMIT_WINDOW_SECONDS,
+        extra_key=origin_domain,
+        include_ip=False,
+    )
 
     # Atomic replay protection INSERT (commit nonce so replay fails even if later logic errors).
     expires_at = datetime.now(UTC) + timedelta(seconds=S2S_NONCE_TTL_SECONDS)
@@ -512,6 +605,25 @@ async def verify_s2s_request(
             detail="Federation request nonce replay detected",
         ) from exc
 
+    # Persist verified Constellation voucher session strictly AFTER signature & replay commit.
+    if pending_voucher_session is not None:
+        from campfire_server.federation.constellation import get_inbound_voucher_session_cache
+
+        issuer_nid, sess_base_url, v_exp, v_first_seen, v_adm_tier = pending_voucher_session
+        stored_sess = get_inbound_voucher_session_cache(request.app.state).put(
+            origin_domain,
+            key_id,
+            issuer_nexus_id=issuer_nid,
+            api_base_url=sess_base_url,
+            voucher_expires_at=v_exp,
+            domain_first_seen_at=v_first_seen,
+            admission_tier=v_adm_tier,
+        )
+        if stored_sess is not None:
+            cached_session_exp = stored_sess.expires_at
+    if cached_session_exp is not None:
+        request.state.voucher_cached_until = int(cached_session_exp)
+
     return VerifiedS2SRequest(
         origin_domain=origin_domain,
         target_domain=target_domain,
@@ -520,6 +632,11 @@ async def verify_s2s_request(
         raw_body=raw_body,
         trust_tier=trust_tier,
         voucher_api_base_url=voucher_api_base_url,
+        timestamp=ts_val,
+        nonce=nonce,
+        voucher_issuer_nexus_id=voucher_issuer_nexus_id,
+        voucher_domain_first_seen_at=voucher_domain_first_seen_at,
+        voucher_admission_tier=voucher_admission_tier,
     )
 
 

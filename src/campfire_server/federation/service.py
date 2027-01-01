@@ -80,6 +80,7 @@ class DiscoveredPeerInfo:
     fingerprint_sha384: str
     pqc_suite_version: str
     constellation_nexus_ids: tuple[str, ...] = ()
+    s2s_intro_pow_difficulty_bits: int = 0
 
 
 @dataclass(slots=True)
@@ -130,17 +131,46 @@ def normalize_base_url(raw_url: str) -> str:
     return raw_url.strip().rstrip("/")
 
 
+def _extract_app_state(request_or_state: Any) -> Any:
+    app = getattr(request_or_state, "app", None)
+    return app.state if app is not None else request_or_state
+
+
+def _get_discovery_locks(app_state: Any) -> dict[tuple[str, str], asyncio.Lock]:
+    locks = getattr(app_state, "federation_discovery_locks", None)
+    if locks is None:
+        locks = {}
+        app_state.federation_discovery_locks = locks
+    return locks
+
+
+def is_discovery_cached(
+    request_or_state: Any,
+    *,
+    domain: str,
+    base_url: str | None = None,
+) -> bool:
+    """Return ``True`` if a fresh positive or negative discovery entry is cached."""
+    app_state = _extract_app_state(request_or_state)
+    norm_domain = domain.strip().lower().rstrip(".")
+    norm_base = normalize_base_url(base_url) if (base_url and base_url.strip()) else ""
+    cache = _get_discovery_cache(app_state)
+    cached = cache.get((norm_domain, norm_base))
+    return cached is not None and cached[0] > time.monotonic()
+
+
 async def discover_and_verify_peer(
-    request: Request,
+    request_or_state: Any,
     *,
     domain: str,
     base_url: str | None = None,
     use_cache: bool = True,
 ) -> DiscoveredPeerInfo:
     """Discover ``/.well-known/campfire-server`` -> ``/api/v1/info`` and verify PQ key."""
-    cfg: Settings = request.app.state.settings
+    app_state = _extract_app_state(request_or_state)
+    cfg: Settings = app_state.settings
     allowlist = cfg.federation_allowlist_hosts
-    client = get_federation_client(request.app.state)
+    client = get_federation_client(app_state)
 
     norm_domain = domain.strip().lower().rstrip(".")
     if not norm_domain:
@@ -162,7 +192,7 @@ async def discover_and_verify_peer(
         norm_domain,
         normalize_base_url(base_url) if (base_url and base_url.strip()) else "",
     )
-    cache = _get_discovery_cache(request.app.state)
+    cache = _get_discovery_cache(app_state)
     if use_cache:
         cached = cache.get(cache_key)
         if cached is not None:
@@ -172,6 +202,51 @@ async def discover_and_verify_peer(
                     return cached_val
                 raise HTTPException(status_code=cached_val[0], detail=cached_val[1])
             cache.pop(cache_key, None)
+
+    locks = _get_discovery_locks(app_state)
+    if len(locks) >= DISCOVERY_CACHE_MAX_ENTRIES:
+        stale_keys = [k for k, lk in locks.items() if not lk.locked() and k != cache_key]
+        for k in stale_keys:
+            locks.pop(k, None)
+    lock = locks.get(cache_key)
+    if lock is None:
+        lock = asyncio.Lock()
+        locks[cache_key] = lock
+
+    async with lock:
+        if use_cache:
+            cached = cache.get(cache_key)
+            if cached is not None:
+                exp, cached_val = cached
+                if exp > time.monotonic():
+                    if isinstance(cached_val, DiscoveredPeerInfo):
+                        return cached_val
+                    raise HTTPException(status_code=cached_val[0], detail=cached_val[1])
+                cache.pop(cache_key, None)
+
+        return await _discover_and_verify_peer_uncached(
+            client=client,
+            allowlist=allowlist,
+            cache=cache,
+            cache_key=cache_key,
+            norm_domain=norm_domain,
+            candidate_base=candidate_base,
+            explicit_base_host=explicit_base_host,
+            use_cache=use_cache,
+        )
+
+
+async def _discover_and_verify_peer_uncached(
+    *,
+    client: FederationClientProtocol,
+    allowlist: tuple[str, ...],
+    cache: dict[tuple[str, str], tuple[float, DiscoveredPeerInfo | tuple[int, str]]],
+    cache_key: tuple[str, str],
+    norm_domain: str,
+    candidate_base: str,
+    explicit_base_host: str | None,
+    use_cache: bool,
+) -> DiscoveredPeerInfo:
 
     def _neg(code: int, detail: str) -> HTTPException:
         if use_cache:
@@ -370,6 +445,16 @@ async def discover_and_verify_peer(
         adv_nexus_ids = tuple(
             str(x).strip().lower() for x in raw_nexus_ids[:32] if isinstance(x, str) and x.strip()
         )
+    raw_pow_bits = info.get("s2s_intro_pow_difficulty_bits", 0)
+    pow_bits = (
+        int(raw_pow_bits)
+        if (
+            isinstance(raw_pow_bits, int)
+            and not isinstance(raw_pow_bits, bool)
+            and 0 <= raw_pow_bits <= 24
+        )
+        else 0
+    )
     discovered = DiscoveredPeerInfo(
         domain=norm_domain,
         base_url=api_base_url.rstrip("/"),
@@ -378,6 +463,7 @@ async def discover_and_verify_peer(
         fingerprint_sha384=computed_fp,
         pqc_suite_version=pqc_suite,
         constellation_nexus_ids=adv_nexus_ids,
+        s2s_intro_pow_difficulty_bits=pow_bits,
     )
     if use_cache:
         _cache_put_discovery(cache, cache_key, discovered, DISCOVERY_CACHE_POS_TTL_SECONDS)
@@ -400,6 +486,10 @@ async def check_dm_domain_allowed(
 
     norm_domain = domain.strip().lower()
     rule = await db.get(FederatedDomainRule, norm_domain)
+    if rule is not None:
+        rule_exp = getattr(rule, "expires_at", None)
+        if rule_exp is not None and ensure_utc(rule_exp) <= datetime.now(UTC):
+            rule = None
     if rule is not None and rule.rule == "block":
         return False, "domain_blocked"
 
@@ -421,6 +511,7 @@ async def check_dm_domain_allowed(
     from campfire_server.federation.constellation import (
         has_active_dm_lease,
         has_enabled_constellation_hub,
+        is_contact_card_intro_allowed,
     )
 
     if policy == "constellation":
@@ -429,17 +520,21 @@ async def check_dm_domain_allowed(
         if trust_tier is None and await has_enabled_constellation_hub(db):
             return True, None
 
-    if bool(server_cfg.allow_contact_card_dms):
-        if has_intro_token or trust_tier == "contact_card_intro":
-            return True, None
-        if (
-            local_user_id is not None
-            and peer_handle
-            and await has_active_dm_lease(db, local_user_id, peer_handle, norm_domain)
-        ):
-            return True, None
-        if trust_tier == "lease" and local_user_id is None and peer_handle is None:
-            return True, None
+    # Phase 28 (CF-1): Active pair-scoped leases are honored across all non-local_only policies
+    # regardless of allow_contact_card_dms or Constellation hub uptime.
+    if (
+        local_user_id is not None
+        and peer_handle
+        and await has_active_dm_lease(db, local_user_id, peer_handle, norm_domain)
+    ):
+        return True, None
+    if trust_tier == "lease" and local_user_id is None and peer_handle is None:
+        return True, None
+
+    if is_contact_card_intro_allowed(server_cfg) and (
+        has_intro_token or trust_tier == "contact_card_intro"
+    ):
+        return True, None
 
     return False, "peer_not_trusted"
 
@@ -451,10 +546,25 @@ async def resolve_peer_base_url(
     *,
     app_state: Any | None = None,
 ) -> str:
+    from campfire_server.federation.constellation import (
+        is_community_id_target,
+        resolve_domain_via_constellations,
+    )
+
     norm_domain = domain.strip().lower().rstrip(".")
     peer = await db.get(FederatedPeer, norm_domain)
     if peer is not None and peer.base_url:
         return normalize_base_url(peer.base_url)
+
+    # Phase 28 (CF-3): 96-hex community_id migration lookups resolve directly via Nexus hubs.
+    if is_community_id_target(norm_domain):
+        if app_state is not None and db is not None:
+            resolved = await resolve_domain_via_constellations(app_state, db, norm_domain)
+            if resolved:
+                return normalize_base_url(resolved)
+        scheme = "http" if norm_domain in cfg.federation_allowlist_hosts else "https"
+        return f"{scheme}://{norm_domain}"
+
     # Origin-anchored .well-known discovery FIRST (zero Nexus queries + delegation support).
     if app_state is not None:
         try:
@@ -464,20 +574,50 @@ async def resolve_peer_base_url(
                 base_url=None,
                 use_cache=True,
             )
-            if discovered.api_base_url:
-                return normalize_base_url(discovered.api_base_url)
-        except Exception as exc:
+            if discovered.base_url:
+                return normalize_base_url(discovered.base_url)
+        except (HTTPException, FederationTransportError) as exc:
             logger.debug(
-                "origin .well-known discovery failed, trying Constellation fallback",
+                "origin .well-known discovery failed",
                 extra={"domain": norm_domain, "error": type(exc).__name__},
             )
-        from campfire_server.federation.constellation import resolve_domain_via_constellations
-
-        resolved = await resolve_domain_via_constellations(app_state, db, norm_domain)
-        if resolved:
-            return normalize_base_url(resolved)
+        server_cfg = await db.get(ServerSettings, 1) if db is not None else None
+        if server_cfg is not None and bool(
+            getattr(server_cfg, "allow_nexus_domain_fallback", False)
+        ):
+            resolved = await resolve_domain_via_constellations(app_state, db, norm_domain)
+            if resolved:
+                return normalize_base_url(resolved)
     scheme = "http" if norm_domain in cfg.federation_allowlist_hosts else "https"
     return f"{scheme}://{norm_domain}"
+
+
+def _parse_voucher_cached_header(headers: Any) -> int | None:
+    if not headers:
+        return None
+    raw_val: str | None = None
+    if hasattr(headers, "items"):
+        for k, v in headers.items():
+            if str(k).lower() == "x-campfire-voucher-cached":
+                raw_val = str(v).strip()
+                break
+    if not raw_val:
+        return None
+    try:
+        parsed = int(raw_val)
+    except ValueError:
+        return None
+    return parsed if parsed > 0 else None
+
+
+def _is_voucher_required_detail(content: bytes | None) -> bool:
+    if not content:
+        return False
+    try:
+        obj = json.loads(content.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    return isinstance(obj, dict) and obj.get("detail") == "voucher_required"
 
 
 def get_cached_peer_constellation_ids(app_state: Any, domain: str) -> set[str] | None:
@@ -507,8 +647,22 @@ async def signed_s2s_call(
     base_url_override: str | None = None,
     max_bytes: int | None = None,
     extra_headers: dict[str, str] | None = None,
+    voucher_header_override: str | None = None,
+    intro_pow_context: dict[str, Any] | None = None,
 ) -> Any:
-    """Issue a signed S2S HTTP call to ``target_domain``."""
+    """Issue a signed S2S HTTP call to ``target_domain`` with voucher caching & PoW auto-solve."""
+    from campfire_server.federation.constellation import (
+        CONSTELLATION_VOUCHER_HEADER,
+        get_outbound_constellation_voucher_header,
+        get_outbound_voucher_session_cache,
+    )
+    from campfire_server.federation.pow import (
+        INTRO_POW_DIFFICULTY_HEADER,
+        INTRO_POW_HEADER,
+        MAX_POW_BITS,
+        solve_intro_pow,
+    )
+
     state = getattr(request_or_state, "app", None)
     app_state = state.state if state is not None else request_or_state
     cfg: Settings = app_state.settings
@@ -524,6 +678,46 @@ async def signed_s2s_call(
     )
     path_with_query = endpoint_path if endpoint_path.startswith("/") else f"/{endpoint_path}"
     full_url = f"{base_url}{path_with_query}"
+
+    async def _maybe_attach_pow(hdrs: dict[str, str], bits: int) -> None:
+        if bits <= 0 or not intro_pow_context:
+            return
+        if bits > MAX_POW_BITS:
+            return
+        pow_val = await asyncio.to_thread(
+            solve_intro_pow,
+            difficulty_bits=bits,
+            origin_domain=cfg.home_domain,
+            target_domain=norm_target,
+            from_handle=str(intro_pow_context.get("from_handle") or ""),
+            to_username=str(intro_pow_context.get("to_username") or ""),
+            timestamp=hdrs["X-Campfire-Timestamp"],
+            s2s_nonce=hdrs["X-Campfire-Nonce"],
+        )
+        hdrs[INTRO_POW_HEADER] = pow_val
+
+    def _extract_pow_bits(response: Any) -> int:
+        raw_hdr = ""
+        resp_hdrs = getattr(response, "headers", None) or {}
+        for k, v in resp_hdrs.items():
+            if str(k).lower() == INTRO_POW_DIFFICULTY_HEADER.lower():
+                raw_hdr = str(v).strip()
+                break
+        if raw_hdr.isdigit():
+            val = int(raw_hdr)
+            if 1 <= val <= MAX_POW_BITS:
+                return val
+        try:
+            body_obj = json.loads((response.content or b"{}").decode("utf-8"))
+            detail = body_obj.get("detail") if isinstance(body_obj, dict) else None
+            if isinstance(detail, dict):
+                val = detail.get("difficulty_bits")
+                if isinstance(val, int) and not isinstance(val, bool) and 1 <= val <= MAX_POW_BITS:
+                    return val
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            pass
+        return 0
+
     sig_headers = await sign_s2s_request(
         server_sig_priv=server_identity.private_key,
         server_sig_fp_hex=server_fp,
@@ -536,25 +730,30 @@ async def signed_s2s_call(
     headers = {**sig_headers}
     if extra_headers:
         headers.update(extra_headers)
-    # Attach cached ConstellationVoucher header on outbound calls to non-peered domains.
-    if db is not None:
-        peer = await db.get(FederatedPeer, norm_target)
-        if peer is None:
-            from campfire_server.federation.constellation import (
-                CONSTELLATION_VOUCHER_HEADER,
-                get_outbound_constellation_voucher_header,
-            )
+    init_pow_bits = (
+        int(intro_pow_context.get("difficulty_bits") or 0) if intro_pow_context else 0
+    )
+    await _maybe_attach_pow(headers, init_pow_bits)
 
-            voucher_hdr = await get_outbound_constellation_voucher_header(
-                db, preferred_nexus_ids=get_cached_peer_constellation_ids(app_state, norm_target)
-            )
-            if voucher_hdr and CONSTELLATION_VOUCHER_HEADER not in headers:
-                headers[CONSTELLATION_VOUCHER_HEADER] = voucher_hdr
+    out_cache = get_outbound_voucher_session_cache(app_state)
+    candidate_voucher_hdr: str | None = None
+    explicit_voucher = CONSTELLATION_VOUCHER_HEADER in headers
+    if not explicit_voucher:
+        if voucher_header_override:
+            candidate_voucher_hdr = voucher_header_override
+        elif db is not None:
+            peer = await db.get(FederatedPeer, norm_target)
+            if peer is None:
+                candidate_voucher_hdr = await get_outbound_constellation_voucher_header(
+                    db,
+                    preferred_nexus_ids=get_cached_peer_constellation_ids(app_state, norm_target),
+                )
+    omitted_voucher = bool(candidate_voucher_hdr) and out_cache.is_active(norm_target)
+    if candidate_voucher_hdr and not omitted_voucher:
+        headers[CONSTELLATION_VOUCHER_HEADER] = candidate_voucher_hdr
     if body_bytes:
         headers["Content-Type"] = "application/json"
 
-    parsed_path = urlsplit(full_url)
-    _ = parsed_path  # clarity
     req_kwargs: dict[str, Any] = {
         "headers": headers,
         "content": body_bytes if body_bytes else None,
@@ -562,7 +761,78 @@ async def signed_s2s_call(
     }
     if max_bytes is not None:
         req_kwargs["max_bytes"] = max_bytes
-    return await client.request(method, full_url, **req_kwargs)
+    resp = await client.request(method, full_url, **req_kwargs)
+
+    # Single transparent retry with fresh S2S nonce & full cfv2 voucher if peer cache evicted.
+    voucher_retried = False
+    if (
+        omitted_voucher
+        and candidate_voucher_hdr
+        and resp.status_code == 403
+        and _is_voucher_required_detail(resp.content)
+    ):
+        voucher_retried = True
+        out_cache.invalidate(norm_target)
+        retry_sig_headers = await sign_s2s_request(
+            server_sig_priv=server_identity.private_key,
+            server_sig_fp_hex=server_fp,
+            method=method,
+            path_with_query=path_with_query,
+            origin_domain=cfg.home_domain,
+            target_domain=norm_target,
+            raw_body=body_bytes,
+        )
+        retry_headers = {**retry_sig_headers}
+        if extra_headers:
+            retry_headers.update(extra_headers)
+        retry_headers[CONSTELLATION_VOUCHER_HEADER] = candidate_voucher_hdr
+        await _maybe_attach_pow(retry_headers, init_pow_bits)
+        if body_bytes:
+            retry_headers["Content-Type"] = "application/json"
+        retry_kwargs: dict[str, Any] = {
+            "headers": retry_headers,
+            "content": body_bytes if body_bytes else None,
+            "allowlist": cfg.federation_allowlist_hosts,
+        }
+        if max_bytes is not None:
+            retry_kwargs["max_bytes"] = max_bytes
+        resp = await client.request(method, full_url, **retry_kwargs)
+
+    # Phase 29 (CF-7): Single transparent retry solving stateless SHA-384 intro PoW on 428.
+    if resp.status_code == 428 and intro_pow_context:
+        req_bits = _extract_pow_bits(resp)
+        if req_bits > 0:
+            pow_sig_headers = await sign_s2s_request(
+                server_sig_priv=server_identity.private_key,
+                server_sig_fp_hex=server_fp,
+                method=method,
+                path_with_query=path_with_query,
+                origin_domain=cfg.home_domain,
+                target_domain=norm_target,
+                raw_body=body_bytes,
+            )
+            pow_headers = {**pow_sig_headers}
+            if extra_headers:
+                pow_headers.update(extra_headers)
+            if candidate_voucher_hdr and (voucher_retried or not omitted_voucher):
+                pow_headers[CONSTELLATION_VOUCHER_HEADER] = candidate_voucher_hdr
+            await _maybe_attach_pow(pow_headers, req_bits)
+            if body_bytes:
+                pow_headers["Content-Type"] = "application/json"
+            pow_kwargs: dict[str, Any] = {
+                "headers": pow_headers,
+                "content": body_bytes if body_bytes else None,
+                "allowlist": cfg.federation_allowlist_hosts,
+            }
+            if max_bytes is not None:
+                pow_kwargs["max_bytes"] = max_bytes
+            resp = await client.request(method, full_url, **pow_kwargs)
+
+    if 200 <= resp.status_code < 300:
+        cached_exp = _parse_voucher_cached_header(resp.headers)
+        if cached_exp is not None:
+            out_cache.record(norm_target, cached_exp)
+    return resp
 
 
 async def signed_s2s_stream(
@@ -577,6 +847,11 @@ async def signed_s2s_stream(
     max_bytes: int | None = None,
 ) -> Any:
     """Issue a signed streaming S2S HTTP call (up to 60 MiB) to ``target_domain``."""
+    from campfire_server.federation.constellation import (
+        CONSTELLATION_VOUCHER_HEADER,
+        get_outbound_constellation_voucher_header,
+        get_outbound_voucher_session_cache,
+    )
     from campfire_server.federation.transport import (
         FEDERATION_MAX_STREAM_BYTES,
         FederationStreamResponse,
@@ -607,19 +882,21 @@ async def signed_s2s_stream(
         raw_body=body_bytes,
     )
     headers = {**sig_headers}
+    out_cache = get_outbound_voucher_session_cache(app_state)
+    candidate_voucher_hdr: str | None = None
     if db is not None:
         peer = await db.get(FederatedPeer, norm_target)
         if peer is None:
-            from campfire_server.federation.constellation import (
-                CONSTELLATION_VOUCHER_HEADER,
-                get_outbound_constellation_voucher_header,
-            )
-
-            voucher_hdr = await get_outbound_constellation_voucher_header(
+            candidate_voucher_hdr = await get_outbound_constellation_voucher_header(
                 db, preferred_nexus_ids=get_cached_peer_constellation_ids(app_state, norm_target)
             )
-            if voucher_hdr and CONSTELLATION_VOUCHER_HEADER not in headers:
-                headers[CONSTELLATION_VOUCHER_HEADER] = voucher_hdr
+    omitted_voucher = bool(candidate_voucher_hdr) and out_cache.is_active(norm_target)
+    if (
+        candidate_voucher_hdr
+        and not omitted_voucher
+        and CONSTELLATION_VOUCHER_HEADER not in headers
+    ):
+        headers[CONSTELLATION_VOUCHER_HEADER] = candidate_voucher_hdr
     if body_bytes:
         headers["Content-Type"] = "application/json"
 
@@ -629,7 +906,7 @@ async def signed_s2s_stream(
     )
     stream_fn = getattr(client, "stream_request", None)
     if stream_fn is not None:
-        return await stream_fn(
+        s_resp = await stream_fn(
             method,
             full_url,
             headers=headers,
@@ -637,6 +914,55 @@ async def signed_s2s_stream(
             allowlist=cfg.federation_allowlist_hosts,
             max_bytes=bounded_max,
         )
+        if omitted_voucher and candidate_voucher_hdr and s_resp.status_code == 403:
+            chunks: list[bytes] = []
+            async for chunk in s_resp.body_iter:
+                chunks.append(chunk)
+                if sum(len(c) for c in chunks) > 8192:
+                    break
+            await s_resp.aclose()
+            raw_err = b"".join(chunks)
+            if _is_voucher_required_detail(raw_err):
+                out_cache.invalidate(norm_target)
+                retry_sig = await sign_s2s_request(
+                    server_sig_priv=server_identity.private_key,
+                    server_sig_fp_hex=server_fp,
+                    method=method,
+                    path_with_query=path_with_query,
+                    origin_domain=cfg.home_domain,
+                    target_domain=norm_target,
+                    raw_body=body_bytes,
+                )
+                retry_headers = {**retry_sig, CONSTELLATION_VOUCHER_HEADER: candidate_voucher_hdr}
+                if body_bytes:
+                    retry_headers["Content-Type"] = "application/json"
+                s_resp = await stream_fn(
+                    method,
+                    full_url,
+                    headers=retry_headers,
+                    content=body_bytes if body_bytes else None,
+                    allowlist=cfg.federation_allowlist_hosts,
+                    max_bytes=bounded_max,
+                )
+            else:
+
+                async def _replay_err():
+                    yield raw_err
+
+                async def _noop_err() -> None:
+                    return None
+
+                return FederationStreamResponse(
+                    status_code=s_resp.status_code,
+                    headers=s_resp.headers,
+                    body_iter=_replay_err(),
+                    close_cb=_noop_err,
+                )
+        if 200 <= s_resp.status_code < 300:
+            cached_exp = _parse_voucher_cached_header(s_resp.headers)
+            if cached_exp is not None:
+                out_cache.record(norm_target, cached_exp)
+        return s_resp
 
     # Compatibility fallback for minimal test doubles implementing only request().
     resp = await client.request(
@@ -647,6 +973,37 @@ async def signed_s2s_stream(
         allowlist=cfg.federation_allowlist_hosts,
         max_bytes=bounded_max,
     )
+    if (
+        omitted_voucher
+        and candidate_voucher_hdr
+        and resp.status_code == 403
+        and _is_voucher_required_detail(resp.content)
+    ):
+        out_cache.invalidate(norm_target)
+        retry_sig = await sign_s2s_request(
+            server_sig_priv=server_identity.private_key,
+            server_sig_fp_hex=server_fp,
+            method=method,
+            path_with_query=path_with_query,
+            origin_domain=cfg.home_domain,
+            target_domain=norm_target,
+            raw_body=body_bytes,
+        )
+        retry_headers = {**retry_sig, CONSTELLATION_VOUCHER_HEADER: candidate_voucher_hdr}
+        if body_bytes:
+            retry_headers["Content-Type"] = "application/json"
+        resp = await client.request(
+            method,
+            full_url,
+            headers=retry_headers,
+            content=body_bytes if body_bytes else None,
+            allowlist=cfg.federation_allowlist_hosts,
+            max_bytes=bounded_max,
+        )
+    if 200 <= resp.status_code < 300:
+        cached_exp = _parse_voucher_cached_header(resp.headers)
+        if cached_exp is not None:
+            out_cache.record(norm_target, cached_exp)
 
     async def _chunk_bytes():
         data = resp.content
@@ -1140,10 +1497,12 @@ async def flush_federation_outbox(
         }
 
         from campfire_server.federation.constellation import (
-            CONSTELLATION_VOUCHER_HEADER,
             get_outbound_constellation_voucher_header,
+            is_community_id_target,
         )
 
+        s_cfg = await db.get(ServerSettings, 1)
+        allow_nexus_fallback = bool(getattr(s_cfg, "allow_nexus_domain_fallback", False))
         outbox_voucher_hdr = await get_outbound_constellation_voucher_header(db)
 
         for item in items:
@@ -1169,6 +1528,7 @@ async def flush_federation_outbox(
             scheme = "http" if norm_dom in cfg.federation_allowlist_hosts else "https"
             resolved_base = base_url_map.get(norm_dom, f"{scheme}://{norm_dom}")
             item_voucher_hdr = outbox_voucher_hdr
+            item_pow_bits = 0
             if norm_dom not in base_url_map:
                 try:
                     discovered = await discover_and_verify_peer(
@@ -1179,16 +1539,19 @@ async def flush_federation_outbox(
                     )
                     if discovered.api_base_url:
                         resolved_base = normalize_base_url(discovered.api_base_url)
+                    item_pow_bits = int(
+                        getattr(discovered, "s2s_intro_pow_difficulty_bits", 0) or 0
+                    )
                     if discovered.constellation_nexus_ids:
                         item_voucher_hdr = await get_outbound_constellation_voucher_header(
                             db, preferred_nexus_ids=set(discovered.constellation_nexus_ids)
                         ) or outbox_voucher_hdr
                 except Exception as exc:
                     logger.debug(
-                        "outbox origin discovery failed, trying Constellation fallback",
+                        "outbox origin discovery failed",
                         extra={"domain": norm_dom, "error": type(exc).__name__},
                     )
-                    if item_voucher_hdr:
+                    if is_community_id_target(norm_dom) or allow_nexus_fallback:
                         from campfire_server.federation.constellation import (
                             resolve_domain_via_constellations,
                         )
@@ -1199,11 +1562,23 @@ async def flush_federation_outbox(
                         if const_url:
                             resolved_base = const_url
             raw_body = json.dumps(item.payload_json, separators=(",", ":")).encode("utf-8")
-            extra_hdrs = (
-                {CONSTELLATION_VOUCHER_HEADER: item_voucher_hdr}
-                if (norm_dom not in base_url_map and item_voucher_hdr)
-                else None
+            voucher_override = (
+                item_voucher_hdr if (norm_dom not in base_url_map and item_voucher_hdr) else None
             )
+            intro_pow_ctx: dict[str, Any] | None = None
+            if (
+                item.endpoint_path == "/api/v1/federation/friend-requests"
+                and isinstance(item.payload_json, dict)
+                and str(item.payload_json.get("action") or "request").strip().lower() == "request"
+            ):
+                fu = str(item.payload_json.get("from_username") or "").strip().lower()
+                fd = str(item.payload_json.get("from_domain") or cfg.home_domain).strip().lower()
+                tu = str(item.payload_json.get("to_username") or "").strip().lower()
+                intro_pow_ctx = {
+                    "from_handle": f"{fu}@{fd}",
+                    "to_username": tu,
+                    "difficulty_bits": item_pow_bits,
+                }
             claimed.append(
                 (
                     item.id,
@@ -1213,7 +1588,8 @@ async def flush_federation_outbox(
                     int(item.attempts),
                     int(item.max_attempts),
                     resolved_base,
-                    extra_hdrs,
+                    voucher_override,
+                    intro_pow_ctx,
                 )
             )
         await db.commit()
@@ -1225,7 +1601,7 @@ async def flush_federation_outbox(
     sem = asyncio.Semaphore(OUTBOX_DELIVERY_CONCURRENCY)
 
     async def _deliver_one(
-        entry: tuple[UUID, str, str, bytes, int, int, str, dict[str, str] | None],
+        entry: tuple[UUID, str, str, bytes, int, int, str, str | None, dict[str, Any] | None],
     ) -> tuple[UUID, str, int, str | None, datetime | None]:
         (
             item_id,
@@ -1235,7 +1611,8 @@ async def flush_federation_outbox(
             prev_attempts,
             max_attempts,
             base_url,
-            extra_hdrs,
+            voucher_override,
+            intro_pow_ctx,
         ) = entry
         next_attempts = prev_attempts + 1
         async with sem:
@@ -1248,13 +1625,14 @@ async def flush_federation_outbox(
                     endpoint_path=endpoint_path,
                     body_bytes=raw_body,
                     base_url_override=base_url,
-                    extra_headers=extra_hdrs,
+                    voucher_header_override=voucher_override,
+                    intro_pow_context=intro_pow_ctx,
                 )
                 status_code = resp.status_code
                 if 200 <= status_code < 300:
                     return item_id, "delivered", next_attempts, None, None
                 err_text = f"HTTP {status_code}"
-                permanent = 400 <= status_code < 500 and status_code not in (408, 429)
+                permanent = 400 <= status_code < 500 and status_code not in (408, 428, 429)
             except Exception as exc:
                 err_text = type(exc).__name__
                 permanent = False
@@ -1575,7 +1953,10 @@ async def execute_guest_eviction_post_commit(
                 if leave_result.cowatch_updated is not None:
                     cowatch_updates_by_channel[ch_id] = leave_result.cowatch_updated
             if ws_hub is not None and not disconnect_users and disconnect_domain is None:
-                ws_hub.revoke_guest_channel(uid, ch_id)
+                if hasattr(ws_hub, "arevoke_guest_channel"):
+                    await ws_hub.arevoke_guest_channel(uid, ch_id)
+                else:
+                    ws_hub.revoke_guest_channel(uid, ch_id)
 
     if ws_hub is not None:
         if disconnect_domain is not None:
@@ -1586,7 +1967,10 @@ async def execute_guest_eviction_post_commit(
             )
         if disconnect_users:
             for uid in plan.revoked_user_ids:
-                ws_hub.clear_guest_channels(uid)
+                if hasattr(ws_hub, "aclear_guest_channels"):
+                    await ws_hub.aclear_guest_channels(uid)
+                else:
+                    ws_hub.clear_guest_channels(uid)
                 await ws_hub.disconnect_user(uid, code=4403, reason=reason)
         for ch_id, current_epoch in plan.affected_channels:
             if peer_suspended_event_domain is not None:

@@ -46,6 +46,45 @@ def _utcnow() -> datetime:
     return datetime.now(UTC)
 
 
+def default_discoverability_for_policy(policy: str | None) -> str:
+    """Map server ``dm_federation_policy`` to its aligned discoverability ceiling."""
+    norm = (policy or "peered_only").strip().lower()
+    if norm == "open":
+        return "anyone"
+    if norm == "constellation":
+        return "constellation"
+    return "leases_only"
+
+
+def derive_discoverability_from_reachability(inbound_reachability: str | None) -> str:
+    """Derive default ``federation_discoverability`` from ``inbound_reachability``."""
+    mode = (inbound_reachability or "peered_servers").strip().lower()
+    if mode == "message_requests":
+        return "anyone"
+    if mode == "constellation_servers":
+        return "constellation"
+    return "leases_only"
+
+
+def effective_user_discoverability(user: Any) -> str:
+    """Return effective unpeered discoverability respecting override vs. auto coupling."""
+    if bool(getattr(user, "federation_discoverability_override", False)):
+        return str(getattr(user, "federation_discoverability", None) or "leases_only")
+    return derive_discoverability_from_reachability(
+        getattr(user, "inbound_reachability", "peered_servers")
+    )
+
+
+def _server_default_discoverability(ctx: Any) -> str:
+    params = ctx.get_current_parameters() if ctx is not None else {}
+    return default_discoverability_for_policy(params.get("dm_federation_policy"))
+
+
+def _user_default_discoverability(ctx: Any) -> str:
+    params = ctx.get_current_parameters() if ctx is not None else {}
+    return derive_discoverability_from_reachability(params.get("inbound_reachability"))
+
+
 class ServerSettings(Base):
     """Singleton server configuration row (``id = 1``)."""
 
@@ -55,6 +94,43 @@ class ServerSettings(Base):
         CheckConstraint(
             "dm_federation_policy IN ('local_only','peered_only','constellation','open')",
             name="dm_federation_policy_valid",
+        ),
+        CheckConstraint(
+            "default_federation_discoverability IN ('leases_only','constellation','anyone')",
+            name="default_federation_discoverability_valid",
+        ),
+        CheckConstraint(
+            "min_constellation_domain_age_hours BETWEEN 0 AND 720",
+            name="min_constellation_domain_age_hours_bounds",
+        ),
+        CheckConstraint(
+            "s2s_intro_pow_difficulty_bits = 0 "
+            "OR s2s_intro_pow_difficulty_bits BETWEEN 16 AND 24",
+            name="s2s_intro_pow_difficulty_bits_bounds",
+        ),
+        CheckConstraint(
+            "s2s_intro_pow_mode IN ('fixed','auto')",
+            name="s2s_intro_pow_mode_valid",
+        ),
+        CheckConstraint(
+            "s2s_cold_intro_origin_limit_per_hour BETWEEN 1 AND 1000",
+            name="s2s_cold_intro_origin_limit_bounds",
+        ),
+        CheckConstraint(
+            "s2s_cold_intro_sender_limit_per_hour BETWEEN 1 AND 200",
+            name="s2s_cold_intro_sender_limit_bounds",
+        ),
+        CheckConstraint(
+            "max_pending_inbound_requests_per_origin BETWEEN 1 AND 1000",
+            name="max_pending_inbound_requests_bounds",
+        ),
+        CheckConstraint(
+            "spam_circuit_breaker_unique_users BETWEEN 0 AND 100",
+            name="spam_circuit_breaker_users_bounds",
+        ),
+        CheckConstraint(
+            "spam_circuit_breaker_cooldown_days BETWEEN 1 AND 365",
+            name="spam_circuit_breaker_cooldown_bounds",
         ),
     )
 
@@ -126,6 +202,42 @@ class ServerSettings(Base):
     allow_contact_card_dms: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=text("false")
     )
+    # Phase 22 / Phase 28: server-wide ceiling for per-user federation_discoverability
+    default_federation_discoverability: Mapped[str] = mapped_column(
+        String(24),
+        nullable=False,
+        default=_server_default_discoverability,
+        server_default=text("'leases_only'"),
+    )
+    # Phase 28: opt-in Nexus /resolve fallback when origin .well-known fails for DNS domains
+    allow_nexus_domain_fallback: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    # Phase 29 (CF-7, CF-8): Multi-layer cross-server anti-spam shields
+    min_constellation_domain_age_hours: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    s2s_intro_pow_difficulty_bits: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    s2s_intro_pow_mode: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="fixed", server_default=text("'fixed'")
+    )
+    s2s_cold_intro_origin_limit_per_hour: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=15, server_default=text("15")
+    )
+    s2s_cold_intro_sender_limit_per_hour: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=4, server_default=text("4")
+    )
+    max_pending_inbound_requests_per_origin: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=25, server_default=text("25")
+    )
+    spam_circuit_breaker_unique_users: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=3, server_default=text("3")
+    )
+    spam_circuit_breaker_cooldown_days: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=7, server_default=text("7")
+    )
     # Phase 15: Immortal Communities M-of-N quorum root metadata
     community_id: Mapped[str | None] = mapped_column(String(96), nullable=True, index=True)
     quorum_threshold: Mapped[int | None] = mapped_column(Integer, nullable=True)
@@ -181,6 +293,10 @@ class User(Base):
             "('friends_only','peered_servers','constellation_servers','message_requests',"
             "'contact_card_only')",
             name="inbound_reachability_valid",
+        ),
+        CheckConstraint(
+            "federation_discoverability IN ('leases_only','constellation','anyone')",
+            name="federation_discoverability_valid",
         ),
         Index(
             "uq_users_remote_identity",
@@ -245,6 +361,18 @@ class User(Base):
         nullable=False,
         default="peered_servers",
         server_default=text("'peered_servers'"),
+    )
+    federation_discoverability: Mapped[str] = mapped_column(
+        String(24),
+        nullable=False,
+        default=_user_default_discoverability,
+        server_default=text("'leases_only'"),
+    )
+    federation_discoverability_override: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    quarantine_unpeered_requests: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=text("true")
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
@@ -942,9 +1070,14 @@ class Friendship(Base):
             "status IN ('pending_in','pending_out','accepted','blocked')",
             name="status_valid",
         ),
+        CheckConstraint(
+            "intro_trust_tier IN ('local','peered','contact_card','constellation','open')",
+            name="intro_trust_tier_valid",
+        ),
         UniqueConstraint("user_id", "peer_handle", name="uq_friendships_user_peer_handle"),
         Index("ix_friendships_user_id_status", "user_id", "status"),
         Index("ix_friendships_peer_user_id", "peer_user_id"),
+        Index("ix_friendships_peer_domain_status", "peer_domain", "status"),
     )
 
     id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
@@ -957,6 +1090,13 @@ class Friendship(Base):
     peer_handle: Mapped[str] = mapped_column(String(320), nullable=False)
     peer_domain: Mapped[str] = mapped_column(String(255), nullable=False)
     status: Mapped[str] = mapped_column(String(16), nullable=False)
+    intro_trust_tier: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="local", server_default=text("'local'")
+    )
+    is_quarantined: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    issuer_nexus_id: Mapped[str | None] = mapped_column(String(96), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
     )
@@ -1461,6 +1601,7 @@ class FederatedDomainRule(Base):
     domain: Mapped[str] = mapped_column(String(255), primary_key=True)
     rule: Mapped[str] = mapped_column(String(16), nullable=False)
     reason_encrypted: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_by: Mapped[UUID | None] = mapped_column(
         _UUID, ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )
@@ -2135,6 +2276,9 @@ class FederationConstellation(Base):
     enable_constellation_dms: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=text("false")
     )
+    trust_hop1_vouchers: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=text("true")
+    )
     cached_voucher_json: Mapped[dict[str, Any] | None] = mapped_column(_JSONB, nullable=True)
     voucher_expires_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
@@ -2182,4 +2326,28 @@ class FederatedDmLease(Base):
     )
     expires_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
+    )
+
+
+class FederationSpamSignal(Base):
+    """Phase 29 (CF-8) privacy-preserving local spam flag driving domain circuit breakers."""
+
+    __tablename__ = "federation_spam_signals"
+    __table_args__ = (
+        UniqueConstraint(
+            "origin_domain",
+            "reporter_user_id",
+            name="uq_federation_spam_signals_domain_reporter",
+        ),
+        Index("ix_federation_spam_signals_domain_created", "origin_domain", "created_at"),
+    )
+
+    id: Mapped[UUID] = mapped_column(_UUID, primary_key=True, default=uuid4)
+    origin_domain: Mapped[str] = mapped_column(String(253), nullable=False)
+    reporter_user_id: Mapped[UUID] = mapped_column(
+        _UUID, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    issuer_nexus_id: Mapped[str | None] = mapped_column(String(96), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utcnow, server_default=func.now()
     )

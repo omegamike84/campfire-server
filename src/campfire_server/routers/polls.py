@@ -50,7 +50,7 @@ from campfire_server.security.deps import (
     get_current_auth,
     get_db,
 )
-from campfire_server.security.rate_limit import check_rate_limit
+from campfire_server.security.rate_limit import acheck_rate_limit
 from campfire_server.security.tokens import b64_encode, decode_b64_bytes, ensure_utc
 from campfire_server.ws_hub import AppWsHub
 
@@ -234,7 +234,7 @@ async def create_poll(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> PollSummary:
     ensure_not_guest(auth, "Guests cannot create polls")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "channel_poll",
         limit=20,
@@ -262,7 +262,7 @@ async def create_poll(
             )
     await ensure_dm_not_blocked(db, channel, auth.user.id)
     room_state = getattr(request.app.state, "room_state", None)
-    if room_state is not None and room_state.is_kicked_excluded(channel.id, auth.user.id):
+    if room_state is not None and await room_state.ais_kicked_excluded(channel.id, auth.user.id):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You were recently kicked from this channel and cannot create polls yet",
@@ -381,7 +381,7 @@ async def create_poll(
 
     member_ids = await get_channel_member_ids(db, channel)
     excluded_ids = (
-        room_state.excluded_user_ids(channel.id)
+        await room_state.aexcluded_user_ids(channel.id)
         if room_state is not None and not channel.is_private
         else set()
     )
@@ -486,7 +486,7 @@ async def vote_poll(
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> PollSummary:
     ensure_not_guest(auth, "Guests cannot vote on polls")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "poll_vote",
         limit=120,
@@ -504,7 +504,7 @@ async def vote_poll(
     )
     await ensure_dm_not_blocked(db, channel, auth.user.id)
     room_state = getattr(request.app.state, "room_state", None)
-    if room_state is not None and room_state.is_kicked_excluded(channel.id, auth.user.id):
+    if room_state is not None and await room_state.ais_kicked_excluded(channel.id, auth.user.id):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You were recently kicked from this channel and cannot vote yet",
@@ -618,7 +618,7 @@ async def close_poll(
     )
     await ensure_dm_not_blocked(db, channel, auth.user.id)
     room_state = getattr(request.app.state, "room_state", None)
-    if room_state is not None and room_state.is_kicked_excluded(channel.id, auth.user.id):
+    if room_state is not None and await room_state.ais_kicked_excluded(channel.id, auth.user.id):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You were recently kicked from this channel and cannot close polls yet",

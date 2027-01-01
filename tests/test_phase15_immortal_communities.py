@@ -309,7 +309,7 @@ def test_alembic_0027_upgrade_downgrade_head(tmp_path: Path) -> None:
     cfg.set_main_option("sqlalchemy.url", f"sqlite:///{db_file}")
 
     script = ScriptDirectory.from_config(cfg)
-    assert script.get_heads() == ["0031_phase19_constellation_and_leases"]
+    assert script.get_heads() == ["0034_phase29_anti_spam_shields"]
 
     command.upgrade(cfg, "head")
     eng = create_engine(f"sqlite:///{db_file}")

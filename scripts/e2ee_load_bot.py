@@ -217,6 +217,22 @@ class _UnlimitedRateLimiter(SlidingWindowRateLimiter):
     def check(self, key: str, *, limit: int, window_seconds: float) -> None:
         del key, limit, window_seconds
 
+    def check_not_limited(self, key: str, *, limit: int, window_seconds: float) -> None:
+        del key, limit, window_seconds
+
+    def record_hit(self, key: str, *, window_seconds: float) -> None:
+        del key, window_seconds
+
+    def check_weighted(
+        self,
+        key: str,
+        *,
+        weight: int,
+        limit: int,
+        window_seconds: float,
+    ) -> None:
+        del key, weight, limit, window_seconds
+
 
 class _FakeLiveKitService(LiveKitService):
     """Real LiveKit JWT minting & webhook verification with no-network RPC stubs."""
@@ -960,7 +976,11 @@ async def run_load_bot(args: argparse.Namespace) -> dict[str, Any]:
                 ) as client,
             ):
                 # Use no-op rate limiter so all 17 synthetic bots register immediately in-process.
-                app.state.rate_limiter = _UnlimitedRateLimiter()
+                unlimited = _UnlimitedRateLimiter()
+                app.state.rate_limiter = unlimited
+                app.state.security_rate_limiter = unlimited
+                app.state.auth_rate_limiter = unlimited
+                app.state.s2s_rate_limiter = unlimited
                 return await _execute_load_scenario(
                     client,
                     bots=args.bots,

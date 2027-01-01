@@ -57,7 +57,7 @@ from campfire_server.security.deps import (
     get_current_auth,
     get_db,
 )
-from campfire_server.security.rate_limit import check_rate_limit
+from campfire_server.security.rate_limit import acheck_rate_limit
 from campfire_server.ws_hub import AppWsHub
 
 logger = logging.getLogger("campfire_server.routers.traces")
@@ -488,7 +488,7 @@ async def create_trace(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="channel_archived",
         )
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "hearth_trace_create",
         limit=20,
@@ -684,7 +684,7 @@ async def upload_trace_blob(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="channel_archived",
         )
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "hearth_trace_blob_upload",
         limit=20,

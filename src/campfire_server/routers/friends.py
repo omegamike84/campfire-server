@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import logging
 import re
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import and_, delete, or_, select
+from sqlalchemy import and_, delete, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -21,9 +21,12 @@ from campfire_server.db.models import (
     DmParticipant,
     DmThread,
     FederatedDmLease,
+    FederatedDomainRule,
     FederatedGuestGrant,
     FederatedPeer,
+    FederationSpamSignal,
     Friendship,
+    ModerationLog,
     ServerSettings,
     User,
     UserIdentityKey,
@@ -43,7 +46,7 @@ from campfire_server.security.deps import (
     get_current_auth,
     get_db,
 )
-from campfire_server.security.rate_limit import check_rate_limit
+from campfire_server.security.rate_limit import acheck_rate_limit
 from campfire_server.security.tokens import b64_encode
 from campfire_server.ws_hub import AppWsHub
 
@@ -153,6 +156,14 @@ class FriendRequestInput(BaseModel):
     intro_token: str | None = Field(default=None, max_length=256)
 
 
+class BlockUserRequest(BaseModel):
+    """Optional block payload allowing 1-click spam flagging of remote requests."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    report_spam: bool = False
+
+
 class FriendshipPublic(BaseModel):
     """Enriched friendship row; ``presence`` is ``None`` for blocked rows and remote peers."""
 
@@ -167,6 +178,9 @@ class FriendshipPublic(BaseModel):
     presence: str | None = None
     activity: dict[str, Any] | None = None
     status: FriendshipStatus
+    intro_trust_tier: Literal["local", "peered", "contact_card", "constellation", "open"] = "local"
+    is_quarantined: bool = False
+    issuer_nexus_id: str | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -207,6 +221,9 @@ def _build_friendship_public(
         presence=presence,
         activity=activity,
         status=row.status,  # type: ignore[arg-type]
+        intro_trust_tier=(getattr(row, "intro_trust_tier", None) or "local"),  # type: ignore[arg-type]
+        is_quarantined=bool(getattr(row, "is_quarantined", False)),
+        issuer_nexus_id=getattr(row, "issuer_nexus_id", None),
         created_at=row.created_at,
         updated_at=row.updated_at,
     )
@@ -248,7 +265,7 @@ async def send_friend_request(
     """Send a local friend request (or auto-accept if a reverse pending request exists)."""
     ensure_not_bot(auth, "Bots cannot use friends endpoints")
     ensure_not_guest(auth, "Guests cannot use friends endpoints")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "friend_request",
         limit=30,
@@ -313,6 +330,15 @@ async def send_friend_request(
                 caller_row.updated_at = now
                 action = "accept"
                 response.status_code = status.HTTP_200_OK
+                from campfire_server.federation.constellation import upsert_dm_lease
+
+                await upsert_dm_lease(
+                    db,
+                    caller.id,
+                    peer_handle,
+                    domain,
+                    source="mutual_friend",
+                )
             else:
                 action = "request"
         else:
@@ -329,13 +355,16 @@ async def send_friend_request(
             db.add(caller_row)
             action = "request"
 
-        if payload.intro_token and payload.intro_token.strip():
+        if action == "request" and payload.intro_token and payload.intro_token.strip():
             s_cfg = await db.get(ServerSettings, 1)
             fp_row = await db.get(FederatedPeer, domain)
             is_peered = fp_row is not None and fp_row.status == "peered"
-            if s_cfg is not None and bool(s_cfg.allow_contact_card_dms) and not is_peered:
-                from campfire_server.federation.constellation import upsert_dm_lease
+            from campfire_server.federation.constellation import (
+                is_contact_card_intro_allowed,
+                upsert_dm_lease,
+            )
 
+            if is_contact_card_intro_allowed(s_cfg) and not is_peered:
                 await upsert_dm_lease(
                     db,
                     caller.id,
@@ -491,6 +520,7 @@ async def send_friend_request(
         if caller_row.status == "pending_in":
             # Auto-accept mutual request.
             caller_row.status = "accepted"
+            caller_row.is_quarantined = False
             caller_row.peer_user_id = target.id
             caller_row.updated_at = now
             if target_row is None:
@@ -588,7 +618,7 @@ async def accept_friend_request(
     """Accept an incoming pending friend request."""
     ensure_not_bot(auth, "Bots cannot use friends endpoints")
     ensure_not_guest(auth, "Guests cannot use friends endpoints")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "friend_accept",
         limit=30,
@@ -631,10 +661,20 @@ async def accept_friend_request(
     now = datetime.now(UTC)
 
     caller_row.status = "accepted"
+    caller_row.is_quarantined = False
     caller_row.updated_at = now
 
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
     if peer.is_remote:
+        from campfire_server.federation.constellation import upsert_dm_lease
+
+        await upsert_dm_lease(
+            db,
+            caller.id,
+            format_user_handle(peer),
+            peer.home_domain.lower(),
+            source="mutual_friend",
+        )
         caller_keys = (
             await db.execute(
                 select(UserIdentityKey).where(
@@ -744,7 +784,7 @@ async def remove_friend(
     """Remove a pending or accepted friendship without ever deleting the other user's block."""
     ensure_not_bot(auth, "Bots cannot use friends endpoints")
     ensure_not_guest(auth, "Guests cannot use friends endpoints")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "friend_remove",
         limit=30,
@@ -833,13 +873,14 @@ async def remove_friend(
 async def block_user(
     peer_user_id: UUID,
     request: Request,
+    payload: BlockUserRequest | None = Body(default=None),  # noqa: B008
     auth: AuthContext = Depends(get_current_auth),  # noqa: B008
     db: AsyncSession = Depends(get_db),  # noqa: B008
 ) -> FriendshipPublic:
     """Block a user (replaces caller's row, deletes target's non-blocked row silently)."""
     ensure_not_bot(auth, "Bots cannot use friends endpoints")
     ensure_not_guest(auth, "Guests cannot use friends endpoints")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "friend_block",
         limit=30,
@@ -868,6 +909,9 @@ async def block_user(
             )
         )
     ).scalar_one_or_none()
+    prior_issuer_nexus_id: str | None = (
+        getattr(caller_row, "issuer_nexus_id", None) if caller_row is not None else None
+    )
     if caller_row is None:
         caller_row = Friendship(
             id=uuid4(),
@@ -876,6 +920,7 @@ async def block_user(
             peer_handle=target_handle,
             peer_domain=target.home_domain.lower(),
             status="blocked",
+            is_quarantined=False,
             created_at=now,
             updated_at=now,
         )
@@ -883,6 +928,7 @@ async def block_user(
     else:
         caller_row.peer_user_id = target.id
         caller_row.status = "blocked"
+        caller_row.is_quarantined = False
         caller_row.updated_at = now
 
     target_del = await db.execute(
@@ -942,7 +988,7 @@ async def block_user(
     if dm_calls_mgr is not None:
         caller_handle = format_user_handle(auth.user)
         for dm_ch in shared_dm_rows:
-            if dm_calls_mgr.get_call(dm_ch.id) is not None:
+            if await dm_calls_mgr.aget_call(dm_ch.id) is not None:
                 dm_ch.cek_rotation_pending = True
                 blocked_call_rotations.append(
                     (
@@ -955,10 +1001,152 @@ async def block_user(
                     )
                 )
 
+    # Phase 29 (CF-8): 1-click "Block & Flag Spam" signal + local domain circuit breaker.
+    breaker_triggered = False
+    breaker_purged: list[tuple[UUID, UUID | None]] = []
+    admin_ids: list[UUID] = []
+    target_domain_norm = target.home_domain.strip().lower()
+    if payload is not None and payload.report_spam and target.is_remote:
+        from campfire_server.security.server_secrets import encrypt_mod_log_note
+        from campfire_server.security.tokens import ensure_utc
+
+        existing_sig = (
+            await db.execute(
+                select(FederationSpamSignal).where(
+                    FederationSpamSignal.origin_domain == target_domain_norm,
+                    FederationSpamSignal.reporter_user_id == auth.user.id,
+                )
+            )
+        ).scalar_one_or_none()
+        if existing_sig is None:
+            db.add(
+                FederationSpamSignal(
+                    id=uuid4(),
+                    origin_domain=target_domain_norm,
+                    reporter_user_id=auth.user.id,
+                    issuer_nexus_id=prior_issuer_nexus_id,
+                    created_at=now,
+                )
+            )
+        else:
+            existing_sig.created_at = now
+            if not existing_sig.issuer_nexus_id and prior_issuer_nexus_id:
+                existing_sig.issuer_nexus_id = prior_issuer_nexus_id
+        await db.flush()
+
+        peer_row = await db.get(FederatedPeer, target_domain_norm)
+        is_peered = peer_row is not None and peer_row.status == "peered"
+        server_cfg = await db.get(ServerSettings, 1)
+        threshold = int(
+            getattr(server_cfg, "spam_circuit_breaker_unique_users", 3)
+            if server_cfg is not None
+            and getattr(server_cfg, "spam_circuit_breaker_unique_users", None) is not None
+            else 3
+        )
+        cooldown_days = int(getattr(server_cfg, "spam_circuit_breaker_cooldown_days", 7) or 7)
+        if not is_peered and threshold > 0:
+            cutoff_24h = now - timedelta(hours=24)
+            unique_reporters = int(
+                (
+                    await db.execute(
+                        select(func.count(func.distinct(FederationSpamSignal.reporter_user_id))).where(
+                            FederationSpamSignal.origin_domain == target_domain_norm,
+                            FederationSpamSignal.created_at >= cutoff_24h,
+                        )
+                    )
+                ).scalar_one()
+                or 0
+            )
+            if unique_reporters >= threshold:
+                dom_rule = await db.get(FederatedDomainRule, target_domain_norm)
+                skip_rule = False
+                if dom_rule is not None:
+                    r_exp = getattr(dom_rule, "expires_at", None)
+                    r_active = r_exp is None or ensure_utc(r_exp) > now
+                    if r_active and (
+                        dom_rule.rule == "allow"
+                        or (dom_rule.rule == "block" and r_exp is None)
+                    ):
+                        skip_rule = True
+                if not skip_rule:
+                    cfg: Settings = request.app.state.settings
+                    reason_enc = encrypt_mod_log_note(
+                        cfg.secret_key_bytes, "auto_quarantine:spam_threshold"
+                    )
+                    cooldown_exp = now + timedelta(days=cooldown_days)
+                    if dom_rule is None:
+                        db.add(
+                            FederatedDomainRule(
+                                domain=target_domain_norm,
+                                rule="block",
+                                reason_encrypted=reason_enc,
+                                expires_at=cooldown_exp,
+                                created_by=None,
+                                created_at=now,
+                                updated_at=now,
+                            )
+                        )
+                    else:
+                        dom_rule.rule = "block"
+                        dom_rule.reason_encrypted = reason_enc
+                        dom_rule.expires_at = cooldown_exp
+                        dom_rule.updated_at = now
+                    breaker_triggered = True
+
+                    # Purge remaining quarantined pending_in requests from the offending domain.
+                    q_rows = (
+                        await db.execute(
+                            select(Friendship).where(
+                                Friendship.peer_domain == target_domain_norm,
+                                Friendship.status == "pending_in",
+                                Friendship.is_quarantined.is_(True),
+                            )
+                        )
+                    ).scalars().all()
+                    for qr in q_rows:
+                        breaker_purged.append((qr.user_id, qr.peer_user_id))
+                        await db.delete(qr)
+
+                    db.add(
+                        ModerationLog(
+                            id=uuid4(),
+                            action="federation_spam_circuit_breaker",
+                            actor_id=None,
+                            target_user_id=None,
+                            notes_encrypted=encrypt_mod_log_note(
+                                cfg.secret_key_bytes,
+                                {
+                                    "domain": target_domain_norm,
+                                    "unique_reporters_24h": unique_reporters,
+                                    "cooldown_days": cooldown_days,
+                                    "purged_requests": len(breaker_purged),
+                                },
+                            ),
+                        )
+                    )
+                    admin_ids = list(
+                        (
+                            await db.execute(
+                                select(User.id).where(
+                                    User.role.in_(("owner", "admin")),
+                                    User.status == "active",
+                                    User.is_banned.is_(False),
+                                    User.is_remote.is_(False),
+                                )
+                            )
+                        )
+                        .scalars()
+                        .all()
+                    )
+
     await db.commit()
     await db.refresh(caller_row)
 
     ws_hub: AppWsHub | None = getattr(request.app.state, "ws_hub", None)
+    if breaker_triggered:
+        from campfire_server.federation.constellation import invalidate_voucher_sessions
+
+        invalidate_voucher_sessions(request.app.state, domain=target_domain_norm)
     if ws_hub is not None and revoked_grant_pairs:
         for g_uid, g_ch_id in revoked_grant_pairs:
             ws_hub.revoke_guest_channel(g_uid, g_ch_id)
@@ -1043,6 +1231,25 @@ async def block_user(
                 "friend_removed",
                 {"peer_user_id": str(caller_id)},
             )
+        if breaker_triggered:
+            for q_uid, q_peer_uid in breaker_purged:
+                if q_peer_uid is not None:
+                    await ws_hub.send_to_user(
+                        q_uid,
+                        "friend_removed",
+                        {"peer_user_id": str(q_peer_uid)},
+                    )
+            alert_payload = {
+                "kind": "spam_circuit_breaker",
+                "domain": target_domain_norm,
+                "purged_requests": len(breaker_purged),
+            }
+            for admin_uid in admin_ids:
+                await ws_hub.send_to_user(
+                    admin_uid,
+                    "admin_federation_alert",
+                    alert_payload,
+                )
     return caller_pub
 
 
@@ -1056,7 +1263,7 @@ async def unblock_user(
     """Remove the caller's block entry for ``peer_user_id``."""
     ensure_not_bot(auth, "Bots cannot use friends endpoints")
     ensure_not_guest(auth, "Guests cannot use friends endpoints")
-    check_rate_limit(
+    await acheck_rate_limit(
         request,
         "friend_unblock",
         limit=30,
